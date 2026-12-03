@@ -1,0 +1,7 @@
+menu "Uni UI"
+
+    config UNI_DISPLAY_RAW
+        bool "Use raw QSPI display backend"
+        default y
+
+endmenu

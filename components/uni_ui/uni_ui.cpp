@@ -28,8 +28,31 @@
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "sdkconfig.h"
 
+#if CONFIG_UNI_DISPLAY_RAW
+#include "uni_display_raw.h"
+#define UNI_DISPLAY_V2_WIDTH UNI_DISPLAY_RAW_WIDTH
+#define UNI_DISPLAY_V2_HEIGHT UNI_DISPLAY_RAW_HEIGHT
+#define UNI_DISPLAY_V2_BAND_ROWS UNI_DISPLAY_RAW_BAND_ROWS
+#define uni_display_v2_begin uni_display_raw_begin
+#define uni_display_v2_buffer uni_display_raw_buffer
+#define uni_display_v2_send uni_display_raw_send
+#define uni_display_v2_send_area uni_display_raw_send_area
+#define uni_display_v2_wait_idle uni_display_raw_wait_idle
+#define uni_display_v2_buffers uni_display_raw_buffers
+#define uni_display_v2_free_buffers uni_display_raw_free_buffers
+#define uni_display_v2_wait_te uni_display_raw_wait_te
+#define uni_display_v2_te_snapshot uni_display_raw_te_snapshot
+#define uni_display_v2_te_count uni_display_raw_te_count
+#define uni_display_v2_te_period uni_display_raw_te_period
+#define uni_display_v2_te_rise uni_display_raw_te_rise
+#define uni_display_v2_te_blank uni_display_raw_te_blank
+#define uni_display_v2_set_brightness uni_display_raw_set_brightness
+#define uni_display_v2_set_power uni_display_raw_set_power
+#else
 #include "uni_display_v2.h"
+#endif
 
 static const char *UNI_UI_TAG = "UNI_UI";
 
