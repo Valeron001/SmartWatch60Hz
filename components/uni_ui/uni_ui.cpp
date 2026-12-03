@@ -258,10 +258,10 @@ static void ui_draw_text(ui_canvas_t *c, int x, int y, int scale, uint16_t color
 #define UI_CACHE_COUNT (1 + UI_APP_COUNT)
 
 static const char *const UI_APP_LABELS[UI_APP_COUNT] = {
-    "TT", "PONG", "SET", "PRX", "AI", "WIFI", "PAY",
+    "APP", "PONG", "SET", "PRX", "AI", "WIFI", "PAY",
 };
 static const char *const UI_APP_TITLES[UI_APP_COUNT] = {
-    "TT COUNTER", "STEP PONG", "SETTINGS", "SELECTOR", "AGENT AI", "WIFI OTA", "PAY TICKET",
+    "APP 1", "STEP PONG", "SETTINGS", "SELECTOR", "AGENT AI", "WIFI OTA", "PAY TICKET",
 };
 static const uint16_t UI_APP_COLORS[UI_APP_COUNT] = {
     UI_COL_BLUE, UI_COL_GREEN, UI_COL_ORANGE, UI_COL_PURPLE, UI_COL_CYAN, UI_COL_YELLOW, UI_COL_PINK,
@@ -279,6 +279,8 @@ static int ui_app_index;
 static int16_t ui_dmg_x0[UI_NBANDS];
 static int16_t ui_dmg_x1[UI_NBANDS];
 static uint16_t *ui_full_canvas;
+static uint16_t *ui_watch_bg;
+static bool ui_watch_bg_ready;
 static uint16_t *ui_cache[UI_CACHE_COUNT];
 static bool ui_cache_ready[UI_CACHE_COUNT];
 static const uint16_t *ui_full_source;
@@ -297,6 +299,13 @@ static char ui_sec_str[16] = "SEC --";
 static i2c_master_bus_handle_t ui_i2c_bus;
 static i2c_master_dev_handle_t ui_touch_dev;
 static i2c_master_dev_handle_t ui_rtc_dev;
+static i2c_master_dev_handle_t ui_pmu_dev;
+static SemaphoreHandle_t ui_i2c_mutex;
+static int ui_battery_pct = -1;
+static int ui_battery_mv;
+static bool ui_battery_charging;
+static uint32_t ui_battery_last_ms;
+static volatile uint8_t ui_pwr_events;
 static bool ui_touch_ok;
 static bool ui_touch_prev;
 static bool ui_touch_ignore;
@@ -305,7 +314,44 @@ static int ui_touch_x;
 static int ui_touch_y;
 static int ui_touch_start_x;
 static int ui_touch_start_y;
-static uint32_t ui_touch_start_ms;
+static uint32_t ui_touch_start_us;
+static int ui_touch_last_x;
+static int ui_touch_last_y;
+static uint32_t ui_touch_last_us;
+static int ui_touch_vx;
+static int ui_touch_vy;
+static uint32_t ui_last_motion_ms;
+static uint32_t ui_sticky_ahead_until_ms;
+static bool ui_touch_active;
+static volatile uint32_t ui_touch_irq_us;
+static volatile uint32_t ui_touch_irq_count;
+static uint32_t ui_touch_last_report_ms;
+static TaskHandle_t ui_touch_task_handle;
+static int ui_touch_task_x;
+static int ui_touch_task_y;
+static uint32_t ui_pmu_at;
+
+#define UI_TOUCH_Q 16
+static uni_touch_sample_t ui_touch_q[UI_TOUCH_Q];
+static int ui_touch_q_head;
+static int ui_touch_q_tail;
+static int ui_touch_q_count;
+static int ui_touch_hist_count;
+static portMUX_TYPE ui_touch_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void IRAM_ATTR ui_touch_isr(void *arg)
+{
+    (void)arg;
+    ui_touch_irq_us = (uint32_t)esp_timer_get_time();
+    ui_touch_irq_count = ui_touch_irq_count + 1;
+    BaseType_t woken = pdFALSE;
+    if (ui_touch_task_handle) {
+        vTaskNotifyGiveFromISR(ui_touch_task_handle, &woken);
+    }
+    if (woken) {
+        portYIELD_FROM_ISR();
+    }
+}
 
 static inline uint32_t ui_now_us(void)
 {
@@ -403,6 +449,8 @@ static void ui_set_screen(int screen, int app)
                ui_cache_ready[1 + app]) {
         ui_cache_update_top(ui_cache[1 + app]);
         ui_full_source = ui_cache[1 + app];
+    } else if (screen == UI_SCREEN_WATCH && ui_watch_bg_ready) {
+        ui_full_source = ui_watch_bg;
     }
     if (ui_full_canvas) {
         ui_full_redraw = true;
@@ -458,7 +506,22 @@ static bool ui_i2c_init(void)
         ui_i2c_bus = NULL;
         return false;
     }
+    ui_i2c_mutex = xSemaphoreCreateMutex();
     return true;
+}
+
+static void ui_i2c_lock(void)
+{
+    if (ui_i2c_mutex) {
+        xSemaphoreTake(ui_i2c_mutex, portMAX_DELAY);
+    }
+}
+
+static void ui_i2c_unlock(void)
+{
+    if (ui_i2c_mutex) {
+        xSemaphoreGive(ui_i2c_mutex);
+    }
 }
 
 static bool ui_rtc_init(void)
@@ -512,6 +575,142 @@ static bool ui_rtc_init(void)
     return true;
 }
 
+static bool ui_pmu_read(uint8_t reg, uint8_t *buf, size_t len)
+{
+    if (!ui_pmu_dev) {
+        return false;
+    }
+    return i2c_master_transmit_receive(ui_pmu_dev, &reg, 1, buf, len, 50) == ESP_OK;
+}
+
+static bool ui_pmu_write(uint8_t reg, uint8_t val)
+{
+    if (!ui_pmu_dev) {
+        return false;
+    }
+    const uint8_t w[2] = {reg, val};
+    return i2c_master_transmit(ui_pmu_dev, w, 2, 50) == ESP_OK;
+}
+
+static void ui_pmu_set_bits(uint8_t reg, uint8_t bits)
+{
+    uint8_t v = 0;
+    if (ui_pmu_read(reg, &v, 1)) {
+        ui_pmu_write(reg, (uint8_t)(v | bits));
+    }
+}
+
+static bool ui_battery_init(void)
+{
+    if (!ui_i2c_bus) {
+        return false;
+    }
+    i2c_device_config_t cfg = {};
+    cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    cfg.device_address = 0x34;
+    cfg.scl_speed_hz = 100000;
+    if (i2c_master_bus_add_device(ui_i2c_bus, &cfg, &ui_pmu_dev) != ESP_OK) {
+        ESP_LOGW(UNI_UI_TAG, "PMU: AXP2101 add failed");
+        ui_pmu_dev = NULL;
+        return false;
+    }
+
+    ui_i2c_lock();
+    uint8_t status = 0;
+    if (!ui_pmu_read(0x00, &status, 1)) {
+        ui_i2c_unlock();
+        ESP_LOGW(UNI_UI_TAG, "PMU: AXP2101 not responding on 0x34");
+        return false;
+    }
+    ui_pmu_set_bits(0x41, 0x0C);
+    ui_pmu_write(0x49, 0x0C);
+    ui_pmu_set_bits(0x30, 0x01);
+    ui_pmu_set_bits(0x18, 0x08);
+    ui_pmu_set_bits(0x68, 0x01);
+    uint8_t pct = 0;
+    if ((status & 0x08) && ui_pmu_read(0xA4, &pct, 1) && pct <= 100) {
+        ui_battery_pct = pct;
+    }
+    ui_i2c_unlock();
+
+    ui_battery_last_ms = ui_now_ms();
+    ESP_LOGI(UNI_UI_TAG, "PMU: AXP2101 ready, battery %d%%", ui_battery_pct);
+    return true;
+}
+
+static bool ui_battery_update(bool force)
+{
+    if (!ui_pmu_dev) {
+        return false;
+    }
+    const uint32_t now = ui_now_ms();
+    if (!force && (int32_t)(now - ui_battery_last_ms) < 2000) {
+        return false;
+    }
+    ui_battery_last_ms = now;
+
+    uint8_t status1 = 0;
+    uint8_t status2 = 0;
+    uint8_t pct = 0;
+    uint8_t vh = 0;
+    uint8_t vl = 0;
+
+    ui_i2c_lock();
+    ui_pmu_read(0x00, &status1, 1);
+    ui_pmu_read(0x01, &status2, 1);
+    const bool present = (status1 & 0x08) != 0;
+    const int new_pct = (present && ui_pmu_read(0xA4, &pct, 1) && pct <= 100)
+                            ? (int)pct
+                            : -1;
+    const bool charging = ((status2 >> 5) & 0x07) == 0x01;
+    if (present && ui_pmu_read(0x34, &vh, 1) && ui_pmu_read(0x35, &vl, 1)) {
+        ui_battery_mv = (int)(((vh & 0x1F) << 8) | vl);
+    }
+    ui_i2c_unlock();
+
+    if (new_pct == ui_battery_pct && charging == ui_battery_charging) {
+        return false;
+    }
+    ui_battery_pct = new_pct;
+    ui_battery_charging = charging;
+    ESP_LOGI(UNI_UI_TAG, "PMU: battery %d%%, %d mV%s", ui_battery_pct,
+             ui_battery_mv, charging ? ", charging" : "");
+    return true;
+}
+
+static void ui_pmu_poll(void)
+{
+    if (!ui_pmu_dev) {
+        return;
+    }
+    const uint32_t now = ui_now_ms();
+    if ((int32_t)(now - ui_pmu_at) < 100) {
+        return;
+    }
+    ui_pmu_at = now;
+
+    uint8_t st = 0;
+    ui_i2c_lock();
+    const bool ok = ui_pmu_read(0x49, &st, 1);
+    if (ok && (st & 0x0C)) {
+        ui_pmu_write(0x49, (uint8_t)(st & 0x0C));
+    }
+    ui_i2c_unlock();
+    if (!ok || !(st & 0x0C)) {
+        return;
+    }
+    const uint8_t ev = (st & 0x08 ? UNI_PWR_CLICK : 0) |
+                       (st & 0x04 ? UNI_PWR_LONG : 0);
+    __atomic_fetch_or(&ui_pwr_events, ev, __ATOMIC_RELAXED);
+    ESP_LOGI(UNI_UI_TAG, "PMU: pwr%s%s", (ev & UNI_PWR_CLICK) ? " click" : "",
+             (ev & UNI_PWR_LONG) ? " long" : "");
+}
+
+uint8_t uni_ui_pwr_event(void)
+{
+    return __atomic_exchange_n(&ui_pwr_events, 0, __ATOMIC_RELAXED);
+}
+
 static void ui_set_demo_time(void)
 {
     struct timeval tv = {};
@@ -555,8 +754,13 @@ static void ui_update_time(void)
 static bool ui_touch_write(uint8_t reg, uint8_t val)
 {
     const uint8_t buf[2] = {reg, val};
-    return i2c_master_transmit(ui_touch_dev, buf, sizeof(buf), 50) == ESP_OK;
+    ui_i2c_lock();
+    const bool ok = i2c_master_transmit(ui_touch_dev, buf, sizeof(buf), 50) == ESP_OK;
+    ui_i2c_unlock();
+    return ok;
 }
+
+static void ui_touch_task(void *arg);
 
 static bool ui_touch_init(void)
 {
@@ -577,6 +781,7 @@ static bool ui_touch_init(void)
     int_cfg.pin_bit_mask = 1ull << 38;
     int_cfg.mode = GPIO_MODE_INPUT;
     int_cfg.pull_up_en = GPIO_PULLUP_ENABLE;
+    int_cfg.intr_type = GPIO_INTR_NEGEDGE;
     gpio_config(&int_cfg);
 
     i2c_device_config_t dev_cfg = {};
@@ -609,80 +814,225 @@ static bool ui_touch_init(void)
     }
 
     ui_touch_ok = true;
-    ESP_LOGI(UNI_UI_TAG, "touch: FT5x06 ready");
+    if (gpio_isr_handler_add(GPIO_NUM_38, ui_touch_isr, NULL) != ESP_OK) {
+        ESP_LOGW(UNI_UI_TAG, "touch: INT handler add failed");
+    }
+    ESP_LOGI(UNI_UI_TAG, "touch: FT5x06 ready (INT GPIO38)");
     return true;
 }
 
 static void ui_handle_tap(int x, int y);
 static void ui_go_back(void);
+static void ui_watch_mark_dynamic(void);
+
+static void ui_touch_push(int x, int y, uint32_t t_us, bool down)
+{
+    portENTER_CRITICAL(&ui_touch_mux);
+    if (ui_touch_q_count == UI_TOUCH_Q) {
+        ui_touch_q_tail = (ui_touch_q_tail + 1) % UI_TOUCH_Q;
+        ui_touch_q_count--;
+    }
+    ui_touch_q[ui_touch_q_head] = {(int16_t)x, (int16_t)y, t_us, down};
+    ui_touch_q_head = (ui_touch_q_head + 1) % UI_TOUCH_Q;
+    ui_touch_q_count++;
+    if (ui_touch_hist_count < UI_TOUCH_Q) {
+        ui_touch_hist_count++;
+    }
+    portEXIT_CRITICAL(&ui_touch_mux);
+}
+
+static bool ui_touch_take(uni_touch_sample_t *out)
+{
+    bool ok = false;
+    portENTER_CRITICAL(&ui_touch_mux);
+    if (ui_touch_q_count > 0) {
+        *out = ui_touch_q[ui_touch_q_tail];
+        ui_touch_q_tail = (ui_touch_q_tail + 1) % UI_TOUCH_Q;
+        ui_touch_q_count--;
+        ok = true;
+    }
+    portEXIT_CRITICAL(&ui_touch_mux);
+    return ok;
+}
+
+static void ui_touch_task(void *arg)
+{
+    (void)arg;
+    bool down = false;
+    for (;;) {
+        const bool notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(60)) > 0;
+        ui_pmu_poll();
+        if (!notified && !down) {
+            continue;
+        }
+
+        uint8_t points = 0;
+        const uint8_t points_reg = 0x02;
+        ui_i2c_lock();
+        const bool ok = i2c_master_transmit_receive(ui_touch_dev, &points_reg, 1,
+                                                    &points, 1, 50) == ESP_OK;
+        ui_i2c_unlock();
+        if (!ok) {
+            ui_touch_fail++;
+            if (ui_touch_fail == 1 || (ui_touch_fail % 100) == 0) {
+                ESP_LOGW(UNI_UI_TAG, "touch: read failed %lu times, retrying",
+                         (unsigned long)ui_touch_fail);
+            }
+            continue;
+        }
+        ui_touch_fail = 0;
+
+        if (points > 0 && points <= 5) {
+            uint8_t data[6] = {0};
+            const uint8_t data_reg = 0x03;
+            ui_i2c_lock();
+            const bool data_ok = i2c_master_transmit_receive(
+                ui_touch_dev, &data_reg, 1, data, sizeof(data), 50) == ESP_OK;
+            ui_i2c_unlock();
+            if (!data_ok) {
+                continue;
+            }
+            ui_touch_task_x = (int)((((uint16_t)data[0] & 0x0F) << 8) + data[1]);
+            ui_touch_task_y = (int)((((uint16_t)data[2] & 0x0F) << 8) + data[3]);
+            const uint32_t t_us = (notified && ui_touch_irq_us) ? ui_touch_irq_us
+                                                               : ui_now_us();
+            ui_touch_push(ui_touch_task_x, ui_touch_task_y, t_us, true);
+            down = true;
+        } else if (down) {
+            const uint32_t t_us = (notified && ui_touch_irq_us) ? ui_touch_irq_us
+                                                               : ui_now_us();
+            ui_touch_push(ui_touch_task_x, ui_touch_task_y, t_us, false);
+            down = false;
+        }
+    }
+}
 
 static void ui_touch_poll(void)
 {
-    if (!ui_touch_ok) {
-        return;
-    }
-
-    const uint8_t points_reg = 0x02;
-    uint8_t points = 0;
-    if (i2c_master_transmit_receive(ui_touch_dev, &points_reg, 1, &points, 1, 50) != ESP_OK) {
-        ui_touch_fail++;
-        if (ui_touch_fail == 1 || (ui_touch_fail % 100) == 0) {
-            ESP_LOGW(UNI_UI_TAG, "touch: read failed %lu times, retrying",
-                     (unsigned long)ui_touch_fail);
-        }
-        return;
-    }
-    ui_touch_fail = 0;
-
-    const bool down = points > 0 && points <= 5;
-    if (down) {
-        uint8_t data[6] = {0};
-        const uint8_t data_reg = 0x03;
-        if (i2c_master_transmit_receive(ui_touch_dev, &data_reg, 1, data, sizeof(data), 50) == ESP_OK) {
-            ui_touch_x = (int)((((uint16_t)data[0] & 0x0F) << 8) + data[1]);
-            ui_touch_y = (int)((((uint16_t)data[2] & 0x0F) << 8) + data[3]);
-        }
-    }
-
-    if (down) {
-        ui_last_interaction_ms = ui_now_ms();
-    }
-    if (down && !ui_touch_prev) {
-        if (ui_aod) {
-            ui_aod = false;
-            ui_touch_ignore = true;
-            uni_display_v2_set_brightness(180);
-            if (ui_full_canvas) {
-                ui_clear_damage();
-                ui_full_redraw = true;
+    uni_touch_sample_t s;
+    while (ui_touch_take(&s)) {
+        if (s.down) {
+            const uint32_t now_ms = s.t_us / 1000;
+            ui_touch_x = s.x;
+            ui_touch_y = s.y;
+            if (ui_touch_prev && s.t_us > ui_touch_last_us) {
+                const uint32_t dt = s.t_us - ui_touch_last_us;
+                ui_touch_vx = (int)((int64_t)(s.x - ui_touch_last_x) * 1000000 / dt);
+                ui_touch_vy = (int)((int64_t)(s.y - ui_touch_last_y) * 1000000 / dt);
+                if (ui_touch_vx > 4000) ui_touch_vx = 4000;
+                if (ui_touch_vx < -4000) ui_touch_vx = -4000;
+                if (ui_touch_vy > 4000) ui_touch_vy = 4000;
+                if (ui_touch_vy < -4000) ui_touch_vy = -4000;
             } else {
-                ui_mark_all();
+                ui_touch_vx = 0;
+                ui_touch_vy = 0;
             }
-            ESP_LOGI(UNI_UI_TAG, "AOD wake");
-        } else {
-            ui_touch_ignore = false;
-        }
-        ui_touch_start_x = ui_touch_x;
-        ui_touch_start_y = ui_touch_y;
-        ui_touch_start_ms = ui_now_ms();
-    }
-    if (!down && ui_touch_prev) {
-        if (ui_touch_ignore) {
-            ui_touch_ignore = false;
-        } else {
-            const int dx = ui_touch_x - ui_touch_start_x;
-            const int dy = ui_touch_y - ui_touch_start_y;
-            const uint32_t dt = ui_now_ms() - ui_touch_start_ms;
-            if (dx > 60) {
-                ui_go_back();
-            } else if (dt < 700 && abs(dx) < 24 && abs(dy) < 24) {
-                ui_handle_tap(ui_touch_x, ui_touch_y);
+            if (!ui_touch_prev) {
+                if (ui_aod) {
+                    ui_aod = false;
+                    ui_touch_ignore = true;
+                    uni_display_v2_set_brightness(180);
+                    if (ui_watch_bg_ready && ui_screen == UI_SCREEN_WATCH) {
+                        ui_clear_damage();
+                        ui_watch_mark_dynamic();
+                    } else if (ui_full_canvas) {
+                        ui_clear_damage();
+                        ui_full_redraw = true;
+                    } else {
+                        ui_mark_all();
+                    }
+                    ESP_LOGI(UNI_UI_TAG, "AOD wake");
+                } else {
+                    ui_touch_ignore = false;
+                }
+                ui_touch_start_x = s.x;
+                ui_touch_start_y = s.y;
+                ui_touch_start_us = s.t_us;
             }
+            ui_touch_last_x = s.x;
+            ui_touch_last_y = s.y;
+            ui_touch_last_us = s.t_us;
+            ui_touch_last_report_ms = now_ms;
+            ui_last_motion_ms = now_ms;
+            ui_last_interaction_ms = now_ms;
+            ui_touch_active = true;
+            if (abs(ui_touch_vx) > 700 || abs(ui_touch_vy) > 700) {
+                ui_sticky_ahead_until_ms = ui_now_ms() + 350;
+            }
+            ui_touch_prev = true;
+        } else {
+            if (ui_touch_prev) {
+                const uint32_t now_ms = s.t_us / 1000;
+                ui_touch_active = false;
+                ui_last_motion_ms = now_ms;
+                if (ui_touch_ignore) {
+                    ui_touch_ignore = false;
+                } else {
+                    const int dx = s.x - ui_touch_start_x;
+                    const int dy = s.y - ui_touch_start_y;
+                    const uint32_t dt = (s.t_us - ui_touch_start_us) / 1000;
+                    if (abs(ui_touch_vx) > 700 || abs(ui_touch_vy) > 700) {
+                        ui_sticky_ahead_until_ms = ui_now_ms() + 250;
+                    }
+                    const bool edge_back =
+                        ui_touch_start_x < 100 &&
+                        (dx > 60 || ui_touch_vx > 900);
+                    if (edge_back || dx > 160) {
+                        ui_go_back();
+                    } else if (dt < 700 && abs(dx) < 24 && abs(dy) < 24) {
+                        ui_handle_tap(s.x, s.y);
+                    }
+                }
+            }
+            ui_touch_prev = false;
         }
     }
-    ui_touch_prev = down;
 }
 
+int uni_ui_touch_history(uni_touch_sample_t *out, int max)
+{
+    if (!out || max <= 0) {
+        return 0;
+    }
+    portENTER_CRITICAL(&ui_touch_mux);
+    int n = ui_touch_hist_count < max ? ui_touch_hist_count : max;
+    for (int i = 0; i < n; i++) {
+        out[i] = ui_touch_q[(ui_touch_q_head - 1 - i + UI_TOUCH_Q) % UI_TOUCH_Q];
+    }
+    portEXIT_CRITICAL(&ui_touch_mux);
+    return n;
+}
+
+bool uni_ui_touch_at(uint32_t t_us, int *x, int *y, bool *down)
+{
+    uni_touch_sample_t h[UI_TOUCH_Q];
+    const int n = uni_ui_touch_history(h, UI_TOUCH_Q);
+    if (n == 0) {
+        return false;
+    }
+    if ((int32_t)(t_us - h[0].t_us) >= 0) {
+        if (x) *x = h[0].x;
+        if (y) *y = h[0].y;
+        if (down) *down = h[0].down;
+        return true;
+    }
+    for (int i = 1; i < n; i++) {
+        if ((int32_t)(t_us - h[i].t_us) >= 0) {
+            const uint32_t span = h[i - 1].t_us - h[i].t_us;
+            if (span == 0) {
+                if (x) *x = h[i - 1].x;
+                if (y) *y = h[i - 1].y;
+            } else {
+                const int32_t frac = (int32_t)(t_us - h[i].t_us);
+                if (x) *x = h[i].x + (int)((int64_t)(h[i - 1].x - h[i].x) * frac / (int)span);
+                if (y) *y = h[i].y + (int)((int64_t)(h[i - 1].y - h[i].y) * frac / (int)span);
+            }
+            if (down) *down = h[i].down;
+            return true;
+        }
+    }
+    return false;
+}
 /* ---------------- screen drawing ---------------- */
 
 static void ui_draw_status_bar(ui_canvas_t *c)
@@ -699,7 +1049,14 @@ static void ui_draw_status_bar(ui_canvas_t *c)
     const int by = 8;
     ui_fill_rect(c, bx, by, 66, 20, UI_COL_DIM);
     ui_fill_rect(c, bx + 2, by + 2, 62, 16, UI_COL_BG);
-    ui_fill_rect(c, bx + 4, by + 4, 44, 12, ui_accent);
+    const int pct = ui_battery_pct < 0 ? 67 : ui_battery_pct;
+    const int fill = (44 * pct) / 100;
+    uint16_t bcol = ui_battery_charging ? UI_COL_CYAN
+                                        : (pct > 50 ? UI_COL_GREEN
+                                                    : (pct > 30 ? UI_COL_ORANGE : UI_COL_PINK));
+    if (fill > 0) {
+        ui_fill_rect(c, bx + 4, by + 4, fill, 12, bcol);
+    }
     ui_fill_rect(c, bx + 68, by + 6, 3, 8, UI_COL_DIM);
 
     if (c->y1 >= 36) {
@@ -729,6 +1086,15 @@ static void ui_draw_watch(ui_canvas_t *c)
 
     ui_fill_rect(c, 20, 464, UI_W - 40, 2, UI_COL_DIM);
     ui_fill_circle(c, ui_dot_x, 465, 7, ui_accent);
+}
+
+static void ui_watch_mark_dynamic(void)
+{
+    ui_mark_damage(0, 0, UI_W - 1, 39);
+    ui_mark_damage(0, 140, UI_W - 1, 230);
+    ui_mark_damage(0, 250, UI_W - 1, 295);
+    ui_mark_damage(0, 310, UI_W - 1, 360);
+    ui_mark_damage(0, 455, UI_W - 1, 480);
 }
 
 static void ui_tile_rect(int i, int *x, int *y, int *w, int *h)
@@ -761,9 +1127,9 @@ static void ui_draw_launcher(ui_canvas_t *c)
 
 static void ui_draw_app(ui_canvas_t *c)
 {
+    const int index = (ui_app_index >= 0 && ui_app_index < UI_APP_COUNT) ? ui_app_index : 0;
     ui_draw_status_bar(c);
 
-    const int index = (ui_app_index >= 0 && ui_app_index < UI_APP_COUNT) ? ui_app_index : 0;
     const char *title = UI_APP_TITLES[index];
     const int tw = ui_text_width(title, 5);
     ui_draw_text(c, (UI_W - tw) / 2, 150, 5, UI_COL_FG, title);
@@ -890,6 +1256,92 @@ static void ui_log_stats(ui_stats_t *st, uint32_t elapsed_ms)
     st->last_ms = ui_now_ms();
 }
 
+#if CONFIG_UNI_FRAME_BENCH
+static uint32_t ui_bench_next_ms;
+static int ui_bench_state;
+static int ui_bench_app;
+static bool ui_bench_done;
+
+static void ui_bench_step(void)
+{
+    if (ui_bench_done) {
+        return;
+    }
+    const uint32_t now = ui_now_ms();
+    if ((int32_t)(now - ui_bench_next_ms) < 0) {
+        return;
+    }
+
+    switch (ui_bench_state) {
+    case 0:
+        ESP_LOGW(UNI_UI_TAG, "BENCH watch idle");
+        ui_bench_next_ms = now + 2000;
+        ui_bench_state = 1;
+        break;
+    case 1:
+        ESP_LOGW(UNI_UI_TAG, "BENCH watch->apps");
+        ui_handle_tap(UI_W / 2, UI_H / 2);
+        ui_bench_next_ms = now + 900;
+        ui_bench_state = 2;
+        break;
+    case 2: {
+        int x, y, w, h;
+        ui_tile_rect(ui_bench_app, &x, &y, &w, &h);
+        ESP_LOGW(UNI_UI_TAG, "BENCH open app %d", ui_bench_app);
+        ui_handle_tap(x + w / 2, y + h / 2);
+        ui_bench_next_ms = now + 900;
+        ui_bench_state = 3;
+        break;
+    }
+    case 3:
+        ESP_LOGW(UNI_UI_TAG, "BENCH app->apps");
+        ui_go_back();
+        ui_bench_next_ms = now + 700;
+        ui_bench_state = 4;
+        break;
+    case 4:
+        ESP_LOGW(UNI_UI_TAG, "BENCH apps->watch");
+        ui_go_back();
+        ui_bench_app++;
+        if (ui_bench_app < UI_APP_COUNT) {
+            ui_bench_next_ms = now + 500;
+            ui_bench_state = 1;
+        } else {
+            ui_bench_next_ms = now + 1500;
+            ui_bench_state = 5;
+        }
+        break;
+    case 5:
+        ESP_LOGW(UNI_UI_TAG, "BENCH AOD force");
+        ui_last_interaction_ms = now - 11000;
+        ui_bench_next_ms = now + 1000;
+        ui_bench_state = 6;
+        break;
+    case 6:
+        ESP_LOGW(UNI_UI_TAG, "BENCH AOD wake");
+        ui_aod = false;
+        ui_last_interaction_ms = now;
+        uni_display_v2_set_brightness(180);
+        if (ui_watch_bg_ready && ui_screen == UI_SCREEN_WATCH) {
+            ui_clear_damage();
+            ui_watch_mark_dynamic();
+        } else if (ui_full_canvas) {
+            ui_clear_damage();
+            ui_full_redraw = true;
+        } else {
+            ui_mark_all();
+        }
+        ui_bench_next_ms = now + 1500;
+        ui_bench_state = 7;
+        break;
+    default:
+        ESP_LOGW(UNI_UI_TAG, "BENCH done");
+        ui_bench_done = true;
+        break;
+    }
+}
+#endif
+
 static void ui_frame_task(void *arg)
 {
     (void)arg;
@@ -901,6 +1353,17 @@ static void ui_frame_task(void *arg)
     for (;;) {
         ui_update_time();
         ui_touch_poll();
+        if (ui_battery_update(false)) {
+            for (int i = 0; i < UI_CACHE_COUNT; i++) {
+                if (ui_cache_ready[i]) {
+                    ui_cache_update_top(ui_cache[i]);
+                }
+            }
+            ui_mark_damage(0, 0, UI_W - 1, 39);
+        }
+#if CONFIG_UNI_FRAME_BENCH
+        ui_bench_step();
+#endif
 
         if (ui_full_redraw && ui_full_canvas) {
             const uint32_t t0 = ui_now_us();
@@ -910,6 +1373,7 @@ static void ui_frame_task(void *arg)
                 ui_draw_split(ui_full_canvas, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
                 src = ui_full_canvas;
             }
+            const bool watch_bg = (src == ui_watch_bg);
             const uint32_t render_us = ui_now_us() - t0;
             ui_full_source = NULL;
             ui_full_redraw = false;
@@ -920,6 +1384,7 @@ static void ui_frame_task(void *arg)
             const uint32_t te_rise = uni_display_v2_te_rise();
             const float row_us = (float)(period - blank) / (float)UI_H;
             const uint32_t scan_start = te_rise + blank;
+            const bool pace = te_ok && !watch_bg;
             const uint32_t send_start = ui_now_us();
 
             for (int b = 0; b < UI_NBANDS; b++) {
@@ -927,13 +1392,16 @@ static void ui_frame_task(void *arg)
                 const int rows = (UI_H - y) < UI_BAND ? (UI_H - y) : UI_BAND;
                 uint16_t *dst = uni_display_v2_buffer();
                 memcpy(dst, src + (size_t)y * UI_W, (size_t)rows * UI_W * 2);
-                if (te_ok) {
+                if (pace) {
                     const uint32_t t = scan_start + (uint32_t)((float)(y + rows) * row_us) + 40u;
                     ui_wait_until(t);
                 }
                 uni_display_v2_send(y, rows);
             }
             uni_display_v2_wait_idle();
+            if (watch_bg) {
+                ui_watch_mark_dynamic();
+            }
             const uint32_t send_us = ui_now_us() - send_start;
 
             const uint32_t frame_us = ui_now_us() - t0;
@@ -1021,7 +1489,11 @@ static void ui_frame_task(void *arg)
         const uint32_t t0 = ui_now_us();
         const float row_us = (float)(period - blank) / (float)UI_H;
         const uint32_t scan_start = te_rise + blank;
-        const bool behind = te_ok;
+        const bool sticky_ahead =
+            ui_touch_active ||
+            (int32_t)(ui_sticky_ahead_until_ms - ui_now_ms()) > 0 ||
+            (int32_t)(ui_now_ms() - ui_last_motion_ms) < 200;
+        const bool behind = te_ok && (!sticky_ahead || watch_anim);
         uint32_t bands = 0;
         uint32_t pixels = 0;
 
@@ -1085,10 +1557,15 @@ bool uni_ui_begin(void)
 
     ui_i2c_init();
     ui_touch_init();
+    ui_battery_init();
     if (!ui_rtc_init()) {
         ui_set_demo_time();
     }
     ui_update_time();
+    if (ui_touch_ok) {
+        xTaskCreatePinnedToCore(ui_touch_task, "uni_touch", 3072, NULL, 12,
+                                &ui_touch_task_handle, 0);
+    }
     ui_screen = UI_SCREEN_WATCH;
     ui_last_interaction_ms = ui_now_ms();
     ui_last_show_us = 0;
@@ -1102,6 +1579,16 @@ bool uni_ui_begin(void)
     } else {
         ESP_LOGW(UNI_UI_TAG, "full canvas allocation failed, using partial redraws");
         ui_mark_all();
+    }
+
+    ui_watch_bg = (uint16_t *)heap_caps_malloc((size_t)UI_W * UI_H * 2, MALLOC_CAP_SPIRAM);
+    if (ui_watch_bg) {
+        ui_canvas_t bg = {ui_watch_bg, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W};
+        ui_fill_rect(&bg, 0, 0, UI_W, UI_H, UI_COL_BG);
+        ui_fill_rect(&bg, 20, 464, UI_W - 40, 2, UI_COL_DIM);
+        ui_watch_bg_ready = true;
+    } else {
+        ESP_LOGW(UNI_UI_TAG, "watch background allocation failed");
     }
 
     for (int i = 0; i < UI_CACHE_COUNT; i++) {
@@ -1132,7 +1619,7 @@ bool uni_ui_begin(void)
     }
     ui_screen = UI_SCREEN_WATCH;
     ui_app_index = 0;
-    ui_full_source = NULL;
+    ui_full_source = ui_watch_bg_ready ? ui_watch_bg : NULL;
 
     xTaskCreatePinnedToCore(ui_frame_task, "uni_ui", 6144, NULL, 8, NULL, 1);
     ESP_LOGI(UNI_UI_TAG, "Uni UI shell started");

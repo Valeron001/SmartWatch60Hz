@@ -4,4 +4,8 @@ menu "Uni UI"
         bool "Use raw QSPI display backend"
         default y
 
+    config UNI_FRAME_BENCH
+        bool "Run automated frame bench at boot"
+        default n
+
 endmenu
