@@ -258,10 +258,10 @@ static void ui_draw_text(ui_canvas_t *c, int x, int y, int scale, uint16_t color
 #define UI_CACHE_COUNT (1 + UI_APP_COUNT)
 
 static const char *const UI_APP_LABELS[UI_APP_COUNT] = {
-    "APP", "PONG", "SET", "PRX", "AI", "WIFI", "PAY",
+    "SCRL", "PONG", "SET", "PRX", "AI", "WIFI", "PAY",
 };
 static const char *const UI_APP_TITLES[UI_APP_COUNT] = {
-    "APP 1", "STEP PONG", "SETTINGS", "SELECTOR", "AGENT AI", "WIFI OTA", "PAY TICKET",
+    "SCROLL TEST", "STEP PONG", "SETTINGS", "SELECTOR", "AGENT AI", "WIFI OTA", "PAY TICKET",
 };
 static const uint16_t UI_APP_COLORS[UI_APP_COUNT] = {
     UI_COL_BLUE, UI_COL_GREEN, UI_COL_ORANGE, UI_COL_PURPLE, UI_COL_CYAN, UI_COL_YELLOW, UI_COL_PINK,
@@ -338,6 +338,37 @@ static int ui_touch_q_tail;
 static int ui_touch_q_count;
 static int ui_touch_hist_count;
 static portMUX_TYPE ui_touch_mux = portMUX_INITIALIZER_UNLOCKED;
+
+enum {
+    UI_EDGE_NONE = 0,
+    UI_EDGE_TOP,
+    UI_EDGE_BOTTOM,
+    UI_EDGE_LEFT,
+    UI_EDGE_RIGHT,
+};
+
+static uint16_t *ui_back_snap;
+static uint16_t *ui_back_prev;
+static bool ui_back_active;
+static bool ui_back_vertical;
+static int ui_back_dx;
+static int ui_back_dy;
+static int ui_edge_zone;
+static int ui_gesture_axis;
+static bool ui_gesture_dragging;
+
+#define UI_SCROLL_ROWS 24
+#define UI_SCROLL_ROW_H 56
+#define UI_SCROLL_TOP 80
+#define UI_SCROLL_CONTENT_H (UI_SCROLL_ROWS * UI_SCROLL_ROW_H + 16)
+static float ui_scroll_y;
+static float ui_scroll_v;
+static float ui_scroll_drag_start;
+static int ui_scroll_drag_y;
+static bool ui_scroll_dragging;
+static bool ui_scroll_owned;
+static bool ui_scroll_anim;
+static uint32_t ui_scroll_last_us;
 
 static void IRAM_ATTR ui_touch_isr(void *arg)
 {
@@ -428,6 +459,77 @@ static bool ui_any_dirty(void)
     return false;
 }
 
+static float ui_scroll_max(void)
+{
+    const float view = (float)(UI_H - UI_SCROLL_TOP);
+    const float range = (float)UI_SCROLL_CONTENT_H - view;
+    return range > 0 ? range : 0;
+}
+
+static float ui_scroll_rubber(float d)
+{
+    return d * 0.40f;
+}
+
+static void ui_scroll_drag_to(float raw)
+{
+    const float max = ui_scroll_max();
+    if (raw < 0) {
+        raw = -ui_scroll_rubber(-raw);
+    } else if (raw > max) {
+        raw = max + ui_scroll_rubber(raw - max);
+    }
+    ui_scroll_y = raw;
+    ui_mark_all();
+}
+
+static void ui_scroll_reset(void)
+{
+    ui_scroll_y = 0;
+    ui_scroll_v = 0;
+    ui_scroll_anim = false;
+    ui_scroll_dragging = false;
+    ui_scroll_owned = false;
+    ui_scroll_last_us = ui_now_us();
+}
+
+static void ui_scroll_tick(void)
+{
+    if (!ui_scroll_anim || ui_scroll_dragging) {
+        ui_scroll_last_us = ui_now_us();
+        return;
+    }
+    const uint32_t now = ui_now_us();
+    float dt = (float)(now - ui_scroll_last_us) / 1000000.0f;
+    ui_scroll_last_us = now;
+    if (dt < 0.001f) dt = 0.001f;
+    if (dt > 0.05f) dt = 0.05f;
+
+    const float max = ui_scroll_max();
+    if (ui_scroll_y < 0 || ui_scroll_y > max) {
+        const float target = ui_scroll_y < 0 ? 0 : max;
+        ui_scroll_v += (target - ui_scroll_y) * 90.0f * dt;
+        ui_scroll_v *= expf(-9.0f * dt);
+        ui_scroll_y += ui_scroll_v * dt;
+        if (fabsf(ui_scroll_y - target) < 0.5f && fabsf(ui_scroll_v) < 8.0f) {
+            ui_scroll_y = target;
+            ui_scroll_v = 0;
+            ui_scroll_anim = false;
+        }
+    } else {
+        ui_scroll_y += ui_scroll_v * dt;
+        ui_scroll_v *= expf(-3.2f * dt);
+        if (fabsf(ui_scroll_v) < 8.0f) {
+            ui_scroll_v = 0;
+            ui_scroll_anim = false;
+        }
+        if (ui_scroll_y < 0 || ui_scroll_y > max) {
+            ui_scroll_anim = true;
+        }
+    }
+    ui_mark_all();
+}
+
 static void ui_draw_status_bar(ui_canvas_t *c);
 static void ui_cache_update_top(uint16_t *canvas);
 
@@ -441,11 +543,14 @@ static void ui_set_screen(int screen, int app)
     ui_clear_damage();
     ui_aod = false;
     ui_last_interaction_ms = ui_now_ms();
+    if (screen == UI_SCREEN_APP && app == 0) {
+        ui_scroll_reset();
+    }
     ui_full_source = NULL;
     if (screen == UI_SCREEN_LAUNCHER && ui_cache_ready[0]) {
         ui_cache_update_top(ui_cache[0]);
         ui_full_source = ui_cache[0];
-    } else if (screen == UI_SCREEN_APP && app >= 0 && app < UI_APP_COUNT &&
+    } else if (screen == UI_SCREEN_APP && app > 0 && app < UI_APP_COUNT &&
                ui_cache_ready[1 + app]) {
         ui_cache_update_top(ui_cache[1 + app]);
         ui_full_source = ui_cache[1 + app];
@@ -824,6 +929,7 @@ static bool ui_touch_init(void)
 static void ui_handle_tap(int x, int y);
 static void ui_go_back(void);
 static void ui_watch_mark_dynamic(void);
+static void ui_back_start(bool vertical);
 
 static void ui_touch_push(int x, int y, uint32_t t_us, bool down)
 {
@@ -948,6 +1054,60 @@ static void ui_touch_poll(void)
                 ui_touch_start_x = s.x;
                 ui_touch_start_y = s.y;
                 ui_touch_start_us = s.t_us;
+                ui_edge_zone = (s.y < 46) ? UI_EDGE_TOP
+                            : (s.y > UI_H - 46) ? UI_EDGE_BOTTOM
+                            : (s.x < 36) ? UI_EDGE_LEFT
+                            : (s.x > UI_W - 36) ? UI_EDGE_RIGHT
+                            : UI_EDGE_NONE;
+                ui_gesture_axis = 0;
+                ui_gesture_dragging = false;
+                ui_back_dx = 0;
+                ui_back_active = false;
+                ui_back_vertical = false;
+                ui_back_dy = 0;
+                ui_scroll_owned = false;
+                ui_scroll_dragging = false;
+                ui_scroll_anim = false;
+            } else {
+                const int tdx = s.x - ui_touch_start_x;
+                const int tdy = s.y - ui_touch_start_y;
+                if (!ui_gesture_dragging &&
+                    (abs(tdx) > 10 || abs(tdy) > 10)) {
+                    ui_gesture_dragging = true;
+                    ui_gesture_axis = abs(tdx) > abs(tdy) ? 1 : 2;
+                    if (!ui_touch_ignore && ui_edge_zone == UI_EDGE_LEFT &&
+                        ui_gesture_axis == 1 && tdx > 0 &&
+                        ui_screen != UI_SCREEN_WATCH) {
+                        ui_back_start(false);
+                        ui_back_dx = tdx;
+                    } else if (!ui_touch_ignore &&
+                               ui_edge_zone == UI_EDGE_BOTTOM &&
+                               ui_gesture_axis == 2 && tdy < 0 &&
+                               ui_screen != UI_SCREEN_WATCH) {
+                        ui_back_start(true);
+                        ui_back_dy = -tdy;
+                    } else if (ui_screen == UI_SCREEN_APP && ui_app_index == 0 &&
+                               ui_gesture_axis == 2 &&
+                               ui_edge_zone != UI_EDGE_TOP &&
+                               ui_edge_zone != UI_EDGE_BOTTOM) {
+                        ui_scroll_owned = true;
+                        ui_scroll_dragging = true;
+                        ui_scroll_drag_start = ui_scroll_y;
+                        ui_scroll_drag_y = ui_touch_start_y;
+                    }
+                }
+                if (ui_back_active) {
+                    if (ui_back_vertical) {
+                        const int tdyv = -(s.y - ui_touch_start_y);
+                        ui_back_dy = tdyv < 0 ? 0 : (tdyv > UI_H ? UI_H : tdyv);
+                    } else {
+                        ui_back_dx = tdx < 0 ? 0 : (tdx > UI_W ? UI_W : tdx);
+                    }
+                }
+                if (ui_scroll_owned) {
+                    ui_scroll_drag_to(ui_scroll_drag_start -
+                                      (float)(s.y - ui_scroll_drag_y));
+                }
             }
             ui_touch_last_x = s.x;
             ui_touch_last_y = s.y;
@@ -974,21 +1134,63 @@ static void ui_touch_poll(void)
                     if (abs(ui_touch_vx) > 700 || abs(ui_touch_vy) > 700) {
                         ui_sticky_ahead_until_ms = ui_now_ms() + 250;
                     }
-                    const bool edge_back =
-                        ui_touch_start_x < 100 &&
-                        (dx > 60 || ui_touch_vx > 900);
-                    if (edge_back || dx > 160) {
-                        ui_go_back();
-                    } else if (dt < 700 && abs(dx) < 24 && abs(dy) < 24) {
+                    const bool was_scroll = ui_scroll_owned;
+                    const bool was_back = ui_back_active;
+                    if (was_scroll) {
+                        ui_scroll_owned = false;
+                        ui_scroll_dragging = false;
+                        float v = -(float)ui_touch_vy;
+                        if (v > 3000.0f) v = 3000.0f;
+                        if (v < -3000.0f) v = -3000.0f;
+                        ui_scroll_v = v;
+                        ui_scroll_anim = true;
+                        ui_scroll_last_us = ui_now_us();
+                        ui_mark_all();
+                    } else if (was_back) {
+                        const bool was_vertical = ui_back_vertical;
+                        ui_back_active = false;
+                        ui_back_dx = 0;
+                        if (was_vertical) {
+                            if (ui_back_dy > UI_H / 3 || ui_touch_vy < -600) {
+                                ui_set_screen(UI_SCREEN_WATCH, 0);
+                            } else {
+                                ui_mark_all();
+                            }
+                            ui_back_dy = 0;
+                            ui_back_vertical = false;
+                        } else if (dx > UI_W / 3 || ui_touch_vx > 600) {
+                            ui_go_back();
+                        } else {
+                            ui_mark_all();
+                        }
+                    } else if (ui_gesture_dragging) {
+                        if (ui_gesture_axis == 1 && ui_edge_zone == UI_EDGE_LEFT &&
+                            dx > 36) {
+                            ui_go_back();
+                        } else if (ui_gesture_axis == 2 &&
+                                   ui_edge_zone == UI_EDGE_BOTTOM && dy < -60) {
+                            ui_set_screen(UI_SCREEN_WATCH, 0);
+                        } else if (ui_gesture_axis == 2 &&
+                                   ui_edge_zone == UI_EDGE_TOP && dy > 60) {
+                            ui_set_screen(UI_SCREEN_WATCH, 0);
+                        } else if (ui_gesture_axis == 2 &&
+                                   ui_screen == UI_SCREEN_WATCH && dy < -60) {
+                            ui_set_screen(UI_SCREEN_LAUNCHER, 0);
+                        }
+                    } else if (dt < 400 && abs(dx) < 10 && abs(dy) < 10) {
                         ui_handle_tap(s.x, s.y);
                     }
                 }
+                ui_scroll_owned = false;
+                ui_scroll_dragging = false;
+                ui_gesture_dragging = false;
+                ui_gesture_axis = 0;
+                ui_edge_zone = UI_EDGE_NONE;
             }
             ui_touch_prev = false;
         }
     }
 }
-
 int uni_ui_touch_history(uni_touch_sample_t *out, int max)
 {
     if (!out || max <= 0) {
@@ -1125,9 +1327,58 @@ static void ui_draw_launcher(ui_canvas_t *c)
     }
 }
 
+static void ui_draw_scroll(ui_canvas_t *c)
+{
+    ui_fill_rect(c, 0, 0, UI_W, UI_H, UI_COL_BG);
+    ui_draw_status_bar(c);
+
+    const int tw = ui_text_width("SCROLL TEST", 4);
+    ui_draw_text(c, (UI_W - tw) / 2, 44, 4, UI_COL_FG, "SCROLL TEST");
+
+    ui_canvas_t body = *c;
+    if (body.y0 < UI_SCROLL_TOP) {
+        body.y0 = UI_SCROLL_TOP;
+    }
+    ui_fill_rect(&body, 0, UI_SCROLL_TOP, UI_W, UI_H - UI_SCROLL_TOP, UI_COL_BG);
+
+    const int scroll = (int)(ui_scroll_y + 0.5f);
+    for (int i = 0; i < UI_SCROLL_ROWS; i++) {
+        const int y = UI_SCROLL_TOP + i * UI_SCROLL_ROW_H - scroll;
+        if (y + UI_SCROLL_ROW_H <= UI_SCROLL_TOP || y >= UI_H) {
+            continue;
+        }
+        const int x = 16;
+        const int w = UI_W - 44;
+        const int h = UI_SCROLL_ROW_H - 8;
+        const uint16_t col = UI_APP_COLORS[i % UI_APP_COUNT];
+        ui_fill_rect(&body, x, y + 4, w, h, UI_COL_BAR);
+        ui_fill_rect(&body, x, y + 4, 5, h, col);
+        char label[16];
+        snprintf(label, sizeof(label), "ROW %02d", i + 1);
+        ui_draw_text(&body, x + 18, y + 12, 3, UI_COL_FG, label);
+        ui_draw_text(&body, x + 18, y + 36, 2, UI_COL_DIM, "SWIPE / FLING");
+    }
+
+    const int max = (int)ui_scroll_max();
+    if (max > 0) {
+        const int track_x = UI_W - 10;
+        const int track_y = UI_SCROLL_TOP;
+        const int track_h = UI_H - UI_SCROLL_TOP - 4;
+        const int thumb_h = track_h * (UI_H - UI_SCROLL_TOP) / UI_SCROLL_CONTENT_H;
+        const int thumb_y = track_y + (track_h - thumb_h) * (int)(ui_scroll_y * 100.0f) / (max * 100);
+        ui_fill_rect(&body, track_x, track_y, 4, track_h, UI_COL_DIM);
+        ui_fill_rect(&body, track_x, thumb_y, 4, thumb_h < 12 ? 12 : thumb_h, UI_COL_CYAN);
+    }
+}
+
 static void ui_draw_app(ui_canvas_t *c)
 {
     const int index = (ui_app_index >= 0 && ui_app_index < UI_APP_COUNT) ? ui_app_index : 0;
+    if (index == 0) {
+        ui_draw_scroll(c);
+        return;
+    }
+
     ui_draw_status_bar(c);
 
     const char *title = UI_APP_TITLES[index];
@@ -1186,6 +1437,54 @@ static void ui_draw_split(uint16_t *buf, int buf_x0, int x0, int x1, int y0, int
     }
 }
 
+static void ui_back_start(bool vertical)
+{
+    if (!ui_back_snap || ui_screen == UI_SCREEN_WATCH) {
+        return;
+    }
+
+    const size_t bytes = (size_t)UI_W * UI_H * 2;
+    const uint16_t *cur = NULL;
+    if (ui_screen == UI_SCREEN_LAUNCHER) {
+        cur = ui_cache[0];
+    } else if (ui_screen == UI_SCREEN_APP && ui_app_index >= 0 &&
+               ui_app_index < UI_APP_COUNT) {
+        cur = ui_cache[1 + ui_app_index];
+    }
+    if (cur) {
+        memcpy(ui_back_snap, cur, bytes);
+    } else {
+        memset(ui_back_snap, 0, bytes);
+        ui_draw_split(ui_back_snap, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
+    }
+
+    if (ui_back_prev) {
+        const int saved_screen = ui_screen;
+        const int saved_app = ui_app_index;
+        if (vertical) {
+            ui_screen = UI_SCREEN_WATCH;
+            ui_app_index = 0;
+            memset(ui_back_prev, 0, bytes);
+            ui_draw_split(ui_back_prev, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
+            ui_screen = saved_screen;
+            ui_app_index = saved_app;
+        } else if (saved_screen == UI_SCREEN_APP && ui_cache_ready[0]) {
+            memcpy(ui_back_prev, ui_cache[0], bytes);
+        } else {
+            ui_screen = saved_screen == UI_SCREEN_APP ? UI_SCREEN_LAUNCHER
+                                                      : UI_SCREEN_WATCH;
+            ui_app_index = 0;
+            memset(ui_back_prev, 0, bytes);
+            ui_draw_split(ui_back_prev, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
+            ui_screen = saved_screen;
+            ui_app_index = saved_app;
+        }
+    }
+    ui_back_vertical = vertical;
+    ui_back_dx = 0;
+    ui_back_dy = 0;
+    ui_back_active = true;
+}
 static void ui_handle_tap(int x, int y)
 {
     if (ui_screen == UI_SCREEN_WATCH) {
@@ -1205,6 +1504,9 @@ static void ui_handle_tap(int x, int y)
         return;
     }
     if (ui_screen == UI_SCREEN_APP) {
+        if (ui_app_index == 0) {
+            return;
+        }
         ui_set_screen(UI_SCREEN_LAUNCHER, 0);
     }
 }
@@ -1364,6 +1666,73 @@ static void ui_frame_task(void *arg)
 #if CONFIG_UNI_FRAME_BENCH
         ui_bench_step();
 #endif
+        if (ui_screen == UI_SCREEN_APP && ui_app_index == 0) {
+            ui_scroll_tick();
+        }
+
+        if (ui_back_active && ui_back_snap) {
+            if (te_ok && !uni_display_v2_wait_te(plan_te, 60)) {
+                te_ok = false;
+            }
+            const uint32_t period = uni_display_v2_te_period() ? uni_display_v2_te_period() : 16650;
+            const uint32_t blank = uni_display_v2_te_blank();
+            const uint32_t te_rise = uni_display_v2_te_rise();
+            const float row_us = (float)(period - blank) / (float)UI_H;
+            const uint32_t scan_start = te_rise + blank;
+            const bool vertical = ui_back_vertical;
+            const int dx = ui_back_dx < 0 ? 0
+                         : (ui_back_dx > UI_W ? UI_W : ui_back_dx);
+            const int dy = ui_back_dy < 0 ? 0
+                         : (ui_back_dy > UI_H ? UI_H : ui_back_dy);
+            const int sheet_top = UI_H - dy;
+            for (int b = 0; b < UI_NBANDS; b++) {
+                const int y = b * UI_BAND;
+                const int rows = (UI_H - y) < UI_BAND ? (UI_H - y) : UI_BAND;
+                uint16_t *dst = uni_display_v2_buffer();
+                for (int r = 0; r < rows; r++) {
+                    uint16_t *d = dst + (size_t)r * UI_W;
+                    const int gy = y + r;
+                    const uint16_t *src = ui_back_snap + (size_t)gy * UI_W;
+                    if (vertical) {
+                        if (gy < sheet_top || !ui_back_prev) {
+                            memcpy(d, src, (size_t)UI_W * 2);
+                        } else {
+                            const uint16_t *wat = ui_back_prev +
+                                                  (size_t)(gy - sheet_top) * UI_W;
+                            memcpy(d, wat, (size_t)UI_W * 2);
+                        }
+                        if (gy == sheet_top && sheet_top >= 0 &&
+                            sheet_top < UI_H) {
+                            for (int x = 0; x < UI_W; x++) {
+                                d[x] = UI_COL_CYAN;
+                            }
+                        }
+                    } else {
+                        const uint16_t *prev = ui_back_prev
+                                                   ? ui_back_prev + (size_t)gy * UI_W
+                                                   : NULL;
+                        for (int x = 0; x < dx; x++) {
+                            d[x] = prev ? prev[x] : UI_COL_BAR;
+                        }
+                        for (int x = 0; x < UI_W - dx; x++) {
+                            d[x + dx] = src[x];
+                        }
+                        if (dx > 0 && dx < UI_W) {
+                            d[dx - 1] = UI_COL_CYAN;
+                        }
+                    }
+                }
+                if (te_ok) {
+                    const uint32_t t = scan_start +
+                                       (uint32_t)((float)(y + rows) * row_us) + 40u;
+                    ui_wait_until(t);
+                }
+                uni_display_v2_send(y, rows);
+            }
+            uni_display_v2_wait_idle();
+            plan_te = uni_display_v2_te_count() + 1;
+            continue;
+        }
 
         if (ui_full_redraw && ui_full_canvas) {
             const uint32_t t0 = ui_now_us();
@@ -1591,7 +1960,19 @@ bool uni_ui_begin(void)
         ESP_LOGW(UNI_UI_TAG, "watch background allocation failed");
     }
 
+    ui_back_snap = (uint16_t *)heap_caps_malloc((size_t)UI_W * UI_H * 2, MALLOC_CAP_SPIRAM);
+    if (!ui_back_snap) {
+        ESP_LOGW(UNI_UI_TAG, "back-swipe snapshot allocation failed");
+    }
+    ui_back_prev = (uint16_t *)heap_caps_malloc((size_t)UI_W * UI_H * 2, MALLOC_CAP_SPIRAM);
+    if (!ui_back_prev) {
+        ESP_LOGW(UNI_UI_TAG, "back-swipe previous allocation failed");
+    }
+
     for (int i = 0; i < UI_CACHE_COUNT; i++) {
+        if (i == 1) {
+            continue;
+        }
         ui_cache[i] = (uint16_t *)heap_caps_malloc((size_t)UI_W * UI_H * 2, MALLOC_CAP_SPIRAM);
         if (!ui_cache[i]) {
             ESP_LOGW(UNI_UI_TAG, "screen cache %d allocation failed", i);
@@ -1603,7 +1984,7 @@ bool uni_ui_begin(void)
     xTaskCreatePinnedToCore(ui_helper_task, "uni_helper", 4096, NULL, 10, NULL, 0);
 
     for (int i = 0; i < UI_CACHE_COUNT; i++) {
-        if (!ui_cache[i]) {
+        if (i == 1 || !ui_cache[i]) {
             continue;
         }
         memset(ui_cache[i], 0, (size_t)UI_W * UI_H * 2);
