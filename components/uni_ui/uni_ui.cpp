@@ -58,6 +58,7 @@ static const char *UNI_UI_TAG = "UNI_UI";
 
 #define UI_W UNI_DISPLAY_V2_WIDTH
 #define UI_H UNI_DISPLAY_V2_HEIGHT
+#define UI_SEND_ROWS UNI_DISPLAY_V2_BAND_ROWS
 #define UI_BAND UNI_DISPLAY_V2_BAND_ROWS
 #define UI_NBANDS ((UI_H + UI_BAND - 1) / UI_BAND)
 
@@ -252,6 +253,153 @@ static void ui_draw_text(ui_canvas_t *c, int x, int y, int scale, uint16_t color
     }
 }
 
+/* ---------------- unitem ---------------- */
+
+#define UNITEM_MAX 128
+
+enum {
+    UNITEM_NONE,
+    UNITEM_RECT,
+    UNITEM_CIRCLE,
+    UNITEM_TEXT,
+};
+
+typedef struct {
+    uint8_t kind;
+    int x;
+    int y;
+    int w;
+    int h;
+    int r;
+    uint16_t color;
+    const char *text;
+    int scale;
+    int16_t b[4];
+    bool shown;
+} unitem;
+
+static unitem ui_watch_items[UNITEM_MAX];
+static int ui_watch_item_count;
+static unitem ui_launcher_items[UNITEM_MAX];
+static int ui_launcher_item_count;
+static unitem ui_scroll_items[UNITEM_MAX];
+static int ui_scroll_item_count;
+static unitem ui_pong_items[UNITEM_MAX];
+static int ui_pong_item_count;
+static char ui_scroll_row_text[24][16];
+static char ui_pong_row_text[24][24];
+
+static unitem *unitem_alloc(unitem *items, int *count)
+{
+    if (*count >= UNITEM_MAX) {
+        return NULL;
+    }
+    unitem *it = &items[(*count)++];
+    *it = (unitem){};
+    return it;
+}
+
+static void unitem_commit(unitem *it)
+{
+    switch (it->kind) {
+    case UNITEM_RECT:
+        it->b[0] = (int16_t)it->x;
+        it->b[1] = (int16_t)it->y;
+        it->b[2] = (int16_t)(it->x + it->w - 1);
+        it->b[3] = (int16_t)(it->y + it->h - 1);
+        break;
+    case UNITEM_CIRCLE:
+        it->b[0] = (int16_t)(it->x - it->r);
+        it->b[1] = (int16_t)(it->y - it->r);
+        it->b[2] = (int16_t)(it->x + it->r);
+        it->b[3] = (int16_t)(it->y + it->r);
+        break;
+    case UNITEM_TEXT: {
+        const int tw = it->text ? ui_text_width(it->text, it->scale) : 0;
+        const int th = UI_FONT_H * it->scale;
+        it->b[0] = (int16_t)it->x;
+        it->b[1] = (int16_t)it->y;
+        it->b[2] = (int16_t)(it->x + tw - 1);
+        it->b[3] = (int16_t)(it->y + th - 1);
+        break;
+    }
+    default:
+        it->b[0] = it->b[1] = 0;
+        it->b[2] = it->b[3] = -1;
+        break;
+    }
+    it->shown = true;
+}
+
+static unitem *unitem_rect(unitem *items, int *count, int x, int y, int w, int h, uint16_t color)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_RECT;
+    it->x = x;
+    it->y = y;
+    it->w = w;
+    it->h = h;
+    it->color = color;
+    unitem_commit(it);
+    return it;
+}
+
+static unitem *unitem_circle(unitem *items, int *count, int x, int y, int r, uint16_t color)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_CIRCLE;
+    it->x = x;
+    it->y = y;
+    it->r = r;
+    it->color = color;
+    unitem_commit(it);
+    return it;
+}
+
+static unitem *unitem_text(unitem *items, int *count, int x, int y, int scale, uint16_t color, const char *text)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_TEXT;
+    it->x = x;
+    it->y = y;
+    it->scale = scale;
+    it->color = color;
+    it->text = text;
+    unitem_commit(it);
+    return it;
+}
+
+static void unitem_draw(const unitem *it, ui_canvas_t *c)
+{
+    if (!it->shown || it->b[2] < c->x0 || it->b[0] > c->x1 ||
+        it->b[3] < c->y0 || it->b[1] > c->y1) {
+        return;
+    }
+    switch (it->kind) {
+    case UNITEM_RECT:
+        ui_fill_rect(c, it->x, it->y, it->w, it->h, it->color);
+        break;
+    case UNITEM_CIRCLE:
+        ui_fill_circle(c, it->x, it->y, it->r, it->color);
+        break;
+    case UNITEM_TEXT:
+        ui_draw_text(c, it->x, it->y, it->scale, it->color, it->text);
+        break;
+    default:
+        break;
+    }
+}
+
+static void unitem_draw_all(const unitem *items, int count, ui_canvas_t *c)
+{
+    for (int i = 0; i < count; i++) {
+        unitem_draw(&items[i], c);
+    }
+}
+
 /* ---------------- apps ---------------- */
 
 #define UI_APP_COUNT 7
@@ -359,8 +507,18 @@ static bool ui_gesture_dragging;
 
 #define UI_SCROLL_ROWS 24
 #define UI_SCROLL_ROW_H 56
-#define UI_SCROLL_TOP 80
+#define UI_SCROLL_TOP 0
 #define UI_SCROLL_CONTENT_H (UI_SCROLL_ROWS * UI_SCROLL_ROW_H + 16)
+#define UI_STATUS_H 0
+#define UI_SYSTEM_BOTTOM 0
+#define UI_PONG_TOP UI_SYSTEM_BOTTOM
+#define UI_PONG_ROWS 24
+#define UI_PONG_ROW_H 56
+#define UI_PONG_CONTENT_H (UI_PONG_ROWS * UI_PONG_ROW_H + 16)
+#define UI_LAUNCH_TOP UI_SYSTEM_BOTTOM
+#define UI_LAUNCH_ROW_H 130
+#define UI_LAUNCH_ROWS ((UI_APP_COUNT + 1) / 2)
+#define UI_LAUNCH_BODY_H (UI_LAUNCH_ROWS * UI_LAUNCH_ROW_H)
 static float ui_scroll_y;
 static float ui_scroll_v;
 static float ui_scroll_drag_start;
@@ -461,8 +619,19 @@ static bool ui_any_dirty(void)
 
 static float ui_scroll_max(void)
 {
-    const float view = (float)(UI_H - UI_SCROLL_TOP);
-    const float range = (float)UI_SCROLL_CONTENT_H - view;
+    float content = 0;
+    float view = 0;
+    if (ui_screen == UI_SCREEN_LAUNCHER) {
+        content = (float)UI_LAUNCH_BODY_H;
+        view = (float)(UI_H - UI_LAUNCH_TOP);
+    } else if (ui_screen == UI_SCREEN_APP && ui_app_index == 0) {
+        content = (float)UI_SCROLL_CONTENT_H;
+        view = (float)(UI_H - UI_SCROLL_TOP);
+    } else if (ui_screen == UI_SCREEN_APP && ui_app_index == 1) {
+        content = (float)UI_PONG_CONTENT_H;
+        view = (float)(UI_H - UI_PONG_TOP);
+    }
+    const float range = content - view;
     return range > 0 ? range : 0;
 }
 
@@ -543,25 +712,13 @@ static void ui_set_screen(int screen, int app)
     ui_clear_damage();
     ui_aod = false;
     ui_last_interaction_ms = ui_now_ms();
-    if (screen == UI_SCREEN_APP && app == 0) {
+    if ((screen == UI_SCREEN_APP && app <= 1) ||
+        screen == UI_SCREEN_LAUNCHER) {
         ui_scroll_reset();
     }
     ui_full_source = NULL;
-    if (screen == UI_SCREEN_LAUNCHER && ui_cache_ready[0]) {
-        ui_cache_update_top(ui_cache[0]);
-        ui_full_source = ui_cache[0];
-    } else if (screen == UI_SCREEN_APP && app > 0 && app < UI_APP_COUNT &&
-               ui_cache_ready[1 + app]) {
-        ui_cache_update_top(ui_cache[1 + app]);
-        ui_full_source = ui_cache[1 + app];
-    } else if (screen == UI_SCREEN_WATCH && ui_watch_bg_ready) {
-        ui_full_source = ui_watch_bg;
-    }
-    if (ui_full_canvas) {
-        ui_full_redraw = true;
-    } else {
-        ui_mark_all();
-    }
+    ui_full_redraw = false;
+    ui_mark_all();
     ESP_LOGI(UNI_UI_TAG, "screen %d app %d", screen, app);
 }
 
@@ -1038,15 +1195,7 @@ static void ui_touch_poll(void)
                     ui_aod = false;
                     ui_touch_ignore = true;
                     uni_display_v2_set_brightness(180);
-                    if (ui_watch_bg_ready && ui_screen == UI_SCREEN_WATCH) {
-                        ui_clear_damage();
-                        ui_watch_mark_dynamic();
-                    } else if (ui_full_canvas) {
-                        ui_clear_damage();
-                        ui_full_redraw = true;
-                    } else {
-                        ui_mark_all();
-                    }
+                    ui_mark_all();
                     ESP_LOGI(UNI_UI_TAG, "AOD wake");
                 } else {
                     ui_touch_ignore = false;
@@ -1086,8 +1235,9 @@ static void ui_touch_poll(void)
                                ui_screen != UI_SCREEN_WATCH) {
                         ui_back_start(true);
                         ui_back_dy = -tdy;
-                    } else if (ui_screen == UI_SCREEN_APP && ui_app_index == 0 &&
-                               ui_gesture_axis == 2 &&
+                    } else if (ui_gesture_axis == 2 &&
+                               (ui_screen == UI_SCREEN_LAUNCHER ||
+                                (ui_screen == UI_SCREEN_APP && ui_app_index <= 1)) &&
                                ui_edge_zone != UI_EDGE_TOP &&
                                ui_edge_zone != UI_EDGE_BOTTOM) {
                         ui_scroll_owned = true;
@@ -1239,55 +1389,48 @@ bool uni_ui_touch_at(uint32_t t_us, int *x, int *y, bool *down)
 
 static void ui_draw_status_bar(ui_canvas_t *c)
 {
-    if (c->y0 >= 40) {
-        return;
-    }
-    ui_fill_rect(c, 0, 0, UI_W, 36, UI_COL_BAR);
-    ui_draw_text(c, 16, 9, 3, UI_COL_FG, "UNI");
-    const int tw = ui_text_width(ui_time_str, 2);
-    ui_draw_text(c, (UI_W - tw) / 2, 11, 2, UI_COL_FG, ui_time_str);
-
-    const int bx = UI_W - 80;
-    const int by = 8;
-    ui_fill_rect(c, bx, by, 66, 20, UI_COL_DIM);
-    ui_fill_rect(c, bx + 2, by + 2, 62, 16, UI_COL_BG);
-    const int pct = ui_battery_pct < 0 ? 67 : ui_battery_pct;
-    const int fill = (44 * pct) / 100;
-    uint16_t bcol = ui_battery_charging ? UI_COL_CYAN
-                                        : (pct > 50 ? UI_COL_GREEN
-                                                    : (pct > 30 ? UI_COL_ORANGE : UI_COL_PINK));
-    if (fill > 0) {
-        ui_fill_rect(c, bx + 4, by + 4, fill, 12, bcol);
-    }
-    ui_fill_rect(c, bx + 68, by + 6, 3, 8, UI_COL_DIM);
-
-    if (c->y1 >= 36) {
-        ui_fill_rect(c, 0, 36, UI_W, 2, UI_COL_DIM);
-    }
+    (void)c;
 }
-
 static void ui_cache_update_top(uint16_t *canvas)
 {
+    if (canvas == ui_cache[0]) {
+        memset(canvas, 0, (size_t)UI_W * UI_STATUS_H * 2);
+        ui_canvas_t top = {canvas, 0, 0, UI_W - 1, 0, UI_STATUS_H - 1, UI_W};
+        ui_draw_status_bar(&top);
+        return;
+    }
     memset(canvas, 0, (size_t)UI_W * 40 * 2);
     ui_canvas_t top = {canvas, 0, 0, UI_W - 1, 0, 39, UI_W};
     ui_draw_status_bar(&top);
 }
 
-static void ui_draw_watch(ui_canvas_t *c)
+static void ui_watch_layout(void)
 {
-    ui_draw_status_bar(c);
+    ui_watch_item_count = 0;
+    unitem_rect(ui_watch_items, &ui_watch_item_count, 0, 0, UI_W, UI_H, UI_COL_BG);
 
     const int tw = ui_text_width(ui_time_str, 10);
-    ui_draw_text(c, (UI_W - tw) / 2, 150, 10, UI_COL_FG, ui_time_str);
+    unitem_text(ui_watch_items, &ui_watch_item_count,
+                (UI_W - tw) / 2, 150, 10, UI_COL_FG, ui_time_str);
 
     const int dw = ui_text_width(ui_date_str, 3);
-    ui_draw_text(c, (UI_W - dw) / 2, 260, 3, UI_COL_DIM, ui_date_str);
+    unitem_text(ui_watch_items, &ui_watch_item_count,
+                (UI_W - dw) / 2, 260, 3, UI_COL_DIM, ui_date_str);
 
     const int sw = ui_text_width(ui_sec_str, 4);
-    ui_draw_text(c, (UI_W - sw) / 2, 320, 4, ui_accent, ui_sec_str);
+    unitem_text(ui_watch_items, &ui_watch_item_count,
+                (UI_W - sw) / 2, 320, 4, ui_accent, ui_sec_str);
 
-    ui_fill_rect(c, 20, 464, UI_W - 40, 2, UI_COL_DIM);
-    ui_fill_circle(c, ui_dot_x, 465, 7, ui_accent);
+    unitem_rect(ui_watch_items, &ui_watch_item_count,
+                20, 464, UI_W - 40, 2, UI_COL_DIM);
+    unitem_circle(ui_watch_items, &ui_watch_item_count,
+                  ui_dot_x, 465, 7, ui_accent);
+}
+
+static void ui_draw_watch(ui_canvas_t *c)
+{
+    unitem_draw_all(ui_watch_items, ui_watch_item_count, c);
+    ui_draw_status_bar(c);
 }
 
 static void ui_watch_mark_dynamic(void)
@@ -1306,57 +1449,83 @@ static void ui_tile_rect(int i, int *x, int *y, int *w, int *h)
     *w = 180;
     *h = 92;
     *x = 20 + col * 195;
-    *y = 80 + row * 100;
+    *y = UI_LAUNCH_TOP + row * UI_LAUNCH_ROW_H - (int)(ui_scroll_y + 0.5f);
 }
 
-static void ui_draw_launcher(ui_canvas_t *c)
+static void ui_launcher_layout(void)
 {
-    ui_draw_status_bar(c);
-
-    const int tw = ui_text_width("APPS", 4);
-    ui_draw_text(c, (UI_W - tw) / 2, 46, 4, UI_COL_FG, "APPS");
+    ui_launcher_item_count = 0;
+    unitem_rect(ui_launcher_items, &ui_launcher_item_count,
+                0, 0, UI_W, UI_H, UI_COL_BG);
 
     for (int i = 0; i < UI_APP_COUNT; i++) {
         int x, y, w, h;
         ui_tile_rect(i, &x, &y, &w, &h);
-        ui_fill_rect(c, x, y, w, h, UI_COL_BAR);
-        ui_fill_rect(c, x, y, w, 3, UI_APP_COLORS[i]);
-        ui_fill_circle(c, x + 32, y + h / 2, 18, UI_APP_COLORS[i]);
-        ui_draw_text(c, x + 64, y + 18, 3, UI_COL_FG, UI_APP_LABELS[i]);
-        ui_draw_text(c, x + 64, y + 56, 2, UI_COL_DIM, "OPEN");
+        unitem_rect(ui_launcher_items, &ui_launcher_item_count,
+                    x, y, w, h, UI_COL_BAR);
+        unitem_rect(ui_launcher_items, &ui_launcher_item_count,
+                    x, y, w, 3, UI_APP_COLORS[i]);
+        unitem_circle(ui_launcher_items, &ui_launcher_item_count,
+                      x + 32, y + h / 2, 18, UI_APP_COLORS[i]);
+        unitem_text(ui_launcher_items, &ui_launcher_item_count,
+                    x + 64, y + 18, 3, UI_COL_FG, UI_APP_LABELS[i]);
+        unitem_text(ui_launcher_items, &ui_launcher_item_count,
+                    x + 64, y + 56, 2, UI_COL_DIM, "OPEN");
     }
 }
 
-static void ui_draw_scroll(ui_canvas_t *c)
+static void ui_draw_launcher(ui_canvas_t *c)
 {
-    ui_fill_rect(c, 0, 0, UI_W, UI_H, UI_COL_BG);
-    ui_draw_status_bar(c);
-
-    const int tw = ui_text_width("SCROLL TEST", 4);
-    ui_draw_text(c, (UI_W - tw) / 2, 44, 4, UI_COL_FG, "SCROLL TEST");
-
     ui_canvas_t body = *c;
-    if (body.y0 < UI_SCROLL_TOP) {
-        body.y0 = UI_SCROLL_TOP;
+    if (body.y0 < UI_LAUNCH_TOP) {
+        body.y0 = UI_LAUNCH_TOP;
     }
-    ui_fill_rect(&body, 0, UI_SCROLL_TOP, UI_W, UI_H - UI_SCROLL_TOP, UI_COL_BG);
+
+    unitem_draw(&ui_launcher_items[0], c);
+    for (int i = 1; i < ui_launcher_item_count; i++) {
+        unitem_draw(&ui_launcher_items[i], &body);
+    }
+    ui_draw_status_bar(c);
+}
+
+static void ui_scroll_layout(void);
+static void ui_pong_layout(void);
+
+static void ui_layout_current(void)
+{
+    if (ui_screen == UI_SCREEN_LAUNCHER) {
+        ui_launcher_layout();
+    } else if (ui_screen == UI_SCREEN_WATCH) {
+        ui_watch_layout();
+    } else if (ui_screen == UI_SCREEN_APP && ui_app_index == 0) {
+        ui_scroll_layout();
+    } else if (ui_screen == UI_SCREEN_APP && ui_app_index == 1) {
+        ui_pong_layout();
+    }
+}
+
+static void ui_scroll_layout(void)
+{
+    ui_scroll_item_count = 0;
+    unitem_rect(ui_scroll_items, &ui_scroll_item_count,
+                0, 0, UI_W, UI_H, UI_COL_BG);
 
     const int scroll = (int)(ui_scroll_y + 0.5f);
     for (int i = 0; i < UI_SCROLL_ROWS; i++) {
         const int y = UI_SCROLL_TOP + i * UI_SCROLL_ROW_H - scroll;
-        if (y + UI_SCROLL_ROW_H <= UI_SCROLL_TOP || y >= UI_H) {
-            continue;
-        }
         const int x = 16;
         const int w = UI_W - 44;
         const int h = UI_SCROLL_ROW_H - 8;
         const uint16_t col = UI_APP_COLORS[i % UI_APP_COUNT];
-        ui_fill_rect(&body, x, y + 4, w, h, UI_COL_BAR);
-        ui_fill_rect(&body, x, y + 4, 5, h, col);
-        char label[16];
-        snprintf(label, sizeof(label), "ROW %02d", i + 1);
-        ui_draw_text(&body, x + 18, y + 12, 3, UI_COL_FG, label);
-        ui_draw_text(&body, x + 18, y + 36, 2, UI_COL_DIM, "SWIPE / FLING");
+        unitem_rect(ui_scroll_items, &ui_scroll_item_count,
+                    x, y + 4, w, h, UI_COL_BAR);
+        unitem_rect(ui_scroll_items, &ui_scroll_item_count,
+                    x, y + 4, 5, h, col);
+        snprintf(ui_scroll_row_text[i], sizeof(ui_scroll_row_text[i]), "ROW %02d", i + 1);
+        unitem_text(ui_scroll_items, &ui_scroll_item_count,
+                    x + 18, y + 12, 3, UI_COL_FG, ui_scroll_row_text[i]);
+        unitem_text(ui_scroll_items, &ui_scroll_item_count,
+                    x + 18, y + 36, 2, UI_COL_DIM, "SWIPE / FLING");
     }
 
     const int max = (int)ui_scroll_max();
@@ -1366,9 +1535,72 @@ static void ui_draw_scroll(ui_canvas_t *c)
         const int track_h = UI_H - UI_SCROLL_TOP - 4;
         const int thumb_h = track_h * (UI_H - UI_SCROLL_TOP) / UI_SCROLL_CONTENT_H;
         const int thumb_y = track_y + (track_h - thumb_h) * (int)(ui_scroll_y * 100.0f) / (max * 100);
-        ui_fill_rect(&body, track_x, track_y, 4, track_h, UI_COL_DIM);
-        ui_fill_rect(&body, track_x, thumb_y, 4, thumb_h < 12 ? 12 : thumb_h, UI_COL_CYAN);
+        unitem_rect(ui_scroll_items, &ui_scroll_item_count,
+                    track_x, track_y, 4, track_h, UI_COL_DIM);
+        unitem_rect(ui_scroll_items, &ui_scroll_item_count,
+                    track_x, thumb_y, 4, thumb_h < 12 ? 12 : thumb_h, UI_COL_CYAN);
     }
+}
+
+static void ui_draw_scroll(ui_canvas_t *c)
+{
+    ui_canvas_t body = *c;
+    if (body.y0 < UI_SCROLL_TOP) {
+        body.y0 = UI_SCROLL_TOP;
+    }
+    unitem_draw(&ui_scroll_items[0], c);
+    for (int i = 1; i < ui_scroll_item_count; i++) {
+        unitem_draw(&ui_scroll_items[i], &body);
+    }
+    ui_draw_status_bar(c);
+}
+
+static void ui_pong_layout(void)
+{
+    ui_pong_item_count = 0;
+    unitem_rect(ui_pong_items, &ui_pong_item_count,
+                0, 0, UI_W, UI_H, UI_COL_FG);
+
+    const int scroll = (int)(ui_scroll_y + 0.5f);
+    for (int i = 0; i < UI_PONG_ROWS; i++) {
+        const int y = UI_PONG_TOP + i * UI_PONG_ROW_H - scroll;
+        const int h = UI_PONG_ROW_H - 8;
+        unitem_rect(ui_pong_items, &ui_pong_item_count,
+                    20, y + 4, UI_W - 40, h, UI_COL_BAR);
+        unitem_rect(ui_pong_items, &ui_pong_item_count,
+                    20, y + 4, 5, h, UI_APP_COLORS[1]);
+        snprintf(ui_pong_row_text[i], sizeof(ui_pong_row_text[i]), "PONG ROW %02d", i + 1);
+        unitem_text(ui_pong_items, &ui_pong_item_count,
+                    40, y + 16, 3, UI_COL_FG, ui_pong_row_text[i]);
+        unitem_text(ui_pong_items, &ui_pong_item_count,
+                    40, y + 40, 2, UI_COL_DIM, "SCROLL TEST");
+    }
+
+    const int max = (int)ui_scroll_max();
+    if (max > 0) {
+        const int track_x = UI_W - 6;
+        const int track_y = UI_PONG_TOP;
+        const int track_h = UI_H - UI_PONG_TOP - 4;
+        const int thumb_h = track_h * (UI_H - UI_PONG_TOP) / UI_PONG_CONTENT_H;
+        const int thumb_y = track_y + (track_h - thumb_h) * (int)(ui_scroll_y * 100.0f) / (max * 100);
+        unitem_rect(ui_pong_items, &ui_pong_item_count,
+                    track_x, track_y, 4, track_h, UI_COL_DIM);
+        unitem_rect(ui_pong_items, &ui_pong_item_count,
+                    track_x, thumb_y, 4, thumb_h < 12 ? 12 : thumb_h, UI_COL_CYAN);
+    }
+}
+
+static void ui_draw_pong(ui_canvas_t *c)
+{
+    ui_canvas_t body = *c;
+    if (body.y0 < UI_PONG_TOP) {
+        body.y0 = UI_PONG_TOP;
+    }
+    unitem_draw(&ui_pong_items[0], c);
+    for (int i = 1; i < ui_pong_item_count; i++) {
+        unitem_draw(&ui_pong_items[i], &body);
+    }
+    ui_draw_status_bar(c);
 }
 
 static void ui_draw_app(ui_canvas_t *c)
@@ -1378,7 +1610,12 @@ static void ui_draw_app(ui_canvas_t *c)
         ui_draw_scroll(c);
         return;
     }
+    if (index == 1) {
+        ui_draw_pong(c);
+        return;
+    }
 
+    ui_fill_rect(c, 0, 0, UI_W, UI_H, UI_COL_BG);
     ui_draw_status_bar(c);
 
     const char *title = UI_APP_TITLES[index];
@@ -1423,6 +1660,7 @@ static void ui_helper_task(void *arg)
 
 static void ui_draw_split(uint16_t *buf, int buf_x0, int x0, int x1, int y0, int y1, int stride)
 {
+    ui_layout_current();
     const int width = x1 - x0 + 1;
     if (ui_half_go && width >= 160) {
         const int mid = x0 + width / 2;
@@ -1445,7 +1683,7 @@ static void ui_back_start(bool vertical)
 
     const size_t bytes = (size_t)UI_W * UI_H * 2;
     const uint16_t *cur = NULL;
-    if (ui_screen == UI_SCREEN_LAUNCHER) {
+    if (ui_screen == UI_SCREEN_LAUNCHER && ui_scroll_y < 0.5f) {
         cur = ui_cache[0];
     } else if (ui_screen == UI_SCREEN_APP && ui_app_index >= 0 &&
                ui_app_index < UI_APP_COUNT) {
@@ -1624,15 +1862,7 @@ static void ui_bench_step(void)
         ui_aod = false;
         ui_last_interaction_ms = now;
         uni_display_v2_set_brightness(180);
-        if (ui_watch_bg_ready && ui_screen == UI_SCREEN_WATCH) {
-            ui_clear_damage();
-            ui_watch_mark_dynamic();
-        } else if (ui_full_canvas) {
-            ui_clear_damage();
-            ui_full_redraw = true;
-        } else {
-            ui_mark_all();
-        }
+        ui_mark_all();
         ui_bench_next_ms = now + 1500;
         ui_bench_state = 7;
         break;
@@ -1666,7 +1896,8 @@ static void ui_frame_task(void *arg)
 #if CONFIG_UNI_FRAME_BENCH
         ui_bench_step();
 #endif
-        if (ui_screen == UI_SCREEN_APP && ui_app_index == 0) {
+        if (ui_screen == UI_SCREEN_LAUNCHER ||
+            (ui_screen == UI_SCREEN_APP && ui_app_index <= 1)) {
             ui_scroll_tick();
         }
 
@@ -1758,7 +1989,7 @@ static void ui_frame_task(void *arg)
 
             for (int b = 0; b < UI_NBANDS; b++) {
                 const int y = b * UI_BAND;
-                const int rows = (UI_H - y) < UI_BAND ? (UI_H - y) : UI_BAND;
+                const int rows = (UI_H - y) < UI_SEND_ROWS ? (UI_H - y) : UI_SEND_ROWS;
                 uint16_t *dst = uni_display_v2_buffer();
                 memcpy(dst, src + (size_t)y * UI_W, (size_t)rows * UI_W * 2);
                 if (pace) {
@@ -1874,7 +2105,7 @@ static void ui_frame_task(void *arg)
             }
             const int w = x1 - x0 + 1;
             const int y = b * UI_BAND;
-            const int rows = (UI_H - y) < UI_BAND ? (UI_H - y) : UI_BAND;
+            const int rows = (UI_H - y) < UI_SEND_ROWS ? (UI_H - y) : UI_SEND_ROWS;
             uint16_t *buf = uni_display_v2_buffer();
             memset(buf, 0, (size_t)w * rows * 2);
             ui_draw_split(buf, x0, x0, x1, y, y + rows - 1, w);
@@ -1942,13 +2173,9 @@ bool uni_ui_begin(void)
     ui_dot_x = 22;
     ui_clear_damage();
 
-    ui_full_canvas = (uint16_t *)heap_caps_malloc((size_t)UI_W * UI_H * 2, MALLOC_CAP_SPIRAM);
-    if (ui_full_canvas) {
-        ui_full_redraw = true;
-    } else {
-        ESP_LOGW(UNI_UI_TAG, "full canvas allocation failed, using partial redraws");
-        ui_mark_all();
-    }
+    ui_full_canvas = NULL;
+    ui_full_redraw = false;
+    ui_mark_all();
 
     ui_watch_bg = (uint16_t *)heap_caps_malloc((size_t)UI_W * UI_H * 2, MALLOC_CAP_SPIRAM);
     if (ui_watch_bg) {
@@ -2000,7 +2227,7 @@ bool uni_ui_begin(void)
     }
     ui_screen = UI_SCREEN_WATCH;
     ui_app_index = 0;
-    ui_full_source = ui_watch_bg_ready ? ui_watch_bg : NULL;
+    ui_full_source = NULL;
 
     xTaskCreatePinnedToCore(ui_frame_task, "uni_ui", 6144, NULL, 8, NULL, 1);
     ESP_LOGI(UNI_UI_TAG, "Uni UI shell started");
