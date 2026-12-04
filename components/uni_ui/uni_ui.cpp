@@ -276,6 +276,7 @@ typedef struct {
     const char *text;
     int scale;
     int16_t b[4];
+    uint32_t hash;
     bool shown;
 } unitem;
 
@@ -289,6 +290,10 @@ static unitem ui_pong_items[UNITEM_MAX];
 static int ui_pong_item_count;
 static char ui_scroll_row_text[24][16];
 static char ui_pong_row_text[24][24];
+static unitem ui_item_prev[UNITEM_MAX];
+static int ui_item_prev_count;
+static int ui_item_prev_screen = -1;
+static int ui_item_prev_app = -1;
 
 static unitem *unitem_alloc(unitem *items, int *count)
 {
@@ -298,6 +303,13 @@ static unitem *unitem_alloc(unitem *items, int *count)
     unitem *it = &items[(*count)++];
     *it = (unitem){};
     return it;
+}
+
+static uint32_t unitem_mix(uint32_t h, uint32_t v)
+{
+    h ^= v;
+    h *= 16777619u;
+    return h;
 }
 
 static void unitem_commit(unitem *it)
@@ -329,6 +341,22 @@ static void unitem_commit(unitem *it)
         it->b[2] = it->b[3] = -1;
         break;
     }
+
+    uint32_t h = 2166136261u;
+    h = unitem_mix(h, it->kind);
+    h = unitem_mix(h, (uint32_t)it->x);
+    h = unitem_mix(h, (uint32_t)it->y);
+    h = unitem_mix(h, (uint32_t)it->w);
+    h = unitem_mix(h, (uint32_t)it->h);
+    h = unitem_mix(h, (uint32_t)it->r);
+    h = unitem_mix(h, it->color);
+    h = unitem_mix(h, (uint32_t)it->scale);
+    if (it->text) {
+        for (const char *p = it->text; *p; p++) {
+            h = unitem_mix(h, (uint8_t)*p);
+        }
+    }
+    it->hash = h;
     it->shown = true;
 }
 
@@ -606,6 +634,47 @@ static void ui_mark_damage(int x0, int y0, int x1, int y1)
             ui_dmg_x1[b] = (int16_t)x1;
         }
     }
+}
+
+static void ui_item_mark(const unitem *it)
+{
+    if (!it->shown || it->b[2] < it->b[0] || it->b[3] < it->b[1]) {
+        return;
+    }
+    ui_mark_damage(it->b[0], it->b[1], it->b[2], it->b[3]);
+}
+
+static void ui_item_diff(const unitem *items, int count)
+{
+    if (ui_item_prev_screen != ui_screen || ui_item_prev_app != ui_app_index) {
+        for (int i = 0; i < ui_item_prev_count; i++) {
+            ui_item_mark(&ui_item_prev[i]);
+        }
+        for (int i = 0; i < count; i++) {
+            ui_item_mark(&items[i]);
+        }
+    } else {
+        const int common = count < ui_item_prev_count ? count : ui_item_prev_count;
+        for (int i = 0; i < common; i++) {
+            if (items[i].hash != ui_item_prev[i].hash) {
+                ui_item_mark(&ui_item_prev[i]);
+                ui_item_mark(&items[i]);
+            }
+        }
+        for (int i = common; i < ui_item_prev_count; i++) {
+            ui_item_mark(&ui_item_prev[i]);
+        }
+        for (int i = common; i < count; i++) {
+            ui_item_mark(&items[i]);
+        }
+    }
+
+    if (count > 0) {
+        memcpy(ui_item_prev, items, (size_t)count * sizeof(unitem));
+    }
+    ui_item_prev_count = count;
+    ui_item_prev_screen = ui_screen;
+    ui_item_prev_app = ui_app_index;
 }
 
 static void ui_mark_all(void)
@@ -1046,7 +1115,7 @@ static bool ui_touch_init(void)
     gpio_set_level(GPIO_NUM_9, 0);
     vTaskDelay(pdMS_TO_TICKS(10));
     gpio_set_level(GPIO_NUM_9, 1);
-    vTaskDelay(pdMS_TO_TICKS(10));
+    vTaskDelay(pdMS_TO_TICKS(50));
 
     gpio_config_t int_cfg = {};
     int_cfg.pin_bit_mask = 1ull << 38;
@@ -1107,8 +1176,12 @@ static void ui_touch_push(int x, int y, uint32_t t_us, bool down)
     ui_touch_q[ui_touch_q_head] = {(int16_t)x, (int16_t)y, t_us, down};
     ui_touch_q_head = (ui_touch_q_head + 1) % UI_TOUCH_Q;
     ui_touch_q_count++;
-    if (ui_touch_hist_count < UI_TOUCH_Q) {
-        ui_touch_hist_count++;
+    if (down) {
+        if (ui_touch_hist_count < UI_TOUCH_Q) {
+            ui_touch_hist_count++;
+        }
+    } else {
+        ui_touch_hist_count = 0;
     }
     portEXIT_CRITICAL(&ui_touch_mux);
 }
@@ -1502,15 +1575,28 @@ static void ui_pong_layout(void);
 
 static void ui_layout_current(void)
 {
+    const unitem *items = NULL;
+    int count = 0;
+
     if (ui_screen == UI_SCREEN_LAUNCHER) {
         ui_launcher_layout();
+        items = ui_launcher_items;
+        count = ui_launcher_item_count;
     } else if (ui_screen == UI_SCREEN_WATCH) {
         ui_watch_layout();
+        items = ui_watch_items;
+        count = ui_watch_item_count;
     } else if (ui_screen == UI_SCREEN_APP && ui_app_index == 0) {
         ui_scroll_layout();
+        items = ui_scroll_items;
+        count = ui_scroll_item_count;
     } else if (ui_screen == UI_SCREEN_APP && ui_app_index == 1) {
         ui_pong_layout();
+        items = ui_pong_items;
+        count = ui_pong_item_count;
     }
+
+    ui_item_diff(items, count);
 }
 
 static void ui_scroll_layout(void)
@@ -1909,6 +1995,8 @@ static void ui_frame_task(void *arg)
             (ui_screen == UI_SCREEN_APP && ui_app_index <= 1)) {
             ui_scroll_tick();
         }
+
+        ui_layout_current();
 
         if (ui_back_active && ui_back_snap) {
             if (te_ok && !uni_display_v2_wait_te(plan_te, 60)) {
