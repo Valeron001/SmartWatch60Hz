@@ -513,17 +513,16 @@ void uni_display_raw_send_area(int x, int y, int w, int rows)
     }
     int x1 = x + RAW_XOFF;
     int x2 = x1 + w - 1;
-    int y2 = RAW_H - 1;
+    int y2 = y + rows - 1;
     uint8_t win[2][4] = {{(uint8_t)(x1 >> 8), (uint8_t)x1,
                           (uint8_t)(x2 >> 8), (uint8_t)x2},
                          {(uint8_t)(y >> 8), (uint8_t)y,
                           (uint8_t)(y2 >> 8), (uint8_t)y2}};
-    int cont = (x == s_last_x && w == s_last_w && y == s_last_y);
     s_last_x = x;
     s_last_w = w;
     s_last_y = y + rows;
 
-    raw_job_t job = {s_bufs[s_next_buf], w * rows * 2, !cont, 0, 0, 0, 0};
+    raw_job_t job = {s_bufs[s_next_buf], w * rows * 2, 1, 0, 0, 0, 0};
     job.y = (uint16_t)y;
     job.rows = (uint16_t)rows;
     memcpy(&job.caset, win[0], 4);

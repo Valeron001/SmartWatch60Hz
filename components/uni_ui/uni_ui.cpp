@@ -12,6 +12,8 @@
  */
 
 #include "uni_ui.h"
+#include "uni_font.h"
+#include "segments.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -19,6 +21,9 @@
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
+
+extern "C" const uint8_t watch_digits_face_bin_start[] asm("_binary_watch_digits_face_bin_start");
+extern "C" const uint8_t watch_digits_face_bin_end[] asm("_binary_watch_digits_face_bin_end");
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -254,15 +259,217 @@ static void ui_draw_text(ui_canvas_t *c, int x, int y, int scale, uint16_t color
     }
 }
 
+static void ui_blend_px(ui_canvas_t *c, int x, int y, uint16_t rgb, uint8_t alpha)
+{
+    if (x < c->x0 || x > c->x1 || y < c->y0 || y > c->y1 || alpha == 0) {
+        return;
+    }
+    uint16_t *p = c->buf + (size_t)(y - c->y0) * c->stride + (x - c->buf_x0);
+    if (alpha == 255) {
+        *p = __builtin_bswap16(rgb);
+        return;
+    }
+    const uint16_t dst = __builtin_bswap16(*p);
+    const int a = alpha;
+    const int ia = 255 - a;
+    const int r = (((rgb >> 11) & 0x1F) * a + ((dst >> 11) & 0x1F) * ia) / 255;
+    const int g = (((rgb >> 5) & 0x3F) * a + ((dst >> 5) & 0x3F) * ia) / 255;
+    const int b = ((rgb & 0x1F) * a + (dst & 0x1F) * ia) / 255;
+    *p = __builtin_bswap16((uint16_t)((r << 11) | (g << 5) | b));
+}
+
+static uint32_t ui_utf8_next(const char **s)
+{
+    const uint8_t *p = (const uint8_t *)*s;
+    uint32_t cp;
+    int n;
+    if (p[0] < 0x80) {
+        cp = p[0];
+        n = 1;
+    } else if ((p[0] & 0xE0) == 0xC0) {
+        cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+        n = 2;
+    } else if ((p[0] & 0xF0) == 0xE0) {
+        cp = ((uint32_t)(p[0] & 0x0F) << 12) |
+             ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+        n = 3;
+    } else if ((p[0] & 0xF8) == 0xF0) {
+        cp = ((uint32_t)(p[0] & 0x07) << 18) |
+             ((uint32_t)(p[1] & 0x3F) << 12) |
+             ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+        n = 4;
+    } else {
+        cp = '?';
+        n = 1;
+    }
+    *s += n;
+    return cp;
+}
+
+static const uni_font_glyph_t *ui_font_glyph(const uni_font_t *font, uint32_t cp)
+{
+    int lo = 0;
+    int hi = font->glyph_count - 1;
+    while (lo <= hi) {
+        const int mid = (lo + hi) / 2;
+        const uint32_t v = font->glyphs[mid].codepoint;
+        if (v == cp) {
+            return &font->glyphs[mid];
+        }
+        if (v < cp) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return NULL;
+}
+
+static int ui_font_text_width(const uni_font_t *font, const char *text)
+{
+    int w = 0;
+    while (text && *text) {
+        const uni_font_glyph_t *g = ui_font_glyph(font, ui_utf8_next(&text));
+        if (g) {
+            w += g->advance;
+        }
+    }
+    return w;
+}
+
+static void ui_draw_font(ui_canvas_t *c, const uni_font_t *font, int x, int y,
+                         uint16_t color, const char *text)
+{
+    if (!font || !text) {
+        return;
+    }
+    const uint16_t rgb = __builtin_bswap16(color);
+    const int base_y = y;
+    while (*text) {
+        const uni_font_glyph_t *g = ui_font_glyph(font, ui_utf8_next(&text));
+        if (!g) {
+            continue;
+        }
+        if (g->width > 0 && g->height > 0) {
+            const int gx = x + g->ofs_x;
+            const int gy = base_y + g->ofs_y;
+            const int row_bytes = (g->width + 1) / 2;
+            for (int row = 0; row < g->height; row++) {
+                for (int col = 0; col < g->width; col++) {
+                    const uint8_t v = font->bitmap[g->bitmap_offset + row * row_bytes + col / 2];
+                    const uint8_t q = (col & 1) ? (v & 0x0F) : (v >> 4);
+                    if (q) {
+                        ui_blend_px(c, gx + col, gy + row, rgb, (uint8_t)(q * 17));
+                    }
+                }
+            }
+        }
+        x += g->advance;
+    }
+}
+
+static void ui_draw_image(ui_canvas_t *c, int x, int y, int w, int h,
+                          const uint8_t *data, int stride, uint8_t format)
+{
+    if (!data) {
+        return;
+    }
+    if (format == 1) {
+        const int alpha_off = w * h * 2;
+        for (int row = 0; row < h; row++) {
+            const int gy = y + row;
+            if (gy < c->y0 || gy > c->y1) {
+                continue;
+            }
+            for (int col = 0; col < w; col++) {
+                const int gx = x + col;
+                if (gx < c->x0 || gx > c->x1) {
+                    continue;
+                }
+                const uint8_t *p = data + row * stride + col * 2;
+                const uint16_t rgb = (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+                const uint8_t alpha = data[alpha_off + row * w + col];
+                if (alpha) {
+                    ui_blend_px(c, gx, gy, rgb, alpha);
+                }
+            }
+        }
+    } else {
+        for (int row = 0; row < h; row++) {
+            const int gy = y + row;
+            if (gy < c->y0 || gy > c->y1) {
+                continue;
+            }
+            for (int col = 0; col < w; col++) {
+                const int gx = x + col;
+                if (gx < c->x0 || gx > c->x1) {
+                    continue;
+                }
+                const uint8_t *p = data + row * stride + col * 2;
+                const uint16_t rgb = (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+                ui_blend_px(c, gx, gy, rgb, 255);
+            }
+        }
+    }
+}
+
+static void ui_draw_mask(ui_canvas_t *c, int x, int y, int w, int h,
+                         const uint8_t *mask, uint16_t color)
+{
+    if (!mask) {
+        return;
+    }
+    const uint16_t rgb = __builtin_bswap16(color);
+    for (int row = 0; row < h; row++) {
+        const int gy = y + row;
+        if (gy < c->y0 || gy > c->y1) {
+            continue;
+        }
+        for (int col = 0; col < w; col++) {
+            const int gx = x + col;
+            if (gx < c->x0 || gx > c->x1) {
+                continue;
+            }
+            const uint8_t a = mask[row * w + col];
+            if (a) {
+                ui_blend_px(c, gx, gy, rgb, a);
+            }
+        }
+    }
+}
+
+static void ui_fill_rrect(ui_canvas_t *c, int x, int y, int w, int h, int r, uint16_t color)
+{
+    if (r <= 0 || r * 2 > w || r * 2 > h) {
+        ui_fill_rect(c, x, y, w, h, color);
+        return;
+    }
+    for (int row = 0; row < h; row++) {
+        int inset = 0;
+        if (row < r) {
+            const int dy = r - row - 1;
+            inset = r - (int)sqrtf((float)(r * r - dy * dy));
+        } else if (row >= h - r) {
+            const int dy = row - (h - r);
+            inset = r - (int)sqrtf((float)(r * r - dy * dy));
+        }
+        ui_fill_rect(c, x + inset, y + row, w - inset * 2, 1, color);
+    }
+}
+
 /* ---------------- unitem ---------------- */
 
-#define UNITEM_MAX 128
+#define UNITEM_MAX 160
 
 enum {
     UNITEM_NONE,
     UNITEM_RECT,
+    UNITEM_RRECT,
     UNITEM_CIRCLE,
     UNITEM_TEXT,
+    UNITEM_IMAGE,
+    UNITEM_MASK,
+    UNITEM_FONT,
 };
 
 typedef struct {
@@ -275,6 +482,10 @@ typedef struct {
     uint16_t color;
     const char *text;
     int scale;
+    const uni_font_t *font;
+    const uint8_t *image;
+    int image_stride;
+    uint8_t image_format;
     int16_t b[4];
     uint32_t hash;
     bool shown;
@@ -316,6 +527,9 @@ static void unitem_commit(unitem *it)
 {
     switch (it->kind) {
     case UNITEM_RECT:
+    case UNITEM_RRECT:
+    case UNITEM_IMAGE:
+    case UNITEM_MASK:
         it->b[0] = (int16_t)it->x;
         it->b[1] = (int16_t)it->y;
         it->b[2] = (int16_t)(it->x + it->w - 1);
@@ -330,6 +544,15 @@ static void unitem_commit(unitem *it)
     case UNITEM_TEXT: {
         const int tw = it->text ? ui_text_width(it->text, it->scale) : 0;
         const int th = UI_FONT_H * it->scale;
+        it->b[0] = (int16_t)it->x;
+        it->b[1] = (int16_t)it->y;
+        it->b[2] = (int16_t)(it->x + tw - 1);
+        it->b[3] = (int16_t)(it->y + th - 1);
+        break;
+    }
+    case UNITEM_FONT: {
+        const int tw = it->font ? ui_font_text_width(it->font, it->text) : 0;
+        const int th = it->font ? it->font->line_height : 0;
         it->b[0] = (int16_t)it->x;
         it->b[1] = (int16_t)it->y;
         it->b[2] = (int16_t)(it->x + tw - 1);
@@ -351,6 +574,10 @@ static void unitem_commit(unitem *it)
     h = unitem_mix(h, (uint32_t)it->r);
     h = unitem_mix(h, it->color);
     h = unitem_mix(h, (uint32_t)it->scale);
+    h = unitem_mix(h, (uint32_t)(uintptr_t)it->font);
+    h = unitem_mix(h, (uint32_t)(uintptr_t)it->image);
+    h = unitem_mix(h, (uint32_t)it->image_stride);
+    h = unitem_mix(h, it->image_format);
     if (it->text) {
         for (const char *p = it->text; *p; p++) {
             h = unitem_mix(h, (uint8_t)*p);
@@ -401,6 +628,69 @@ static unitem *unitem_text(unitem *items, int *count, int x, int y, int scale, u
     return it;
 }
 
+static unitem *unitem_rrect(unitem *items, int *count, int x, int y, int w, int h, int r, uint16_t color)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_RRECT;
+    it->x = x;
+    it->y = y;
+    it->w = w;
+    it->h = h;
+    it->r = r;
+    it->color = color;
+    unitem_commit(it);
+    return it;
+}
+
+static unitem *unitem_image(unitem *items, int *count, int x, int y, int w, int h,
+                            const uint8_t *image, int stride, uint8_t format)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_IMAGE;
+    it->x = x;
+    it->y = y;
+    it->w = w;
+    it->h = h;
+    it->image = image;
+    it->image_stride = stride;
+    it->image_format = format;
+    unitem_commit(it);
+    return it;
+}
+
+static unitem *unitem_mask(unitem *items, int *count, int x, int y, int w, int h,
+                           const uint8_t *mask, uint16_t color)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_MASK;
+    it->x = x;
+    it->y = y;
+    it->w = w;
+    it->h = h;
+    it->image = mask;
+    it->color = color;
+    unitem_commit(it);
+    return it;
+}
+
+static unitem *unitem_font(unitem *items, int *count, const uni_font_t *font,
+                           int x, int y, uint16_t color, const char *text)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_FONT;
+    it->font = font;
+    it->x = x;
+    it->y = y;
+    it->color = color;
+    it->text = text;
+    unitem_commit(it);
+    return it;
+}
+
 static void unitem_draw(const unitem *it, ui_canvas_t *c)
 {
     if (!it->shown || it->b[2] < c->x0 || it->b[0] > c->x1 ||
@@ -411,11 +701,23 @@ static void unitem_draw(const unitem *it, ui_canvas_t *c)
     case UNITEM_RECT:
         ui_fill_rect(c, it->x, it->y, it->w, it->h, it->color);
         break;
+    case UNITEM_RRECT:
+        ui_fill_rrect(c, it->x, it->y, it->w, it->h, it->r, it->color);
+        break;
     case UNITEM_CIRCLE:
         ui_fill_circle(c, it->x, it->y, it->r, it->color);
         break;
     case UNITEM_TEXT:
         ui_draw_text(c, it->x, it->y, it->scale, it->color, it->text);
+        break;
+    case UNITEM_IMAGE:
+        ui_draw_image(c, it->x, it->y, it->w, it->h, it->image, it->image_stride, it->image_format);
+        break;
+    case UNITEM_MASK:
+        ui_draw_mask(c, it->x, it->y, it->w, it->h, it->image, it->color);
+        break;
+    case UNITEM_FONT:
+        ui_draw_font(c, it->font, it->x, it->y, it->color, it->text);
         break;
     default:
         break;
@@ -452,6 +754,12 @@ enum {
 
 static int ui_screen = UI_SCREEN_WATCH;
 static int ui_app_index;
+
+enum {
+    UI_WATCH_FACE_CLASSIC = 0,
+    UI_WATCH_FACE_DIGITS,
+};
+static int ui_watch_face = UI_WATCH_FACE_CLASSIC;
 
 static int16_t ui_dmg_x0[UI_NBANDS];
 static int16_t ui_dmg_x1[UI_NBANDS];
@@ -529,6 +837,15 @@ static uint16_t *ui_back_prev;
 static bool ui_back_active;
 static bool ui_back_vertical;
 static int ui_back_dx;
+
+static bool ui_face_active;
+static bool ui_face_dragging;
+static bool ui_face_anim;
+static int ui_face_from = UI_WATCH_FACE_CLASSIC;
+static int ui_face_to = UI_WATCH_FACE_DIGITS;
+static float ui_face_offset;
+static float ui_face_settle;
+static uint32_t ui_face_last_us;
 static int ui_back_dy;
 static int ui_edge_zone;
 static int ui_gesture_axis;
@@ -1165,6 +1482,7 @@ static void ui_handle_tap(int x, int y);
 static void ui_go_back(void);
 static void ui_watch_mark_dynamic(void);
 static void ui_back_start(bool vertical);
+static bool ui_face_start(int from_face);
 
 static void ui_touch_push(int x, int y, uint32_t t_us, bool down)
 {
@@ -1306,7 +1624,19 @@ static void ui_touch_poll(void)
                     (abs(tdx) > 10 || abs(tdy) > 10)) {
                     ui_gesture_dragging = true;
                     ui_gesture_axis = abs(tdx) > abs(tdy) ? 1 : 2;
-                    if (!ui_touch_ignore && ui_edge_zone == UI_EDGE_LEFT &&
+                    if (!ui_touch_ignore && ui_screen == UI_SCREEN_WATCH &&
+                        ui_gesture_axis == 2 &&
+                        ((ui_watch_face == UI_WATCH_FACE_CLASSIC && tdy > 10) ||
+                         (ui_watch_face == UI_WATCH_FACE_DIGITS && tdy < -10))) {
+                        if (ui_face_start(ui_watch_face)) {
+                            ui_face_dragging = true;
+                            ui_face_offset = (ui_face_from == UI_WATCH_FACE_CLASSIC)
+                                                 ? (float)tdy
+                                                 : (float)(-tdy);
+                            if (ui_face_offset < 0) ui_face_offset = 0;
+                            if (ui_face_offset > UI_H) ui_face_offset = UI_H;
+                        }
+                    } else if (!ui_touch_ignore && ui_edge_zone == UI_EDGE_LEFT &&
                         ui_gesture_axis == 1 && tdx > 0 &&
                         ui_screen != UI_SCREEN_WATCH) {
                         ui_back_start(false);
@@ -1328,7 +1658,14 @@ static void ui_touch_poll(void)
                         ui_scroll_drag_y = ui_touch_start_y;
                     }
                 }
-                if (ui_back_active) {
+                if (ui_face_dragging) {
+                    const int tdy = s.y - ui_touch_start_y;
+                    ui_face_offset = (ui_face_from == UI_WATCH_FACE_CLASSIC)
+                                         ? (float)tdy
+                                         : (float)(-tdy);
+                    if (ui_face_offset < 0) ui_face_offset = 0;
+                    if (ui_face_offset > UI_H) ui_face_offset = UI_H;
+                } else if (ui_back_active) {
                     if (ui_back_vertical) {
                         const int tdyv = -(s.y - ui_touch_start_y);
                         ui_back_dy = tdyv < 0 ? 0 : (tdyv > UI_H ? UI_H : tdyv);
@@ -1366,9 +1703,26 @@ static void ui_touch_poll(void)
                     if (abs(ui_touch_vx) > 700 || abs(ui_touch_vy) > 700) {
                         ui_sticky_ahead_until_ms = ui_now_ms() + 250;
                     }
+                    const bool was_face = ui_face_dragging;
                     const bool was_scroll = ui_scroll_owned;
                     const bool was_back = ui_back_active;
-                    if (was_scroll) {
+                    if (was_face) {
+                        ui_face_dragging = false;
+                        bool to_digits;
+                        if (ui_face_from == UI_WATCH_FACE_CLASSIC) {
+                            to_digits = ui_face_offset > UI_H / 3 ||
+                                        ui_touch_vy > 600;
+                        } else {
+                            to_digits = !(ui_face_offset > UI_H / 3 ||
+                                          ui_touch_vy < -600);
+                        }
+                        ui_face_to = to_digits ? UI_WATCH_FACE_DIGITS
+                                               : UI_WATCH_FACE_CLASSIC;
+                        ui_face_settle = (ui_face_to == ui_face_from) ? 0.0f
+                                                                     : (float)UI_H;
+                        ui_face_anim = true;
+                        ui_face_last_us = ui_now_us();
+                    } else if (was_scroll) {
                         ui_scroll_owned = false;
                         ui_scroll_dragging = false;
                         float v = -(float)ui_touch_vy;
@@ -1486,8 +1840,198 @@ static void ui_cache_update_top(uint16_t *canvas)
     ui_draw_status_bar(&top);
 }
 
+static const char *const UI_MONTHS_RU[12] = {
+    "Января", "Февраля", "Марта", "Апреля", "Мая", "Июня",
+    "Июля", "Августа", "Сентября", "Октября", "Ноября", "Декабря",
+};
+
+static const uint8_t UI_SEGMENT_MASK[10] = {
+    0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F,
+};
+
+static int ui_days_in_month(int year, int month)
+{
+    static const int dim[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month < 1 || month > 12) {
+        return 31;
+    }
+    int days = dim[month - 1];
+    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) {
+        days = 29;
+    }
+    return days;
+}
+
+static int ui_first_weekday(int year, int month)
+{
+    struct tm tm = {};
+    tm.tm_year = year - 1900;
+    tm.tm_mon = month - 1;
+    tm.tm_mday = 1;
+    mktime(&tm);
+    return tm.tm_wday;
+}
+
+static void ui_watch_digits_layout(void)
+{
+    ui_watch_item_count = 0;
+    unitem_rect(ui_watch_items, &ui_watch_item_count, 0, 0, UI_W, UI_H, UI_COL_BG);
+    unitem_image(ui_watch_items, &ui_watch_item_count, 0, 0, UI_W, UI_H,
+                 watch_digits_face_bin_start, UI_W * 2, 1);
+
+    struct tm now = {};
+    const time_t t = time(NULL);
+    localtime_r(&t, &now);
+
+    const int digits[6] = {
+        now.tm_hour / 10, now.tm_hour % 10,
+        now.tm_min / 10, now.tm_min % 10,
+        now.tm_sec / 10, now.tm_sec % 10,
+    };
+
+    const int CELL_W = 42;
+    const int CELL_H = 74;
+    const int GAP = 4;
+    const int COLON_W = 8;
+    const int TOTAL_W = 6 * CELL_W + 2 * COLON_W + 7 * GAP;
+    const int START_X = (UI_W - TOTAL_W) / 2;
+    const int START_Y = 35;
+    const int SEG_A_W = 32, SEG_A_H = 11;
+    const int SEG_B_W = 11, SEG_B_H = 26;
+    const int SEG_C_W = 11, SEG_C_H = 26;
+    const int SEG_D_W = 32, SEG_D_H = 11;
+    const int SEG_E_W = 11, SEG_E_H = 26;
+    const int SEG_F_W = 11, SEG_F_H = 27;
+    const int SEG_G_W = 31, SEG_G_H = 11;
+    const int HORIZ_X = (CELL_W - SEG_A_W) / 2;
+    const int OVERLAP = 3;
+    const int MID_GAP_TOP = -3;
+    const int MID_GAP_BOT = -3;
+    const int seg_x[7] = {
+        HORIZ_X, CELL_W - SEG_B_W, CELL_W - SEG_C_W, HORIZ_X,
+        0, 0, (CELL_W - SEG_G_W) / 2,
+    };
+    int seg_y[7] = {
+        0, SEG_A_H - OVERLAP, 0, 0, 0, SEG_A_H - OVERLAP,
+        SEG_A_H - OVERLAP + SEG_F_H + MID_GAP_TOP,
+    };
+    seg_y[4] = seg_y[6] + SEG_G_H + MID_GAP_BOT;
+    seg_y[2] = seg_y[4];
+    seg_y[3] = seg_y[4] + SEG_E_H - OVERLAP;
+
+    const int seg_w[7] = {SEG_A_W, SEG_B_W, SEG_C_W, SEG_D_W, SEG_E_W, SEG_F_W, SEG_G_W};
+    const int seg_h[7] = {SEG_A_H, SEG_B_H, SEG_C_H, SEG_D_H, SEG_E_H, SEG_F_H, SEG_G_H};
+    const uint16_t inactive = ui_rgb565be(64, 64, 64);
+
+    static const uint8_t *const seg_mask_active[7] = {
+        seg_a_seg_active, seg_b_seg_active, seg_c_seg_active, seg_d_seg_active,
+        seg_e_seg_active, seg_f_seg_active, seg_g_seg_active,
+    };
+    static const uint8_t *const seg_mask_inactive[7] = {
+        seg_a_seg_inactive, seg_b_seg_inactive, seg_c_seg_inactive, seg_d_seg_inactive,
+        seg_e_seg_inactive, seg_f_seg_inactive, seg_g_seg_inactive,
+    };
+
+    for (int i = 0; i < 6; i++) {
+        const int cell_x = START_X + i * CELL_W + (i / 2) * (COLON_W + GAP) + i * GAP;
+        for (int seg = 0; seg < 7; seg++) {
+            const bool active = (UI_SEGMENT_MASK[digits[i]] >> seg) & 1;
+            unitem_mask(ui_watch_items, &ui_watch_item_count,
+                        cell_x + seg_x[seg], START_Y + seg_y[seg],
+                        seg_w[seg], seg_h[seg],
+                        active ? seg_mask_active[seg] : seg_mask_inactive[seg],
+                        active ? UI_COL_FG : inactive);
+        }
+    }
+
+    for (int c = 0; c < 2; c++) {
+        const int left_end = START_X + (1 + 2 * c) * CELL_W +
+                             ((1 + 2 * c) / 2) * (COLON_W + GAP) + (1 + 2 * c) * GAP;
+        const int right_start = START_X + (2 + 2 * c) * CELL_W +
+                                ((2 + 2 * c) / 2) * (COLON_W + GAP) + (2 + 2 * c) * GAP;
+        const int x = (left_end + right_start - 6) / 2 + 22;
+        const int top_y = START_Y + CELL_H / 3 - 3;
+        const int bot_y = START_Y + 2 * CELL_H / 3 - 3;
+        unitem_mask(ui_watch_items, &ui_watch_item_count,
+                    x, top_y, 6, 6, seg_colon_dot, UI_COL_FG);
+        unitem_mask(ui_watch_items, &ui_watch_item_count,
+                    x, bot_y, 6, 6, seg_colon_dot, UI_COL_FG);
+    }
+
+    static char date_text[40];
+    snprintf(date_text, sizeof(date_text), "%s %d", UI_MONTHS_RU[now.tm_mon], now.tm_year + 1900);
+    const int date_w = ui_font_text_width(&uni_font_cyr24, date_text);
+    unitem_font(ui_watch_items, &ui_watch_item_count, &uni_font_cyr24,
+                (UI_W - date_w) / 2, 124, UI_COL_FG, date_text);
+
+    static char day_text[42][16];
+    static char battery_text[16];
+    const int year = now.tm_year + 1900;
+    const int month = now.tm_mon + 1;
+    const int dim = ui_days_in_month(year, month);
+    const int start_wd = ui_first_weekday(year, month);
+    const int GRID_W = 370;
+    const int GRID_H = 271;
+    const int CAL_CELL_W = GRID_W / 8;
+    const int CAL_CELL_H = GRID_H / 7;
+    const int CAL_X = (UI_W - GRID_W) / 2 + 12;
+    const int CAL_Y = 195;
+
+    int current = 1;
+    for (int row = 0; row < 6; row++) {
+        for (int col = 0; col < 7; col++) {
+            const int idx = row * 7 + col;
+            const int day = (idx >= start_wd && current <= dim) ? current++ : -1;
+            if (day < 0) {
+                continue;
+            }
+            snprintf(day_text[idx], sizeof(day_text[idx]), "%2d", day);
+            const int tw = ui_font_text_width(&uni_font_cyr24, day_text[idx]);
+            const int x = CAL_X + col * CAL_CELL_W + 12 + (CAL_CELL_W - 4 - tw) / 2;
+            const int y = CAL_Y + row * (CAL_CELL_H - 5) + 1;
+            if (day == now.tm_mday) {
+                unitem_rrect(ui_watch_items, &ui_watch_item_count,
+                             x - 4, y - 2, tw + 8, 33, 12, ui_rgb565be(33, 150, 243));
+            }
+            uint16_t color = UI_COL_FG;
+            if (col == 0) {
+                color = ui_rgb565be(244, 67, 54);
+            } else if (col == 6) {
+                color = ui_rgb565be(255, 235, 59);
+            }
+            unitem_font(ui_watch_items, &ui_watch_item_count, &uni_font_cyr24,
+                        x, y, color, day_text[idx]);
+        }
+    }
+
+    const int bx = 180;
+    const int by = 412;
+    unitem_rrect(ui_watch_items, &ui_watch_item_count, bx, by, 50, 31, 2, UI_COL_FG);
+    unitem_rrect(ui_watch_items, &ui_watch_item_count, bx + 3, by + 3, 44, 25, 1, UI_COL_BG);
+    const int pct = ui_battery_pct < 0 ? 0 : (ui_battery_pct > 100 ? 100 : ui_battery_pct);
+    if (pct > 0) {
+        uint16_t bcol = pct > 50 ? ui_rgb565be(0, 255, 0)
+                       : pct > 30 ? ui_rgb565be(255, 165, 0)
+                                  : ui_rgb565be(255, 0, 0);
+        unitem_rect(ui_watch_items, &ui_watch_item_count,
+                    bx + 5, by + 5, (40 * pct) / 100, 21, bcol);
+    }
+    if (ui_battery_pct < 0) {
+        snprintf(battery_text, sizeof(battery_text), "--%%");
+    } else {
+        snprintf(battery_text, sizeof(battery_text), "%d%%", ui_battery_pct);
+    }
+    const int bw = ui_font_text_width(&uni_font_cyr24, battery_text);
+    unitem_font(ui_watch_items, &ui_watch_item_count, &uni_font_cyr24,
+                bx + (50 - bw) / 2, by + 35, UI_COL_FG, battery_text);
+}
+
 static void ui_watch_layout(void)
 {
+    if (ui_watch_face == UI_WATCH_FACE_DIGITS) {
+        ui_watch_digits_layout();
+        return;
+    }
     ui_watch_item_count = 0;
     unitem_rect(ui_watch_items, &ui_watch_item_count, 0, 0, UI_W, UI_H, UI_COL_BG);
 
@@ -1770,6 +2314,116 @@ static void ui_draw_split(uint16_t *buf, int buf_x0, int x0, int x1, int y0, int
     }
 }
 
+static bool ui_face_start(int from_face)
+{
+    if (ui_screen != UI_SCREEN_WATCH || ui_face_active || ui_back_active ||
+        !ui_back_snap || !ui_back_prev) {
+        return false;
+    }
+    const int to_face = (from_face == UI_WATCH_FACE_CLASSIC)
+                            ? UI_WATCH_FACE_DIGITS
+                            : UI_WATCH_FACE_CLASSIC;
+    const size_t bytes = (size_t)UI_W * UI_H * 2;
+    const int saved_face = ui_watch_face;
+
+    ui_watch_face = from_face;
+    memset(ui_back_snap, 0, bytes);
+    ui_draw_split(ui_back_snap, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
+
+    ui_watch_face = to_face;
+    memset(ui_back_prev, 0, bytes);
+    ui_draw_split(ui_back_prev, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
+
+    ui_watch_face = saved_face;
+    ui_face_from = from_face;
+    ui_face_to = to_face;
+    ui_face_offset = 0.0f;
+    ui_face_settle = 0.0f;
+    ui_face_anim = false;
+    ui_face_active = true;
+    return true;
+}
+
+static void ui_face_step(void)
+{
+    if (!ui_face_active || !ui_face_anim) {
+        return;
+    }
+    const uint32_t now = ui_now_us();
+    const uint32_t dt_us = now - ui_face_last_us;
+    ui_face_last_us = now;
+    if (dt_us == 0) {
+        return;
+    }
+    const float dt = (float)dt_us / 1000000.0f;
+    const float speed = (float)UI_H / 0.18f;
+    if (ui_face_offset < ui_face_settle) {
+        ui_face_offset += speed * dt;
+        if (ui_face_offset > ui_face_settle) {
+            ui_face_offset = ui_face_settle;
+        }
+    } else if (ui_face_offset > ui_face_settle) {
+        ui_face_offset -= speed * dt;
+        if (ui_face_offset < ui_face_settle) {
+            ui_face_offset = ui_face_settle;
+        }
+    }
+    if (fabsf(ui_face_offset - ui_face_settle) < 0.5f) {
+        ui_face_offset = ui_face_settle;
+        ui_face_anim = false;
+        ui_face_active = false;
+        ui_watch_face = ui_face_to;
+        ui_mark_all();
+    }
+}
+
+static void ui_face_draw_frame(uint32_t plan_te, bool *te_ok)
+{
+    if (!ui_face_active || !ui_back_snap || !ui_back_prev) {
+        return;
+    }
+    if (*te_ok && !uni_display_v2_wait_te(plan_te, 60)) {
+        *te_ok = false;
+    }
+    const uint32_t period = uni_display_v2_te_period() ? uni_display_v2_te_period() : 16650;
+    const uint32_t blank = uni_display_v2_te_blank();
+    const uint32_t te_rise = uni_display_v2_te_rise();
+    const float row_us = (float)(period - blank) / (float)UI_H;
+    const uint32_t scan_start = te_rise + blank;
+    const bool pace = *te_ok;
+    const int split = (int)(ui_face_offset + 0.5f);
+    const bool from_bottom = (ui_face_from == UI_WATCH_FACE_DIGITS);
+    const int line_y = from_bottom ? (UI_H - split) : split;
+
+    for (int b = 0; b < UI_NBANDS; b++) {
+        const int y = b * UI_BAND;
+        const int rows = (UI_H - y) < UI_BAND ? (UI_H - y) : UI_BAND;
+        uint16_t *dst = uni_display_v2_buffer();
+        for (int r = 0; r < rows; r++) {
+            const int gy = y + r;
+            const uint16_t *src;
+            if (from_bottom) {
+                src = (gy < line_y) ? ui_back_snap : ui_back_prev;
+            } else {
+                src = (gy < split) ? ui_back_prev : ui_back_snap;
+            }
+            uint16_t *d = dst + (size_t)r * UI_W;
+            memcpy(d, src + (size_t)gy * UI_W, UI_W * 2);
+            if (gy == line_y && line_y > 0 && line_y < UI_H) {
+                for (int x = 0; x < UI_W; x++) {
+                    d[x] = UI_COL_BLUE;
+                }
+            }
+        }
+        if (pace) {
+            const uint32_t t = scan_start + (uint32_t)((float)(y + rows) * row_us) + 40u;
+            ui_wait_until(t);
+        }
+        uni_display_v2_send(y, rows);
+    }
+    uni_display_v2_wait_idle();
+}
+
 static void ui_back_start(bool vertical)
 {
     if (!ui_back_snap || ui_screen == UI_SCREEN_WATCH) {
@@ -1976,7 +2630,6 @@ static void ui_frame_task(void *arg)
     bool te_ok = true;
     ui_stats_t st = {};
     st.last_ms = ui_now_ms();
-
     for (;;) {
         ui_update_time();
         ui_touch_poll();
@@ -1997,6 +2650,19 @@ static void ui_frame_task(void *arg)
         }
 
         ui_layout_current();
+        if (ui_screen == UI_SCREEN_WATCH &&
+            ui_watch_face == UI_WATCH_FACE_DIGITS && !ui_face_active) {
+            ui_mark_all();
+        }
+
+        if (ui_face_active) {
+            ui_face_step();
+            if (ui_face_active) {
+                ui_face_draw_frame(plan_te, &te_ok);
+                plan_te = uni_display_v2_te_count() + 1;
+                continue;
+            }
+        }
 
         if (ui_back_active && ui_back_snap) {
             if (te_ok && !uni_display_v2_wait_te(plan_te, 60)) {
