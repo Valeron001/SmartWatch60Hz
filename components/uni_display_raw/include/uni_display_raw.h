@@ -11,6 +11,9 @@ extern "C" {
 #define UNI_DISPLAY_RAW_HEIGHT      502
 #define UNI_DISPLAY_RAW_BAND_ROWS   32
 
+typedef void (*uni_display_raw_damage_cb_t)(int y0, int y1);
+
+void uni_display_raw_set_damage_cb(uni_display_raw_damage_cb_t cb);
 bool uni_display_raw_begin(uint32_t bus_hz, int buffers, uint8_t brightness);
 
 uint16_t *uni_display_raw_buffer(void);

@@ -42,6 +42,7 @@
 #define uni_display_v2_wait_idle uni_display_raw_wait_idle
 #define uni_display_v2_buffers uni_display_raw_buffers
 #define uni_display_v2_free_buffers uni_display_raw_free_buffers
+#define uni_display_v2_set_damage_cb uni_display_raw_set_damage_cb
 #define uni_display_v2_wait_te uni_display_raw_wait_te
 #define uni_display_v2_te_snapshot uni_display_raw_te_snapshot
 #define uni_display_v2_te_count uni_display_raw_te_count
@@ -570,6 +571,14 @@ static void ui_clear_damage(void)
     }
 }
 
+static void ui_mark_damage(int x0, int y0, int x1, int y1);
+
+#if CONFIG_UNI_DISPLAY_RAW
+static void ui_display_damage_cb(int y0, int y1)
+{
+    ui_mark_damage(0, y0, UI_W - 1, y1);
+}
+#endif
 static void ui_mark_damage(int x0, int y0, int x1, int y1)
 {
     if (x0 < 0) {
@@ -2143,6 +2152,9 @@ bool uni_ui_begin(void)
     setenv("TZ", "MSK-3", 1);
     tzset();
 
+#if CONFIG_UNI_DISPLAY_RAW
+    uni_display_v2_set_damage_cb(ui_display_damage_cb);
+#endif
     if (!uni_display_v2_begin(80000000, 3, 180)) {
         ESP_LOGE(UNI_UI_TAG, "display v2 init failed");
         return false;

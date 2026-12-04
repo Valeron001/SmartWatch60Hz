@@ -1,4 +1,4 @@
-﻿#include "uni_display_raw.h"
+#include "uni_display_raw.h"
 
 #include <string.h>
 
@@ -58,6 +58,8 @@ typedef struct {
     int set_window;
     uint32_t caset;
     uint32_t paset;
+    uint16_t y;
+    uint16_t rows;
 } raw_job_t;
 
 static spi_device_handle_t s_init_dev;
@@ -81,6 +83,7 @@ static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static int s_last_x = -1;
 static int s_last_w;
 static int s_last_y;
+static uni_display_raw_damage_cb_t s_damage_cb;
 
 static void IRAM_ATTR raw_cs_low(spi_transaction_t *t)
 {
@@ -341,24 +344,36 @@ static void IRAM_ATTR raw_dma_isr(void *arg)
 static void raw_take_free(void)
 {
     while (xSemaphoreTake(s_free_sem, pdMS_TO_TICKS(3)) != pdTRUE) {
-        int y = -1;
+        int lost_y = -1;
+        int lost_rows = 0;
         portENTER_CRITICAL(&s_lock);
         if (s_fly >= 0 && spi_ll_usr_is_done(&GPSPI2) &&
             !(gdma_ll_tx_get_interrupt_status(&GDMA, s_dma_ch, true) &
               GDMA_LL_EVENT_TX_TOTAL_EOF)) {
+            lost_y = s_jobs[s_fly].y;
+            lost_rows = s_jobs[s_fly].rows;
             gdma_ll_tx_stop(&GDMA, s_dma_ch);
             gdma_ll_tx_reset_channel(&GDMA, s_dma_ch);
             spi_ll_dma_tx_fifo_reset(&GPSPI2);
             gdma_ll_tx_clear_interrupt_status(&GDMA, s_dma_ch, 0xFF);
             raw_cs_high(NULL);
             s_fly = -1;
+            s_last_x = -1;
             raw_kick();
         }
         portEXIT_CRITICAL(&s_lock);
-        if (y >= 0) {
+        if (lost_y >= 0) {
             xSemaphoreGive(s_free_sem);
+            if (s_damage_cb && lost_rows > 0) {
+                s_damage_cb(lost_y, lost_y + lost_rows - 1);
+            }
         }
     }
+}
+
+void uni_display_raw_set_damage_cb(uni_display_raw_damage_cb_t cb)
+{
+    s_damage_cb = cb;
 }
 
 bool uni_display_raw_begin(uint32_t bus_hz, int buffers, uint8_t brightness)
@@ -508,7 +523,9 @@ void uni_display_raw_send_area(int x, int y, int w, int rows)
     s_last_w = w;
     s_last_y = y + rows;
 
-    raw_job_t job = {s_bufs[s_next_buf], w * rows * 2, !cont, 0, 0};
+    raw_job_t job = {s_bufs[s_next_buf], w * rows * 2, !cont, 0, 0, 0, 0};
+    job.y = (uint16_t)y;
+    job.rows = (uint16_t)rows;
     memcpy(&job.caset, win[0], 4);
     memcpy(&job.paset, win[1], 4);
 
