@@ -364,3 +364,42 @@ Z-order, hit-rect, жестов и redraw не добавлять.
 - Пока нет: flex/grid, scroll-view, event bubble/capture, scene-жестов
   и scene-колеса. Добавлять эти возможности по одной фазе.
 - Новые элементы переводить на scene API постепенно; Settings/PONG не ломать.
+
+## 9. Heavy backend lifecycle: IMU, Wi-Fi, BLE
+
+Тяжёлые подсистемы не инициализировать в `app_main()` «на всякий случай».
+Правило: **инициализация только при первом реальном использовании,
+освобождение всех ресурсов, когда backend больше не нужен.**
+
+Каждый backend обязан иметь контракт:
+
+```c
+esp_err_t backend_bind_xxx(...);  // сохранить bus/handle, без init
+bool      backend_acquire(void);  // refcount++; первый acquire -> init
+void      backend_release(void);  // refcount--; 0 -> deinit/free
+bool      backend_is_ready(void);
+```
+
+Требования:
+
+- `acquire`/`release` защищены mutex; refcount атомарный.
+- На первом `acquire` инициализировать драйвер; при ошибке refcount откатить.
+- На последнем `release` остановить и удалить задачи, очереди, таймеры,
+  DMA-буферы и I2C-устройство.
+- Для Wi-Fi: `esp_wifi_stop`/`esp_wifi_deinit`, удалить event handler/netif.
+- Для BLE: остановить host/controller и задачи GATT/scanning, освободить
+  NimBLE/Bluedroid.
+- Для IMU: выключить сенсоры и удалить I2C device.
+- Долгие операции (калибровка, сканирование, OTA) — в отдельной задаче,
+  не в UI/touch task.
+- После `release` handles обнулять; следующий `acquire` начинает с чистого
+  состояния.
+
+Эталон: `components/uni_imu`:
+
+- `uni_imu_bind_i2c()` — только сохраняет общий I2C bus;
+- `uni_imu_acquire()` — lazy init QMI8658;
+- `uni_imu_calibrate()` — вызывается из фоновой задачи;
+- `uni_imu_release()` — выключает сенсоры и удаляет I2C device.
+
+Страница SET «Калибровка» использует `acquire → calibrate → release`.

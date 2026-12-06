@@ -14,6 +14,8 @@
 #include "uni_ui.h"
 #include "uni_app.h"
 #include "uni_settings.h"
+#include "uni_audio.h"
+#include "uni_imu.h"
 #include "uni_font.h"
 #include "brookesia_fonts.h"
 #include "segments.h"
@@ -688,6 +690,54 @@ static void ui_fill_rrect(ui_canvas_t *c, int x, int y, int w, int h, int r, uin
     }
 }
 
+static void ui_fill_rect_alpha(ui_canvas_t *c, int x, int y, int w, int h,
+                               uint16_t color, uint8_t alpha)
+{
+    if (alpha == 255) {
+        ui_fill_rect(c, x, y, w, h, color);
+        return;
+    }
+    if (alpha == 0 || w <= 0 || h <= 0) {
+        return;
+    }
+    const uint16_t rgb = __builtin_bswap16(color);
+    int x0 = x, y0 = y, x1 = x + w - 1, y1 = y + h - 1;
+    if (x0 < c->x0) x0 = c->x0;
+    if (y0 < c->y0) y0 = c->y0;
+    if (x1 > c->x1) x1 = c->x1;
+    if (y1 > c->y1) y1 = c->y1;
+    for (int yy = y0; yy <= y1; yy++) {
+        for (int xx = x0; xx <= x1; xx++) {
+            ui_blend_px(c, xx, yy, rgb, alpha);
+        }
+    }
+}
+
+static void ui_fill_rrect_alpha(ui_canvas_t *c, int x, int y, int w, int h,
+                                int r, uint16_t color, uint8_t alpha)
+{
+    if (alpha == 255) {
+        ui_fill_rrect(c, x, y, w, h, r, color);
+        return;
+    }
+    if (r <= 0 || r * 2 > w || r * 2 > h) {
+        ui_fill_rect_alpha(c, x, y, w, h, color, alpha);
+        return;
+    }
+    for (int row = 0; row < h; row++) {
+        int inset = 0;
+        if (row < r) {
+            const int dy = r - row - 1;
+            inset = r - (int)sqrtf((float)(r * r - dy * dy));
+        } else if (row >= h - r) {
+            const int dy = row - (h - r);
+            inset = r - (int)sqrtf((float)(r * r - dy * dy));
+        }
+        ui_fill_rect_alpha(c, x + inset, y + row, w - inset * 2, 1,
+                           color, alpha);
+    }
+}
+
 static void ui_wheel_field_draw(ui_canvas_t *c, const ui_wheel_field_t *field)
 {
     if (!field || !field->wheel) {
@@ -739,6 +789,7 @@ typedef struct {
     int h;
     int r;
     uint16_t color;
+    uint8_t alpha;
     const char *text;
     int scale;
     const uni_font_t *font;
@@ -777,6 +828,7 @@ static unitem *unitem_alloc(unitem *items, int *count)
     }
     unitem *it = &items[(*count)++];
     *it = (unitem){};
+    it->alpha = 255;
     return it;
 }
 
@@ -873,6 +925,7 @@ static void unitem_commit(unitem *it)
     h = unitem_mix(h, (uint32_t)it->h);
     h = unitem_mix(h, (uint32_t)it->r);
     h = unitem_mix(h, it->color);
+    h = unitem_mix(h, it->alpha);
     h = unitem_mix(h, (uint32_t)it->scale);
     h = unitem_mix(h, (uint32_t)(uintptr_t)it->font);
     h = unitem_mix(h, (uint32_t)(uintptr_t)it->image);
@@ -949,6 +1002,18 @@ static unitem *unitem_rrect(unitem *items, int *count, int x, int y, int w, int 
     it->r = r;
     it->color = color;
     unitem_commit(it);
+    return it;
+}
+
+static unitem *unitem_rrect_alpha(unitem *items, int *count, int x, int y,
+                                     int w, int h, int r, uint16_t color,
+                                     uint8_t alpha)
+{
+    unitem *it = unitem_rrect(items, count, x, y, w, h, r, color);
+    if (it) {
+        it->alpha = alpha;
+        unitem_commit(it);
+    }
     return it;
 }
 
@@ -1078,10 +1143,20 @@ static void unitem_draw_impl(const unitem *it, ui_canvas_t *c)
     }
     switch (it->kind) {
     case UNITEM_RECT:
-        ui_fill_rect(c, it->x, it->y, it->w, it->h, it->color);
+        if (it->alpha < 255) {
+            ui_fill_rect_alpha(c, it->x, it->y, it->w, it->h, it->color,
+                               it->alpha);
+        } else {
+            ui_fill_rect(c, it->x, it->y, it->w, it->h, it->color);
+        }
         break;
     case UNITEM_RRECT:
-        ui_fill_rrect(c, it->x, it->y, it->w, it->h, it->r, it->color);
+        if (it->alpha < 255) {
+            ui_fill_rrect_alpha(c, it->x, it->y, it->w, it->h, it->r,
+                                it->color, it->alpha);
+        } else {
+            ui_fill_rrect(c, it->x, it->y, it->w, it->h, it->r, it->color);
+        }
         break;
     case UNITEM_CIRCLE:
         ui_fill_circle(c, it->x, it->y, it->r, it->color);
@@ -1233,6 +1308,14 @@ void UiBuilder::rect(int x, int y, int w, int h, uint16_t color)
 void UiBuilder::rrect(int x, int y, int w, int h, int r, uint16_t color)
 {
     unitem *it = unitem_rrect((unitem *)items_, count_, x, y, w, h, r, color);
+    apply_clip(it);
+}
+
+void UiBuilder::rrect_alpha(int x, int y, int w, int h, int r,
+                            uint16_t color, uint8_t alpha)
+{
+    unitem *it = unitem_rrect_alpha((unitem *)items_, count_, x, y, w, h,
+                                    r, color, alpha);
     apply_clip(it);
 }
 
@@ -1389,6 +1472,7 @@ static uint16_t *ui_cache[UI_CACHE_MAX];
 static bool ui_cache_ready[UI_CACHE_MAX];
 static const uint16_t *ui_full_source;
 static bool ui_full_redraw;
+static bool ui_snapshot_mode;
 static uint32_t ui_anim_us;
 static uint32_t ui_last_show_us;
 static bool ui_aod;
@@ -1406,6 +1490,9 @@ static SemaphoreHandle_t ui_i2c_mutex;
 static int ui_battery_pct = -1;
 static int ui_battery_mv;
 static bool ui_battery_charging;
+static bool ui_battery_vbus;
+static float ui_battery_temp_c;
+static bool ui_battery_temp_valid;
 static uint32_t ui_battery_last_ms;
 static uint32_t ui_battery_anim_start_us;
 
@@ -1458,6 +1545,8 @@ enum {
 
 static uint16_t *ui_back_snap;
 static uint16_t *ui_back_prev;
+static uint16_t *ui_live_frame;
+static bool ui_live_valid;
 static bool ui_back_active;
 static bool ui_back_vertical;
 static int ui_back_dx;
@@ -1735,6 +1824,7 @@ static void ui_set_screen(int screen, int app)
     }
     ui_screen = screen;
     ui_app_index = app;
+    ui_live_valid = false;
     ui_app_touch_capture = false;
     ui_clear_damage();
     ui_aod = false;
@@ -1919,7 +2009,7 @@ static bool ui_battery_init(void)
     }
     ui_pmu_set_bits(0x41, 0x0C);
     ui_pmu_write(0x49, 0x0C);
-    ui_pmu_set_bits(0x30, 0x01);
+    ui_pmu_set_bits(0x30, 0x15);
     ui_pmu_set_bits(0x18, 0x08);
     ui_pmu_set_bits(0x68, 0x01);
     uint8_t pct = 0;
@@ -1949,6 +2039,8 @@ static bool ui_battery_update(bool force)
     uint8_t pct = 0;
     uint8_t vh = 0;
     uint8_t vl = 0;
+    uint8_t th = 0;
+    uint8_t tl = 0;
 
     ui_i2c_lock();
     ui_pmu_read(0x00, &status1, 1);
@@ -1958,8 +2050,19 @@ static bool ui_battery_update(bool force)
                             ? (int)pct
                             : -1;
     const bool charging = ((status2 >> 5) & 0x07) == 0x01;
+    const bool vbus = (status1 & 0x20) != 0;
     if (present && ui_pmu_read(0x34, &vh, 1) && ui_pmu_read(0x35, &vl, 1)) {
         ui_battery_mv = (int)(((vh & 0x1F) << 8) | vl);
+    }
+    ui_battery_vbus = vbus;
+    if (ui_pmu_read(0x3C, &th, 1) && ui_pmu_read(0x3D, &tl, 1)) {
+        const uint16_t raw = (uint16_t)(((th & 0x3F) << 8) | tl);
+        if (raw <= 16383) {
+            ui_battery_temp_c = 22.0f + (7274.0f - (float)raw) / 20.0f;
+            ui_battery_temp_valid = true;
+        } else {
+            ui_battery_temp_valid = false;
+        }
     }
     ui_i2c_unlock();
 
@@ -2013,6 +2116,12 @@ uint8_t uni_ui_pwr_event(void)
 static int ui_brightness_percent = 70;
 static int ui_volume_percent = 30;
 
+static uint8_t ui_brightness_level(void)
+{
+    return (uint8_t)((ui_brightness_percent * 255 + 50) / 100);
+}
+
+
 void uni_settings_get_power(uni_power_info_t *out)
 {
     if (!out) {
@@ -2021,6 +2130,9 @@ void uni_settings_get_power(uni_power_info_t *out)
     out->battery_pct = ui_battery_pct;
     out->battery_mv = ui_battery_mv;
     out->charging = ui_battery_charging;
+    out->vbus = ui_battery_vbus;
+    out->temperature_c = ui_battery_temp_c;
+    out->temperature_valid = ui_battery_temp_valid;
 }
 
 int uni_settings_brightness_percent(void)
@@ -2031,6 +2143,23 @@ int uni_settings_brightness_percent(void)
 int uni_settings_volume_percent(void)
 {
     return ui_volume_percent;
+}
+
+void uni_settings_set_brightness_percent(int percent)
+{
+    if (percent < 20) percent = 20;
+    if (percent > 100) percent = 100;
+    ui_brightness_percent = percent;
+    uni_display_v2_set_brightness(ui_brightness_level());
+}
+
+void uni_settings_set_volume_percent(int percent)
+{
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    ui_volume_percent = percent;
+    uni_audio_ensure_init();
+    uni_audio_set_volume(ui_volume_percent);
 }
 
 #define UI_BOOT_GPIO GPIO_NUM_0
@@ -2062,6 +2191,8 @@ static void ui_state_save(void)
     uint8_t face = (uint8_t)ui_watch_face;
     nvs_set_u8(h, "screen", screen);
     nvs_set_u8(h, "face", face);
+    nvs_set_u8(h, "bright", (uint8_t)ui_brightness_percent);
+    nvs_set_u8(h, "volume", (uint8_t)ui_volume_percent);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -2074,14 +2205,30 @@ static void ui_state_load(void)
     }
     uint8_t screen = (uint8_t)ui_screen;
     uint8_t face = (uint8_t)ui_watch_face;
+    uint8_t bright = (uint8_t)ui_brightness_percent;
+    uint8_t volume = (uint8_t)ui_volume_percent;
     nvs_get_u8(h, "screen", &screen);
     nvs_get_u8(h, "face", &face);
+    nvs_get_u8(h, "bright", &bright);
+    nvs_get_u8(h, "volume", &volume);
     nvs_close(h);
+
+    if (bright >= 5 && bright <= 100) {
+        ui_brightness_percent = bright;
+    }
+    if (ui_brightness_percent < 20) {
+        ui_brightness_percent = 20;
+    }
+    if (volume <= 100) {
+        ui_volume_percent = volume;
+    }
+    uni_display_v2_set_brightness(ui_brightness_level());
 
     if (face > UI_WATCH_FACE_DIGITS) {
         face = UI_WATCH_FACE_CLASSIC;
     }
     ui_watch_face = face;
+    uni_audio_set_volume(ui_volume_percent);
 
     if (screen == UI_SCREEN_LAUNCHER) {
         ui_screen = UI_SCREEN_LAUNCHER;
@@ -2458,7 +2605,7 @@ static void ui_touch_poll(void)
                 if (ui_aod) {
                     ui_aod = false;
                     ui_touch_ignore = true;
-                    uni_display_v2_set_brightness(180);
+                    uni_display_v2_set_brightness(ui_brightness_level());
                     ui_mark_all();
                     ESP_LOGI(UNI_UI_TAG, "AOD wake");
                 } else {
@@ -3684,6 +3831,7 @@ static void ui_refresh_app_layout(void)
     ui_app_ctx.theme = &UI_THEME;
     ui_app_ctx.ui = &ui_app_builder;
     ui_app_ctx.app = app;
+    ui_app_ctx.snapshot = ui_snapshot_mode;
     ui_app_builder.begin();
     if (app && app->layout) {
         app->layout(&ui_app_ctx);
@@ -3781,7 +3929,10 @@ static void ui_draw_snapshot_split(uint16_t *buf, int buf_x0, int x0, int x1,
                                    int y0, int y1, int stride)
 {
     int count = 0;
+    const bool previous = ui_snapshot_mode;
+    ui_snapshot_mode = true;
     ui_build_current(&count);
+    ui_snapshot_mode = previous;
     ui_draw_split(buf, buf_x0, x0, x1, y0, y1, stride);
 }
 
@@ -3905,6 +4056,8 @@ static void ui_back_start(bool vertical)
     const uint16_t *cur = NULL;
     if (ui_screen == UI_SCREEN_LAUNCHER && ui_scroll_y < 0.5f) {
         cur = ui_cache[0];
+    } else if (ui_screen == UI_SCREEN_APP && ui_live_valid && ui_live_frame) {
+        cur = ui_live_frame;
     } else if (ui_screen == UI_SCREEN_APP && ui_app_index >= 0 &&
                ui_app_index < UI_APP_COUNT) {
         cur = ui_cache[1 + ui_app_index];
@@ -4088,7 +4241,7 @@ static void ui_bench_step(void)
         ESP_LOGW(UNI_UI_TAG, "BENCH AOD wake");
         ui_aod = false;
         ui_last_interaction_ms = now;
-        uni_display_v2_set_brightness(180);
+        uni_display_v2_set_brightness(ui_brightness_level());
         ui_mark_all();
         ui_bench_next_ms = now + 1500;
         ui_bench_state = 7;
@@ -4213,6 +4366,10 @@ static void ui_frame_task(void *arg)
                 memset(ui_full_canvas, 0, (size_t)UI_W * UI_H * 2);
                 ui_draw_split(ui_full_canvas, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
                 src = ui_full_canvas;
+            }
+            if (ui_screen == UI_SCREEN_APP && ui_live_frame) {
+                memcpy(ui_live_frame, src, (size_t)UI_W * UI_H * 2);
+                ui_live_valid = true;
             }
             const bool watch_bg = (src == ui_watch_bg);
             const uint32_t render_us = ui_now_us() - t0;
@@ -4340,6 +4497,13 @@ static void ui_frame_task(void *arg)
             uint16_t *buf = uni_display_v2_buffer();
             memset(buf, 0, (size_t)w * rows * 2);
             ui_draw_split(buf, x0, x0, x1, y, y + rows - 1, w);
+            if (ui_screen == UI_SCREEN_APP && ui_live_frame) {
+                for (int r = 0; r < rows; r++) {
+                    memcpy(ui_live_frame + (size_t)(y + r) * UI_W + x0,
+                           buf + (size_t)r * w, (size_t)w * 2);
+                }
+                ui_live_valid = true;
+            }
             if (behind) {
                 const uint32_t t = scan_start + (uint32_t)((float)(y + rows) * row_us) + 40u;
                 ui_wait_until(t);
@@ -4369,6 +4533,29 @@ static void ui_frame_task(void *arg)
     }
 }
 
+bool uni_ui_live_frame_ready(void)
+{
+    return ui_live_valid && ui_live_frame != NULL && ui_screen == UI_SCREEN_APP;
+}
+
+bool uni_ui_copy_current_frame(uint16_t *dst, int stride)
+{
+    if (!dst || stride < UI_W) {
+        return false;
+    }
+    if (ui_live_valid && ui_live_frame) {
+        for (int y = 0; y < UI_H; y++) {
+            memcpy(dst + (size_t)y * stride,
+                   ui_live_frame + (size_t)y * UI_W,
+                   (size_t)UI_W * 2);
+        }
+        return true;
+    }
+    memset(dst, 0, (size_t)stride * UI_H * 2);
+    ui_draw_snapshot_split(dst, 0, 0, UI_W - 1, 0, UI_H - 1, stride);
+    return true;
+}
+
 bool uni_ui_begin(void)
 {
     ui_font_count_probe = uni_font_brookesia_count();
@@ -4392,6 +4579,10 @@ bool uni_ui_begin(void)
     }
 
     ui_i2c_init();
+    if (ui_i2c_bus) {
+        uni_audio_bind_i2c(ui_i2c_bus, I2C_NUM_1);
+        uni_imu_bind_i2c(ui_i2c_bus);
+    }
     ui_touch_init();
     ui_boot_init();
     ui_battery_init();
@@ -4428,6 +4619,9 @@ bool uni_ui_begin(void)
     if (!ui_back_snap) {
         ESP_LOGW(UNI_UI_TAG, "back-swipe snapshot allocation failed");
     }
+    ui_live_frame = (uint16_t *)heap_caps_malloc((size_t)UI_W * UI_H * 2,
+                                                  MALLOC_CAP_SPIRAM);
+    ui_live_valid = false;
     ui_back_prev = (uint16_t *)heap_caps_malloc((size_t)UI_W * UI_H * 2, MALLOC_CAP_SPIRAM);
     if (!ui_back_prev) {
         ESP_LOGW(UNI_UI_TAG, "back-swipe previous allocation failed");

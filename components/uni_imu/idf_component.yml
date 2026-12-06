@@ -1,0 +1,3 @@
+dependencies:
+  idf: ">=5.3"
+  waveshare/qmi8658: "^1.0.0"

@@ -99,6 +99,7 @@ typedef struct ui_app_ctx {
     UiBuilder *ui;
     void *state;
     const ui_app_t *app;
+    bool snapshot;
 } ui_app_ctx_t;
 
 struct ui_app {
@@ -125,6 +126,8 @@ public:
     void screen(uint16_t color);
     void rect(int x, int y, int w, int h, uint16_t color);
     void rrect(int x, int y, int w, int h, int r, uint16_t color);
+    void rrect_alpha(int x, int y, int w, int h, int r, uint16_t color,
+                     uint8_t alpha);
     void circle(int x, int y, int r, uint16_t color);
     void text(int x, int y, int scale, uint16_t color, const char *text);
     void font(const uni_font_t *font, int x, int y, uint16_t color, const char *text);

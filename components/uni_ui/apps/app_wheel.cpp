@@ -70,9 +70,11 @@ void ui_wheel_app_layout(ui_app_ctx_t *ctx)
         snprintf(text, sizeof(text), "HOUR: %02d", selected);
         scene.set_text(status_label, text);
     }
-    scene.update(ctx->now_us);
-    if (scene.consume_redraw()) {
-        uni_app_request_redraw();
+    if (!ctx->snapshot) {
+        scene.update(ctx->now_us);
+        if (scene.consume_redraw()) {
+            uni_app_request_redraw();
+        }
     }
     ui.begin();
     ui.screen(t->bg);

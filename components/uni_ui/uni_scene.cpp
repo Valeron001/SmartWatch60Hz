@@ -3,6 +3,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <new>
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 
 namespace uni_scene {
@@ -14,7 +18,7 @@ static int wrap_index(int value, int count)
     return v < 0 ? v + count : v;
 }
 
-Scene::Scene() : root_(0), layout_dirty_(true), redraw_requested_(false), touch_capture_(0), scroll_capture_(0), scroll_inertia_(0), scroll_target_(0), wheel_capture_(0), wheel_inertia_(0), wheel_start_y(0), wheel_start_offset(0.0f), scroll_start_y(0), scroll_start_offset(0), scroll_last_y(0), scroll_last_us(0), scroll_velocity(0.0f), scroll_moved(false)
+Scene::Scene() : wrap_count_(0), root_(0), layout_dirty_(true), redraw_requested_(false), touch_capture_(0), scroll_capture_(0), scroll_inertia_(0), scroll_target_(0), wheel_capture_(0), wheel_inertia_(0), slider_capture_(0), switch_capture_(0), wheel_start_y(0), wheel_start_offset(0.0f), scroll_start_y(0), scroll_start_offset(0), scroll_last_y(0), scroll_last_us(0), scroll_velocity(0.0f), scroll_moved(false)
 {
     memset(nodes_, 0, sizeof(nodes_));
     NodeData &root = nodes_[0];
@@ -24,6 +28,7 @@ Scene::Scene() : root_(0), layout_dirty_(true), redraw_requested_(false), touch_
     root.kind = (uint8_t)Kind::Panel;
     root.text_align = (uint8_t)TextAlign::Left;
     root.color = UI_COLOR_BG;
+    root.opacity = 255;
     root.text_color = UI_COLOR_FG;
     root.font = &uni_font_cyr24;
     root.parent = -1;
@@ -119,10 +124,30 @@ Node Scene::create(Node parent, Kind kind)
         n.kind = (uint8_t)kind;
         n.text_align = (uint8_t)TextAlign::Left;
         n.color = UI_COLOR_BG;
+        n.opacity = 255;
         n.text_color = UI_COLOR_FG;
         n.font = &uni_font_cyr24;
-        n.hit_enabled = (kind == Kind::Button) || (kind == Kind::Wheel);
+        n.hit_enabled = (kind == Kind::Button) || (kind == Kind::Wheel) ||
+                        (kind == Kind::Slider) || (kind == Kind::Switch);
         n.clip_children = (kind == Kind::ScrollView);
+        if (kind == Kind::Switch) {
+            n.color = UI_COLOR_BAR;
+            n.fill_color = UI_COLOR_GREEN;
+            n.knob_color = UI_COLOR_FG;
+        }
+        if (kind == Kind::Bar) {
+            n.value_min = 0;
+            n.value_max = 100;
+            n.value = 0;
+            n.fill_color = UI_COLOR_BLUE;
+        }
+        if (kind == Kind::Slider) {
+            n.value_min = 0;
+            n.value_max = 100;
+            n.value = 0;
+            n.fill_color = UI_COLOR_BLUE;
+            n.knob_color = UI_COLOR_FG;
+        }
         if (kind == Kind::Wheel) {
             n.wheel_field.scale = 1.0f;
             n.wheel_field.spacing = 0.25f;
@@ -197,6 +222,16 @@ void Scene::set_color(Node node, uint16_t color)
     mark_dirty();
 }
 
+void Scene::set_opacity(Node node, uint8_t opacity)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->opacity = opacity;
+    mark_dirty();
+}
+
 void Scene::set_text_color(Node node, uint16_t color)
 {
     NodeData *n = resolve(node);
@@ -225,6 +260,30 @@ void Scene::set_border(Node node, int width, uint16_t color)
     }
     n->border = width < 0 ? 0 : width;
     n->border_color = color;
+    mark_dirty();
+}
+
+void Scene::set_style(Node node, const Style &style)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->color = style.background;
+    n->border_color = style.border_color;
+    n->text_color = style.text_color;
+    n->radius = style.radius;
+    n->border = style.border_width;
+    mark_dirty();
+}
+
+void Scene::set_text_wrap(Node node, bool wrap)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->text_wrap = wrap;
     mark_dirty();
 }
 
@@ -268,6 +327,36 @@ void Scene::set_cross_align(Node node, CrossAlign align)
         return;
     }
     n->cross_align = (uint8_t)align;
+    mark_dirty();
+}
+
+void Scene::set_main_align(Node node, MainAlign align)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->main_align = (uint8_t)align;
+    mark_dirty();
+}
+
+void Scene::set_grow(Node node, int grow)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->grow = grow > 0 ? grow : 0;
+    mark_dirty();
+}
+
+void Scene::set_wrap(Node node, bool wrap)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->wrap = wrap;
     mark_dirty();
 }
 
@@ -416,10 +505,173 @@ void Scene::set_wheel_box(Node node, int width, int height, uint16_t color,
     mark_dirty();
 }
 
+void Scene::set_wheel_selected(Node node, int selected)
+{
+    NodeData *n = resolve(node);
+    if (!n || n->wheel.count <= 0) {
+        return;
+    }
+    selected = wrap_index(selected, n->wheel.count);
+    n->wheel.selected = selected;
+    n->wheel.offset = (float)selected;
+    n->wheel_velocity = 0.0f;
+    n->wheel_tag++;
+    mark_dirty();
+}
+
 int Scene::wheel_selected(Node node) const
 {
     const NodeData *n = resolve(node);
     return n ? n->wheel.selected : 0;
+}
+
+void Scene::set_slider(Node node, int min_value, int max_value, int value)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    if (max_value < min_value) {
+        max_value = min_value;
+    }
+    n->value_min = min_value;
+    n->value_max = max_value;
+    if (value < min_value) value = min_value;
+    if (value > max_value) value = max_value;
+    n->value = value;
+    mark_dirty();
+}
+
+void Scene::set_slider_colors(Node node, uint16_t track, uint16_t fill,
+                              uint16_t knob)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->color = track;
+    n->fill_color = fill;
+    n->knob_color = knob;
+    mark_dirty();
+}
+
+void Scene::set_on_value(Node node, ValueCallback callback, void *user)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->on_value = callback;
+    n->event_user = user;
+    if (callback) {
+        n->hit_enabled = true;
+    }
+}
+
+int Scene::slider_value(Node node) const
+{
+    const NodeData *n = resolve(node);
+    return n ? n->value : 0;
+}
+
+void Scene::set_switch(Node node, bool on)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->switch_on = on;
+    n->value = on ? 1 : 0;
+    mark_dirty();
+}
+
+bool Scene::switch_on(Node node) const
+{
+    const NodeData *n = resolve(node);
+    return n ? n->switch_on : false;
+}
+
+void Scene::set_switch_colors(Node node, uint16_t track, uint16_t fill,
+                              uint16_t knob)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->color = track;
+    n->fill_color = fill;
+    n->knob_color = knob;
+    mark_dirty();
+}
+
+void Scene::set_bar(Node node, int min_value, int max_value, int value)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    if (max_value < min_value) {
+        max_value = min_value;
+    }
+    n->value_min = min_value;
+    n->value_max = max_value;
+    if (value < min_value) value = min_value;
+    if (value > max_value) value = max_value;
+    n->value = value;
+    mark_dirty();
+}
+
+int Scene::bar_value(Node node) const
+{
+    const NodeData *n = resolve(node);
+    return n ? n->value : 0;
+}
+
+void Scene::set_bar_colors(Node node, uint16_t track, uint16_t fill)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->color = track;
+    n->fill_color = fill;
+    mark_dirty();
+}
+
+void Scene::update_slider(int index, int x)
+{
+    NodeData &n = nodes_[index];
+    if (n.value_max <= n.value_min) {
+        return;
+    }
+    int left = n.global_x;
+    int width = n.global_w;
+    if (width <= 0) {
+        return;
+    }
+    int next = n.value_min +
+               (x - left) * (n.value_max - n.value_min) / width;
+    if (next < n.value_min) next = n.value_min;
+    if (next > n.value_max) next = n.value_max;
+    if (next == n.value) {
+        return;
+    }
+    n.value = next;
+    mark_dirty();
+    redraw_requested_ = true;
+    if (n.on_value) {
+        n.on_value(n.event_user, make_handle(index), next);
+    }
+}
+
+bool Scene::wheel_busy(Node node) const
+{
+    const NodeData *n = resolve(node);
+    if (!n) {
+        return false;
+    }
+    return wheel_capture_ == node || wheel_inertia_ == node ||
+           fabsf(n->wheel.offset - (float)n->wheel.selected) > 0.02f;
 }
 
 void Scene::set_on_touch(Node node, TouchCallback callback, void *user)
@@ -557,6 +809,8 @@ bool Scene::dispatch_touch(TouchPhase phase, int x, int y, int dx, int dy)
     if (phase == TouchPhase::Down) {
         touch_capture_ = 0;
         wheel_capture_ = 0;
+        slider_capture_ = 0;
+        switch_capture_ = 0;
         scroll_capture_ = 0;
         scroll_inertia_ = 0;
         scroll_velocity = 0.0f;
@@ -570,6 +824,23 @@ bool Scene::dispatch_touch(TouchPhase phase, int x, int y, int dx, int dy)
             return true;
         }
         const int hit_index = index_of(hit);
+        if (hit_index >= 0 && (Kind)nodes_[hit_index].kind == Kind::Switch) {
+            NodeData &sw = nodes_[hit_index];
+            switch_capture_ = hit;
+            sw.switch_on = !sw.switch_on;
+            sw.value = sw.switch_on ? 1 : 0;
+            mark_dirty();
+            redraw_requested_ = true;
+            if (sw.on_value) {
+                sw.on_value(sw.event_user, make_handle(hit_index), sw.value);
+            }
+            return true;
+        }
+        if (hit_index >= 0 && (Kind)nodes_[hit_index].kind == Kind::Slider) {
+            slider_capture_ = hit;
+            update_slider(hit_index, x);
+            return true;
+        }
         if (hit_index >= 0 && (Kind)nodes_[hit_index].kind == Kind::Wheel &&
             nodes_[hit_index].wheel.count > 0) {
             wheel_capture_ = hit;
@@ -591,6 +862,26 @@ bool Scene::dispatch_touch(TouchPhase phase, int x, int y, int dx, int dy)
             return true;
         }
         return false;
+    }
+
+    if (switch_capture_) {
+        if (phase == TouchPhase::Up) {
+            switch_capture_ = 0;
+        }
+        return true;
+    }
+
+    if (slider_capture_) {
+        const int si = index_of(slider_capture_);
+        if (si < 0 || !nodes_[si].used) {
+            slider_capture_ = 0;
+            return false;
+        }
+        update_slider(si, x);
+        if (phase == TouchPhase::Up) {
+            slider_capture_ = 0;
+        }
+        return true;
     }
 
     if (wheel_capture_) {
@@ -819,46 +1110,187 @@ void Scene::layout_node(int index)
         return;
     }
 
-    int cursor = 0;
+    int children[MAX_NODES];
+    int child_count = 0;
+    for (int child = n.first_child; child >= 0 && child_count < MAX_NODES;
+         child = nodes_[child].next_sibling) {
+        children[child_count++] = child;
+    }
 
-    for (int child = n.first_child; child >= 0; child = nodes_[child].next_sibling) {
-        NodeData &c = nodes_[child];
-        if ((Layout)n.layout == Layout::Row) {
-            int offset = 0;
-            if (c.rect.h < content_h) {
-                if ((CrossAlign)n.cross_align == CrossAlign::Center) {
-                    offset = (content_h - c.rect.h) / 2;
-                } else if ((CrossAlign)n.cross_align == CrossAlign::End) {
-                    offset = content_h - c.rect.h;
-                }
-            }
-            c.global_x = content_x + cursor;
-            c.global_y = content_y + offset;
-            c.global_w = c.rect.w;
-            c.global_h = c.rect.h;
-            cursor += c.rect.w + n.gap;
-        } else if ((Layout)n.layout == Layout::Column) {
-            int offset = 0;
-            if (c.rect.w < content_w) {
-                if ((CrossAlign)n.cross_align == CrossAlign::Center) {
-                    offset = (content_w - c.rect.w) / 2;
-                } else if ((CrossAlign)n.cross_align == CrossAlign::End) {
-                    offset = content_w - c.rect.w;
-                }
-            }
-            c.global_x = content_x + offset;
-            c.global_y = content_y + cursor;
-            c.global_w = c.rect.w;
-            c.global_h = c.rect.h;
-            cursor += c.rect.h + n.gap;
-        } else {
+    if (child_count == 0) {
+        return;
+    }
+
+    const bool row = (Layout)n.layout == Layout::Row;
+    const bool column = (Layout)n.layout == Layout::Column;
+    if (!row && !column) {
+        for (int i = 0; i < child_count; i++) {
+            NodeData &c = nodes_[children[i]];
             c.global_x = n.global_x + c.rect.x;
             c.global_y = n.global_y + c.rect.y;
             c.global_w = c.rect.w;
             c.global_h = c.rect.h;
+            layout_node(children[i]);
         }
-        layout_node(child);
+        return;
     }
+
+    int main_sizes[MAX_NODES];
+    int cross_sizes[MAX_NODES];
+    int total_main = 0;
+    int total_grow = 0;
+    for (int i = 0; i < child_count; i++) {
+        const NodeData &c = nodes_[children[i]];
+        main_sizes[i] = row ? c.rect.w : c.rect.h;
+        cross_sizes[i] = row ? c.rect.h : c.rect.w;
+        total_main += main_sizes[i];
+        total_grow += c.grow;
+    }
+    total_main += n.gap * (child_count - 1);
+
+    const int available_main = row ? content_w : content_h;
+    if (total_grow > 0) {
+        int extra = available_main - total_main;
+        if (extra < 0) extra = 0;
+        int used = 0;
+        for (int i = 0; i < child_count; i++) {
+            const int grow = nodes_[children[i]].grow;
+            if (grow <= 0) continue;
+            const int add = (i == child_count - 1) ? extra - used
+                                                   : extra * grow / total_grow;
+            main_sizes[i] += add;
+            used += add;
+            total_main += add;
+        }
+    }
+
+    int cursor = 0;
+    int line_cross = 0;
+    int line_cursor = 0;
+    int gap = n.gap;
+    if ((MainAlign)n.main_align == MainAlign::Center) {
+        cursor = (available_main - total_main) / 2;
+    } else if ((MainAlign)n.main_align == MainAlign::End) {
+        cursor = available_main - total_main;
+    } else if ((MainAlign)n.main_align == MainAlign::SpaceBetween) {
+        if (child_count > 1) {
+            const int child_total = total_main - n.gap * (child_count - 1);
+            gap = (available_main - child_total) / (child_count - 1);
+            if (gap < 0) gap = 0;
+        }
+        cursor = 0;
+    }
+    if (cursor < 0) cursor = 0;
+
+    for (int i = 0; i < child_count; i++) {
+        NodeData &c = nodes_[children[i]];
+        if (n.wrap && row && cursor > 0 &&
+            cursor + main_sizes[i] > available_main) {
+            line_cursor += line_cross + n.gap;
+            cursor = 0;
+            line_cross = 0;
+        }
+
+        int cross_offset = 0;
+        const int cross_available = row ? content_h : content_w;
+        if (cross_sizes[i] < cross_available) {
+            if ((CrossAlign)n.cross_align == CrossAlign::Center) {
+                cross_offset = (cross_available - cross_sizes[i]) / 2;
+            } else if ((CrossAlign)n.cross_align == CrossAlign::End) {
+                cross_offset = cross_available - cross_sizes[i];
+            }
+        }
+
+        if (row) {
+            c.global_x = content_x + cursor;
+            c.global_y = content_y + line_cursor + cross_offset;
+            c.global_w = main_sizes[i];
+            c.global_h = cross_sizes[i];
+            cursor += main_sizes[i] + gap;
+            if (cross_sizes[i] > line_cross) line_cross = cross_sizes[i];
+        } else {
+            c.global_x = content_x + cross_offset;
+            c.global_y = content_y + cursor;
+            c.global_w = cross_sizes[i];
+            c.global_h = main_sizes[i];
+            cursor += main_sizes[i] + gap;
+        }
+        layout_node(children[i]);
+    }
+}
+
+int Scene::wrap_label_text(const NodeData &node, UiBuilder &ui)
+{
+    const uni_font_t *font = node.font ? node.font : &uni_font_cyr24;
+    const int max_w = node.global_w > 0 ? node.global_w : 320;
+    int count = 0;
+    const char *p = node.text;
+    while (*p && count < 16 && wrap_count_ < 16) {
+        while (*p == '\n') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        char *line = wrap_lines_[wrap_count_];
+        size_t len = 0;
+        line[0] = '\0';
+        bool has_word = false;
+
+        while (*p && *p != '\n') {
+            while (*p == ' ' || *p == '\t') {
+                p++;
+            }
+            if (!*p || *p == '\n') {
+                break;
+            }
+            const char *word = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\n') {
+                p++;
+            }
+            size_t word_len = (size_t)(p - word);
+
+            char candidate[TEXT_SIZE];
+            size_t candidate_len = 0;
+            if (len > 0) {
+                memcpy(candidate, line, len);
+                candidate_len = len;
+                candidate[candidate_len++] = ' ';
+            }
+            if (candidate_len + word_len >= sizeof(candidate)) {
+                word_len = sizeof(candidate) - candidate_len - 1;
+            }
+            memcpy(candidate + candidate_len, word, word_len);
+            candidate[candidate_len + word_len] = '\0';
+
+            if (has_word && ui.font_width(font, candidate) > max_w) {
+                p = word;
+                break;
+            }
+            if (len > 0) {
+                line[len++] = ' ';
+            }
+            if (len + word_len >= TEXT_SIZE) {
+                word_len = TEXT_SIZE - len - 1;
+            }
+            memcpy(line + len, word, word_len);
+            len += word_len;
+            line[len] = '\0';
+            has_word = true;
+        }
+
+        if (has_word) {
+            wrap_count_++;
+            count++;
+        }
+        if (*p == '\n') {
+            p++;
+        }
+        if (!has_word) {
+            break;
+        }
+    }
+    return count;
 }
 
 void Scene::emit_node(int index, UiBuilder &ui)
@@ -878,10 +1310,18 @@ void Scene::emit_node(int index, UiBuilder &ui)
     case Kind::ScrollView:
         if (bw > 0) {
             ui.rrect(x, y, w, h, n.radius, n.border_color);
-            ui.rrect(x + bw, y + bw, w - bw * 2, h - bw * 2,
-                     n.radius > bw ? n.radius - bw : 0, n.color);
+            if (n.opacity < 255) {
+                ui.rrect_alpha(x + bw, y + bw, w - bw * 2, h - bw * 2,
+                               n.radius > bw ? n.radius - bw : 0, n.color,
+                               n.opacity);
+            } else {
+                ui.rrect(x + bw, y + bw, w - bw * 2, h - bw * 2,
+                         n.radius > bw ? n.radius - bw : 0, n.color);
+            }
         } else if (n.id) {
             ui.panel(n.id, x, y, w, h, n.radius, n.color, n.tag);
+        } else if (n.opacity < 255) {
+            ui.rrect_alpha(x, y, w, h, n.radius, n.color, n.opacity);
         } else {
             ui.rrect(x, y, w, h, n.radius, n.color);
         }
@@ -905,27 +1345,96 @@ void Scene::emit_node(int index, UiBuilder &ui)
         ui.wheel_field(n.id, &n.wheel_field, n.wheel_tag);
         break;
     }
+    case Kind::Slider: {
+        const int track_h = 8;
+        const int track_y = y + (h - track_h) / 2;
+        const int radius = track_h / 2;
+        const int range = n.value_max - n.value_min;
+        int fill_w = range > 0 ? w * (n.value - n.value_min) / range : 0;
+        ui.rrect(x, track_y, w, track_h, radius, n.color);
+        if (fill_w > 0) {
+            ui.rrect(x, track_y, fill_w, track_h, radius, n.fill_color);
+        }
+        int knob_r = h / 2 - 6;
+        if (knob_r < 8) knob_r = 8;
+        if (knob_r > 14) knob_r = 14;
+        int knob_x = x + fill_w;
+        if (knob_x < x + knob_r) knob_x = x + knob_r;
+        if (knob_x > x + w - knob_r) knob_x = x + w - knob_r;
+        ui.circle(knob_x, y + h / 2, knob_r, n.knob_color);
+        break;
+    }
+    case Kind::Switch: {
+        const int h2 = n.global_h;
+        const int radius = h2 / 2;
+        const int knob_r = radius > 4 ? radius - 4 : 1;
+        ui.rrect(x, y, w, h2, radius, n.color);
+        if (n.switch_on) {
+            ui.rrect(x, y, w, h2, radius, n.fill_color);
+            ui.circle(x + w - radius, y + radius, knob_r, n.knob_color);
+        } else {
+            ui.circle(x + radius, y + radius, knob_r, n.knob_color);
+        }
+        break;
+    }
+    case Kind::Bar: {
+        const int range = n.value_max - n.value_min;
+        const int track_h = 10;
+        const int track_y = y + (h - track_h) / 2;
+        const int fill_w = range > 0 ? w * (n.value - n.value_min) / range : 0;
+        ui.rrect(x, track_y, w, track_h, track_h / 2, n.color);
+        if (fill_w > 0) {
+            ui.rrect(x, track_y, fill_w, track_h, track_h / 2, n.fill_color);
+        }
+        break;
+    }
     case Kind::Label: {
         const uni_font_t *font = n.font ? n.font : &uni_font_cyr24;
-        const int tw = ui.font_width(font, n.text);
-        int tx = x;
-        if ((TextAlign)n.text_align == TextAlign::Center) {
-            tx = x + (w - tw) / 2;
-        } else if ((TextAlign)n.text_align == TextAlign::Right) {
-            tx = x + w - tw;
+        if (n.text_wrap) {
+            const int first = wrap_count_;
+            const int count = wrap_label_text(n, ui);
+            int ty = y;
+            for (int i = 0; i < count; i++) {
+                const char *line = wrap_lines_[first + i];
+                const int tw = ui.font_width(font, line);
+                int tx = x;
+                if ((TextAlign)n.text_align == TextAlign::Center) {
+                    tx = x + (w - tw) / 2;
+                } else if ((TextAlign)n.text_align == TextAlign::Right) {
+                    tx = x + w - tw;
+                }
+                ui.font(font, tx, ty, n.text_color, line);
+                ty += font->line_height + 4;
+            }
+        } else {
+            const int tw = ui.font_width(font, n.text);
+            int tx = x;
+            if ((TextAlign)n.text_align == TextAlign::Center) {
+                tx = x + (w - tw) / 2;
+            } else if ((TextAlign)n.text_align == TextAlign::Right) {
+                tx = x + w - tw;
+            }
+            const int ty = y + (h - font->line_height) / 2;
+            ui.font(font, tx, ty, n.text_color, n.text);
         }
-        const int ty = y + (h - font->line_height) / 2;
-        ui.font(font, tx, ty, n.text_color, n.text);
         break;
     }
     case Kind::Button: {
         const uni_font_t *font = n.font ? n.font : &uni_font_cyr24;
         if (bw > 0) {
             ui.rrect(x, y, w, h, n.radius, n.border_color);
-            ui.rrect(x + bw, y + bw, w - bw * 2, h - bw * 2,
-                     n.radius > bw ? n.radius - bw : 0, n.color);
+            if (n.opacity < 255) {
+                ui.rrect_alpha(x + bw, y + bw, w - bw * 2, h - bw * 2,
+                               n.radius > bw ? n.radius - bw : 0, n.color,
+                               n.opacity);
+            } else {
+                ui.rrect(x + bw, y + bw, w - bw * 2, h - bw * 2,
+                         n.radius > bw ? n.radius - bw : 0, n.color);
+            }
         } else if (n.id) {
             ui.panel(n.id, x, y, w, h, n.radius, n.color, n.tag);
+        } else if (n.opacity < 255) {
+            ui.rrect_alpha(x, y, w, h, n.radius, n.color, n.opacity);
         } else {
             ui.rrect(x, y, w, h, n.radius, n.color);
         }
@@ -962,6 +1471,7 @@ void Scene::emit_node(int index, UiBuilder &ui)
 
 void Scene::emit(UiBuilder &ui)
 {
+    wrap_count_ = 0;
     if (layout_dirty_) {
         layout_node(0);
         layout_dirty_ = false;
@@ -970,6 +1480,506 @@ void Scene::emit(UiBuilder &ui)
     for (int child = root.first_child; child >= 0; child = nodes_[child].next_sibling) {
         emit_node(child, ui);
     }
+}
+
+
+Scene *create_psram_scene()
+{
+    void *memory = heap_caps_aligned_alloc(16, sizeof(Scene),
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!memory) {
+        ESP_LOGE("UNI_SCENE", "PSRAM scene allocation failed (%u bytes)",
+                 (unsigned)sizeof(Scene));
+        return nullptr;
+    }
+    Scene *scene = new (memory) Scene();
+    ESP_LOGI("UNI_SCENE", "scene -> PSRAM %p (%u bytes)", scene,
+             (unsigned)sizeof(Scene));
+    return scene;
+}
+
+void destroy_psram_scene(Scene *scene)
+{
+    if (!scene) {
+        return;
+    }
+    scene->~Scene();
+    heap_caps_free(scene);
+}
+
+void Overlay::create(Scene &scene, Node parent, Rect panel_rect,
+                     uint16_t backdrop_color, uint16_t panel_color,
+                     uint8_t backdrop_opacity)
+{
+    scene_ = &scene;
+    backdrop_ = scene.create(parent, Kind::Panel);
+    scene.set_rect(backdrop_, {0, 0, 410, 502});
+    scene.set_color(backdrop_, backdrop_color);
+    scene.set_opacity(backdrop_, backdrop_opacity);
+    scene.set_hit_enabled(backdrop_, true);
+    scene.set_on_tap(backdrop_, backdrop_tap, this);
+
+    panel_ = scene.create(backdrop_, Kind::Panel);
+    scene.set_rect(panel_, panel_rect);
+    scene.set_radius(panel_, 16);
+    scene.set_color(panel_, panel_color);
+    scene.set_opacity(panel_, 190);
+    scene.set_hit_enabled(panel_, true);
+    scene.set_on_tap(panel_, panel_tap, this);
+
+    visible_ = false;
+    scene.set_visible(backdrop_, false);
+}
+
+void Overlay::set_visible(bool visible)
+{
+    if (!scene_ || !backdrop_) {
+        return;
+    }
+    visible_ = visible;
+    scene_->set_visible(backdrop_, visible);
+    uni_app_request_redraw();
+}
+
+void Overlay::set_on_close(TapCallback callback, void *user)
+{
+    on_close_ = callback;
+    close_user_ = user;
+}
+
+bool Overlay::backdrop_tap(void *user, Node node, int x, int y)
+{
+    (void)node;
+    (void)x;
+    (void)y;
+    Overlay *overlay = static_cast<Overlay *>(user);
+    if (!overlay) {
+        return false;
+    }
+    overlay->hide();
+    if (overlay->on_close_) {
+        overlay->on_close_(overlay->close_user_, overlay->backdrop_, x, y);
+    }
+    return true;
+}
+
+bool Overlay::panel_tap(void *user, Node node, int x, int y)
+{
+    (void)user;
+    (void)node;
+    (void)x;
+    (void)y;
+    return true;
+}
+
+void Pager::configure(int page_count, int page_height)
+{
+    page_count_ = page_count > 0 ? page_count : 1;
+    page_height_ = page_height > 0 ? page_height : 1;
+    const float max_offset = (float)(page_count_ - 1) * (float)page_height_;
+    if (offset_ < 0.0f) offset_ = 0.0f;
+    if (offset_ > max_offset) offset_ = max_offset;
+    target_ = offset_;
+}
+
+void Pager::reset()
+{
+    offset_ = 0.0f;
+    target_ = 0.0f;
+    active_ = false;
+    dragging_ = false;
+    velocity_ = 0.0f;
+    redraw_ = true;
+}
+
+int Pager::page_y(int page) const
+{
+    return page * page_height_ - (int)(offset_ + 0.5f);
+}
+
+bool Pager::dispatch_touch(TouchPhase phase, int x, int y, int dx, int dy)
+{
+    (void)x;
+    (void)dx;
+    if (phase == TouchPhase::Down) {
+        active_ = true;
+        dragging_ = false;
+        start_y_ = y;
+        start_offset_ = offset_;
+        target_ = offset_;
+        velocity_ = 0.0f;
+        last_us_ = (uint32_t)esp_timer_get_time();
+        return true;
+    }
+    if (!active_) {
+        return false;
+    }
+    const uint32_t now = (uint32_t)esp_timer_get_time();
+    if (phase == TouchPhase::Move) {
+        const int delta = y - start_y_;
+        if (delta > 8 || delta < -8) {
+            dragging_ = true;
+        }
+        if (dragging_) {
+            const float next = start_offset_ - (float)delta;
+            const float max_offset = (float)(page_count_ - 1) * (float)page_height_;
+            float clamped = next;
+            if (clamped < 0.0f) clamped = 0.0f;
+            if (clamped > max_offset) clamped = max_offset;
+            const uint32_t dt_us = now - last_us_;
+            if (dt_us > 1000 && dt_us < 100000) {
+                velocity_ = (clamped - offset_) * 1000000.0f / (float)dt_us;
+            }
+            offset_ = clamped;
+            redraw_ = true;
+        }
+        last_us_ = now;
+        return true;
+    }
+    if (phase == TouchPhase::Up) {
+        if (dragging_) {
+            int page = (int)roundf(offset_ / (float)page_height_);
+            if (velocity_ > 300.0f) page++;
+            else if (velocity_ < -300.0f) page--;
+            if (page < 0) page = 0;
+            if (page >= page_count_) page = page_count_ - 1;
+            target_ = (float)page * (float)page_height_;
+            redraw_ = true;
+        }
+        active_ = false;
+        dragging_ = false;
+        return true;
+    }
+    return false;
+}
+
+void Pager::update(uint32_t now_us)
+{
+    if (active_ || dragging_) {
+        return;
+    }
+    const float diff = target_ - offset_;
+    if (fabsf(diff) < 0.5f) {
+        if (offset_ != target_) {
+            offset_ = target_;
+            redraw_ = true;
+        }
+        return;
+    }
+    static uint32_t last_update_us;
+    if (last_update_us == 0) {
+        last_update_us = now_us;
+    }
+    uint32_t dt_us = now_us - last_update_us;
+    last_update_us = now_us;
+    if (dt_us == 0 || dt_us > 50000) dt_us = 16000;
+    const float dt = (float)dt_us / 1000000.0f;
+    offset_ += diff * fminf(1.0f, dt * 14.0f);
+    redraw_ = true;
+}
+
+bool Pager::consume_redraw()
+{
+    const bool result = redraw_;
+    redraw_ = false;
+    return result;
+}
+
+bool List::create(Scene &scene, Node parent, Rect rect,
+                  const char *const *items, int count, int row_h)
+{
+    if (scene_ || !items || count < 0) {
+        return false;
+    }
+    scene_ = &scene;
+    rect_ = rect;
+    row_h_ = row_h > 0 ? row_h : 44;
+    row_h_px_ = row_h_;
+    count_ = count > MAX_ITEMS ? MAX_ITEMS : count;
+
+    list_ = scene.create(parent, Kind::ScrollView);
+    scene.set_rect(list_, rect);
+    scene.set_color(list_, UI_COLOR_BG);
+    scene.set_layout(list_, Layout::Column);
+    scene.set_padding(list_, pad_l_, pad_t_, pad_r_, pad_b_);
+    scene.set_gap(list_, gap_);
+    scene.set_hit_enabled(list_, true);
+    scene.set_clip_children(list_, true);
+    row_w_ = rect.w - pad_l_ - pad_r_;
+
+    for (int i = 0; i < count_; i++) {
+        rows_[i] = scene.create(list_, Kind::Button);
+        scene.set_rect(rows_[i], {0, 0, row_w_, row_h_});
+        scene.set_radius(rows_[i], radius_);
+        scene.set_text_color(rows_[i], text_color_);
+        scene.set_text(rows_[i], items[i]);
+        scene.set_font(rows_[i], font_);
+        scene.set_on_tap(rows_[i], row_tap, this);
+    }
+    apply_colors();
+    return true;
+}
+
+void List::set_on_select(SelectCallback callback, void *user)
+{
+    on_select_ = callback;
+    select_user_ = user;
+}
+
+void List::set_selected(int index)
+{
+    selected_ = (index >= 0 && index < count_) ? index : -1;
+    apply_colors();
+    if (scene_) {
+        uni_app_request_redraw();
+    }
+}
+
+void List::set_colors(uint16_t row, uint16_t selected)
+{
+    row_color_ = row;
+    selected_color_ = selected;
+    apply_colors();
+    if (scene_) {
+        uni_app_request_redraw();
+    }
+}
+
+void List::set_text_colors(uint16_t text, uint16_t selected_text)
+{
+    text_color_ = text;
+    selected_text_color_ = selected_text;
+    apply_colors();
+    if (scene_) {
+        uni_app_request_redraw();
+    }
+}
+
+void List::set_font(const uni_font_t *font)
+{
+    font_ = font ? font : &uni_font_cyr24;
+    if (!scene_) {
+        return;
+    }
+    for (int i = 0; i < count_; i++) {
+        scene_->set_font(rows_[i], font_);
+    }
+    uni_app_request_redraw();
+}
+
+void List::set_radius(int radius)
+{
+    radius_ = radius;
+    if (!scene_) {
+        return;
+    }
+    for (int i = 0; i < count_; i++) {
+        scene_->set_radius(rows_[i], radius_);
+    }
+    uni_app_request_redraw();
+}
+
+void List::set_padding(int left, int top, int right, int bottom)
+{
+    pad_l_ = left;
+    pad_t_ = top;
+    pad_r_ = right;
+    pad_b_ = bottom;
+    if (!scene_) {
+        return;
+    }
+    scene_->set_padding(list_, pad_l_, pad_t_, pad_r_, pad_b_);
+    apply_row_rects();
+    uni_app_request_redraw();
+}
+
+void List::set_gap(int gap)
+{
+    gap_ = gap;
+    if (scene_) {
+        scene_->set_gap(list_, gap_);
+        uni_app_request_redraw();
+    }
+}
+
+Node List::row_node(int index) const
+{
+    return (index >= 0 && index < count_) ? rows_[index] : 0;
+}
+
+bool List::row_tap(void *user, Node node, int x, int y)
+{
+    (void)x;
+    (void)y;
+    List *list = static_cast<List *>(user);
+    if (!list || !list->scene_) {
+        return false;
+    }
+    for (int i = 0; i < list->count_; i++) {
+        if (list->rows_[i] == node) {
+            list->set_selected(i);
+            if (list->on_select_) {
+                list->on_select_(list->select_user_, i);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void List::apply_colors()
+{
+    if (!scene_) {
+        return;
+    }
+    scene_->set_color(list_, UI_COLOR_BG);
+    for (int i = 0; i < count_; i++) {
+        const bool active = i == selected_;
+        scene_->set_color(rows_[i], active ? selected_color_ : row_color_);
+        scene_->set_text_color(rows_[i], active ? selected_text_color_ : text_color_);
+    }
+}
+
+void List::apply_row_rects()
+{
+    if (!scene_) {
+        return;
+    }
+    row_w_ = rect_.w - pad_l_ - pad_r_;
+    for (int i = 0; i < count_; i++) {
+        scene_->set_rect(rows_[i], {0, 0, row_w_, row_h_});
+    }
+}
+
+bool Dropdown::create(Scene &scene, Node parent, Rect field, Rect list,
+                      const char *const *items, int count, int selected,
+                      int row_h)
+{
+    if (scene_ || !items || count < 0) {
+        return false;
+    }
+    scene_ = &scene;
+    items_ = items;
+    count_ = count > MAX_ITEMS ? MAX_ITEMS : count;
+    selected_ = (selected >= 0 && selected < count_) ? selected : 0;
+
+    field_ = scene.create(parent, Kind::Button);
+    scene.set_rect(field_, field);
+    scene.set_radius(field_, 10);
+    scene.set_color(field_, ui_color_be(30, 30, 30));
+    scene.set_border(field_, 2, UI_COLOR_FG);
+    scene.set_text_color(field_, UI_COLOR_FG);
+    scene.set_font(field_, &uni_font_cyr24);
+    scene.set_on_tap(field_, field_tap, this);
+
+    if (!list_.create(scene, parent, list, items, count_, row_h)) {
+        return false;
+    }
+    list_.set_selected(selected_);
+    list_.set_on_select(list_select, this);
+    list_.set_colors(UI_COLOR_BAR, UI_COLOR_ORANGE);
+    refresh_field();
+    set_open(false);
+    return true;
+}
+
+void Dropdown::set_on_change(ChangeCallback callback, void *user)
+{
+    on_change_ = callback;
+    change_user_ = user;
+}
+
+void Dropdown::set_selected(int index)
+{
+    if (!scene_ || count_ <= 0) {
+        return;
+    }
+    if (index < 0) index = 0;
+    if (index >= count_) index = count_ - 1;
+    selected_ = index;
+    list_.set_selected(index);
+    refresh_field();
+    uni_app_request_redraw();
+}
+
+void Dropdown::select(int index, bool notify)
+{
+    if (!scene_ || count_ <= 0) {
+        return;
+    }
+    if (index < 0 || index >= count_) {
+        return;
+    }
+    selected_ = index;
+    list_.set_selected(index);
+    refresh_field();
+    set_open(false);
+    if (notify && on_change_) {
+        on_change_(change_user_, index);
+    }
+}
+
+void Dropdown::set_open(bool open)
+{
+    if (!scene_) {
+        return;
+    }
+    open_ = open;
+    scene_->set_visible(list_.node(), open_);
+    uni_app_request_redraw();
+}
+
+void Dropdown::toggle()
+{
+    set_open(!open_);
+}
+
+void Dropdown::set_row_colors(uint16_t row, uint16_t selected)
+{
+    list_.set_colors(row, selected);
+}
+
+void Dropdown::set_field_colors(uint16_t bg, uint16_t text, uint16_t border)
+{
+    if (!scene_) {
+        return;
+    }
+    scene_->set_color(field_, bg);
+    scene_->set_text_color(field_, text);
+    scene_->set_border(field_, 2, border);
+    uni_app_request_redraw();
+}
+
+bool Dropdown::field_tap(void *user, Node node, int x, int y)
+{
+    (void)node;
+    (void)x;
+    (void)y;
+    Dropdown *dropdown = static_cast<Dropdown *>(user);
+    if (!dropdown) {
+        return false;
+    }
+    dropdown->toggle();
+    return true;
+}
+
+void Dropdown::list_select(void *user, int index)
+{
+    Dropdown *dropdown = static_cast<Dropdown *>(user);
+    if (dropdown) {
+        dropdown->select(index, true);
+    }
+}
+
+void Dropdown::refresh_field()
+{
+    if (!scene_ || !items_ || count_ <= 0) {
+        return;
+    }
+    if (selected_ < 0) selected_ = 0;
+    if (selected_ >= count_) selected_ = count_ - 1;
+    scene_->set_text(field_, items_[selected_]);
+    uni_app_request_redraw();
 }
 
 }  // namespace uni_scene

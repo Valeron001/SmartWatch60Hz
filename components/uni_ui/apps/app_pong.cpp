@@ -54,9 +54,11 @@ void ui_pong_app_layout(ui_app_ctx_t *ctx)
     const ui_theme_t *t = ctx->theme;
 
     scene_build();
-    scene.update(ctx->now_us);
-    if (scene.consume_redraw()) {
-        uni_app_request_redraw();
+    if (!ctx->snapshot) {
+        scene.update(ctx->now_us);
+        if (scene.consume_redraw()) {
+            uni_app_request_redraw();
+        }
     }
     ui.begin();
     ui.screen(t->bg);

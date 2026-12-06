@@ -190,6 +190,84 @@ uni_app_request_redraw();
 
 Только после этого встраивать в Settings.
 
+### 2.13. Кнопки: press-button pattern
+
+Для новых кнопок использовать scene-кнопку с `set_on_touch`, а не
+`set_on_tap`. Общий tap-детектор требует движения меньше 10 px и времени
+меньше 400 мс, поэтому кнопки на нём плохо нажимаются.
+
+Правила:
+
+- кнопка должна быть крупной: высота не меньше 56–68 px, ширина по
+  возможности почти на всю страницу;
+- hit-rect обязан совпадать с видимым прямоугольником;
+- на `Down` кнопка забирает жест (`return true`) и показывает pressed-цвет;
+- после `Down` вызывается `request_redraw`;
+- для мгновенного действия (звук, переключатель) действие вызывается
+  прямо на `Down`;
+- для действия, которое нужно подтвердить, действие вызывается на `Up`;
+- на `Move` при смещении больше 30 px действие отменяется, цвет
+  возвращается, но жест всё равно удерживается до `Up`;
+- на `Up` цвет возвращается; если действие уже было на `Down`, повторно
+  его не вызывать;
+- `set_on_tap` для такой кнопки не использовать;
+- удержание не должно повторять действие.
+
+Шаблон:
+
+```cpp
+static bool on_press(void *user, uni_scene::Node node,
+                     uni_scene::TouchPhase phase, int x, int y,
+                     int dx, int dy)
+{
+    (void)user;
+    (void)x;
+    (void)y;
+    static bool pressed;
+
+    if (phase == uni_scene::TouchPhase::Down) {
+        pressed = true;
+        scene.set_color(node, COLOR_PRESSED);
+        uni_app_request_redraw();
+        do_action();              // для мгновенного действия
+        return true;
+    }
+
+    if (phase == uni_scene::TouchPhase::Move) {
+        if (pressed && (dx > 30 || dx < -30 || dy > 30 || dy < -30)) {
+            pressed = false;
+            scene.set_color(node, COLOR_NORMAL);
+            uni_app_request_redraw();
+        }
+        return true;
+    }
+
+    if (phase == uni_scene::TouchPhase::Up) {
+        pressed = false;
+        scene.set_color(node, COLOR_NORMAL);
+        uni_app_request_redraw();
+        return true;
+    }
+
+    return false;
+}
+```
+
+Подключение:
+
+```cpp
+button = scene.create(root, uni_scene::Kind::Button);
+scene.set_rect(button, {16, y, 378, 68});
+scene.set_radius(button, 14);
+scene.set_color(button, COLOR_NORMAL);
+scene.set_text_color(button, UI_COLOR_FG);
+scene.set_text(button, "НАЗВАНИЕ");
+scene.set_font(button, &uni_font_cyr24);
+scene.set_on_touch(button, on_press, nullptr);
+```
+
+Эталон: кнопка «ПРОВЕРИТЬ ЗВУК» в `app_settings.cpp`.
+
 ## 3. Чек-лист перед добавлением элемента
 
 1. Родитель и координатная система заданы?
