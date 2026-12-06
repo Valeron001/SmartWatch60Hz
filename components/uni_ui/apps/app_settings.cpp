@@ -51,6 +51,7 @@ enum {
 #define CALIB_BUTTON_Y 246
 #define CALIB_BUTTON_W 280
 #define CALIB_BUTTON_H 80
+#define CALIB_PAGE_SHIFT 32
 
 static const uint16_t SETTINGS_BOX_YELLOW = ui_color_be(205, 165, 45);
 static const uint16_t SETTINGS_BUTTON_RED = ui_color_be(170, 30, 35);
@@ -82,6 +83,7 @@ static uni_scene::Node page_month;
 static uni_scene::Node page_year;
 static uni_scene::Node page_hour;
 static uni_scene::Node page_minute;
+static uni_scene::Node page_sync_button;
 static bool page_scene_built;
 
 static bool settings_commit_datetime(void);
@@ -296,31 +298,22 @@ static bool display_brightness_changed(void *user, uni_scene::Node node, int val
     return true;
 }
 
-static bool display_tone_touch(void *user, uni_scene::Node node,
-                               uni_scene::TouchPhase phase, int x, int y,
-                               int dx, int dy)
+static bool display_tone_event(void *user, uni_scene::Node node,
+                               uni_scene::EventCode code, int value,
+                               int x, int y)
 {
     (void)user;
+    (void)value;
     (void)x;
     (void)y;
-    static bool pressed;
-    if (phase == uni_scene::TouchPhase::Down) {
-        pressed = true;
+    if (code == uni_scene::EventCode::Pressed) {
         display_scene->set_color(node, SETTINGS_BUTTON_PRESSED);
         uni_app_request_redraw();
         uni_audio_play_tone(1000, 2000);
         return true;
     }
-    if (phase == uni_scene::TouchPhase::Move) {
-        if (pressed && (dx > 30 || dx < -30 || dy > 30 || dy < -30)) {
-            pressed = false;
-            display_scene->set_color(node, SETTINGS_TZ_GREEN);
-            uni_app_request_redraw();
-        }
-        return true;
-    }
-    if (phase == uni_scene::TouchPhase::Up) {
-        pressed = false;
+    if (code == uni_scene::EventCode::Released ||
+        code == uni_scene::EventCode::Clicked) {
         display_scene->set_color(node, SETTINGS_TZ_GREEN);
         uni_app_request_redraw();
         return true;
@@ -417,7 +410,8 @@ static void display_scene_build(void)
     display_scene->set_text_color(display_tone_button, UI_COLOR_FG);
     display_scene->set_text(display_tone_button, "ПРОВЕРИТЬ ЗВУК");
     display_scene->set_font(display_tone_button, &uni_font_cyr24);
-    display_scene->set_on_touch(display_tone_button, display_tone_touch, nullptr);
+    display_scene->set_on_event(display_tone_button, display_tone_event,
+                                nullptr);
 
     display_scene_built = true;
     display_scene_sync_values();
@@ -525,7 +519,7 @@ static void power_scene_build(void)
     power_scene_update();
 }
 
-static const char *const CALIB_INFO_TEXT ="                                   "
+static const char *const CALIB_INFO_TEXT =
     "Для проведения калибровки гироскопа положите устройство "
     "на ровную поверхность дисплеем вверх и не трогайте его во время процесса.";
 static const char *const CALIB_SUCCESS_TEXT = "Калибровка успешна.";
@@ -570,20 +564,21 @@ static void calib_start(void)
     }
 }
 
-static bool calib_button_touch(void *user, uni_scene::Node node,
-                               uni_scene::TouchPhase phase, int x, int y,
-                               int dx, int dy)
+static bool calib_button_event(void *user, uni_scene::Node node,
+                               uni_scene::EventCode code, int value,
+                               int x, int y)
 {
     (void)user;
     (void)node;
+    (void)value;
     (void)x;
     (void)y;
-    (void)dx;
-    (void)dy;
-    if (phase == uni_scene::TouchPhase::Down) {
+    if (code == uni_scene::EventCode::Pressed) {
         calib_start();
+        return true;
     }
-    return true;
+    return code == uni_scene::EventCode::Released ||
+           code == uni_scene::EventCode::Clicked;
 }
 
 static void calib_ui_poll(void)
@@ -648,7 +643,7 @@ static void calib_scene_build(void)
     calib_scene->set_style(calib_button, button_style);
     calib_scene->set_text(calib_button, "КАЛИБРОВКА");
     calib_scene->set_font(calib_button, &uni_font_cyr36);
-    calib_scene->set_on_touch(calib_button, calib_button_touch, nullptr);
+    calib_scene->set_on_event(calib_button, calib_button_event, nullptr);
     calib_scene_built = true;
 }
 
@@ -696,6 +691,24 @@ static void page_scene_build(void)
     page_scene->set_rect(page_minute, {215, 200, 104, WHEEL_H});
     page_scene->set_wheel(page_minute, minute_items, 60, settings.minute);
     page_scene->set_wheel_box(page_minute, 100, WHEEL_BOX_H, SETTINGS_BOX_YELLOW, &uni_font_cyr36);
+
+    page_sync_button = page_scene->create(root, uni_scene::Kind::Button);
+    page_scene->set_rect(page_sync_button, {(410 - 300) / 2, BUTTON_Y, 300,
+                                            BUTTON_H});
+    const uni_scene::Style sync_style = {
+        SETTINGS_BUTTON_RED, ui_color_be(0, 0, 0), UI_COLOR_FG, 12, 1};
+    page_scene->set_style(page_sync_button, sync_style);
+    page_scene->set_text(page_sync_button,
+                         "\u0421\u0418\u041d\u0425\u0420\u041e\u041d\u0418\u0417\u0410\u0426\u0418\u042f");
+    page_scene->set_font(page_sync_button, &uni_font_cyr24);
+    page_scene->set_on_event(page_sync_button,
+                             [](void *, uni_scene::Node,
+                                uni_scene::EventCode code, int, int, int) {
+                                 if (code == uni_scene::EventCode::Clicked) {
+                                     return settings_commit_datetime();
+                                 }
+                                 return false;
+                             }, nullptr);
 
     page_scene_built = true;
 }
@@ -881,7 +894,7 @@ bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
     }
 
     if (phase == UI_TOUCH_DOWN) {
-        if (x < 36 || id == SETTINGS_SYNC) {
+        if (x < 36) {
             return false;
         }
         if (tz_scene && tz_dropdown.field_node() &&
@@ -930,16 +943,12 @@ static bool settings_commit_datetime(void)
 
 bool ui_settings_app_tap(ui_app_ctx_t *ctx, uint16_t id, int x, int y)
 {
-    if (tz_scene_built && tz_scene->dispatch_tap(x, y)) {
+    (void)ctx;
+    (void)id;
+    if (tz_scene && tz_scene->dispatch_tap(x, y)) {
         return true;
     }
-    if (display_scene_built && display_scene->dispatch_tap(x, y)) {
-        return true;
-    }
-    if (id != SETTINGS_SYNC) {
-        return false;
-    }
-    return settings_commit_datetime();
+    return display_scene && display_scene->dispatch_tap(x, y);
 }
 
 void ui_settings_app_layout(ui_app_ctx_t *ctx)
@@ -1014,7 +1023,8 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
 
     calib_scene_build();
     if (calib_scene) {
-    calib_scene->set_rect(calib_scene->root(), {0, page5_y, width, height});
+    calib_scene->set_rect(calib_scene->root(),
+                          {0, page5_y + CALIB_PAGE_SHIFT, width, height});
     }
     if (calib_scene && !ctx->snapshot) {
         calib_ui_poll();
@@ -1040,15 +1050,6 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
     const int bottom_cy = BOTTOM_Y + 5 + WHEEL_H / 2 + page1_y;
     ui.circle(205, bottom_cy - 8, 3, t->fg);
     ui.circle(205, bottom_cy + 8, 3, t->fg);
-
-    const int button_x = (width - 300) / 2;
-    ui.panel(SETTINGS_SYNC, button_x, BUTTON_Y + page1_y, 300, BUTTON_H, 12,
-             SETTINGS_BUTTON_RED, 1);
-    const char *sync = "СИНХРОНИЗАЦИЯ";
-    const int sync_w = ui.font_width(&uni_font_cyr24, sync);
-    ui.font(&uni_font_cyr24, button_x + (300 - sync_w) / 2,
-            BUTTON_Y + page1_y + (BUTTON_H - uni_font_cyr24.line_height) / 2,
-            t->fg, sync);
 
     /* Page 2: timezone, copied from Brookesia Settings. */
     const int tz_title_y = page2_y + 20;

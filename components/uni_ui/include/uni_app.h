@@ -129,6 +129,10 @@ public:
     void rrect_alpha(int x, int y, int w, int h, int r, uint16_t color,
                      uint8_t alpha);
     void circle(int x, int y, int r, uint16_t color);
+    void arc(int x, int y, int w, int h, int thickness, uint16_t track,
+             uint16_t fill, int percent);
+    void image(int x, int y, int w, int h, const uint8_t *data, int stride,
+               uint8_t format);
     void text(int x, int y, int scale, uint16_t color, const char *text);
     void font(const uni_font_t *font, int x, int y, uint16_t color, const char *text);
     int font_width(const uni_font_t *font, const char *text) const;

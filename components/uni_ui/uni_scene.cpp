@@ -18,7 +18,7 @@ static int wrap_index(int value, int count)
     return v < 0 ? v + count : v;
 }
 
-Scene::Scene() : wrap_count_(0), root_(0), layout_dirty_(true), redraw_requested_(false), touch_capture_(0), scroll_capture_(0), scroll_inertia_(0), scroll_target_(0), wheel_capture_(0), wheel_inertia_(0), slider_capture_(0), switch_capture_(0), wheel_start_y(0), wheel_start_offset(0.0f), scroll_start_y(0), scroll_start_offset(0), scroll_last_y(0), scroll_last_us(0), scroll_velocity(0.0f), scroll_moved(false)
+Scene::Scene() : wrap_count_(0), root_(0), layout_dirty_(true), redraw_requested_(false), touch_capture_(0), scroll_capture_(0), scroll_inertia_(0), scroll_target_(0), wheel_capture_(0), wheel_inertia_(0), slider_capture_(0), switch_capture_(0), event_capture_(0), event_moved_(false), wheel_start_y(0), wheel_start_offset(0.0f), scroll_start_y(0), scroll_start_offset(0), scroll_last_y(0), scroll_last_us(0), scroll_velocity(0.0f), scroll_moved(false)
 {
     memset(nodes_, 0, sizeof(nodes_));
     NodeData &root = nodes_[0];
@@ -139,6 +139,14 @@ Node Scene::create(Node parent, Kind kind)
             n.value_min = 0;
             n.value_max = 100;
             n.value = 0;
+            n.fill_color = UI_COLOR_BLUE;
+        }
+        if (kind == Kind::Arc) {
+            n.value_min = 0;
+            n.value_max = 100;
+            n.value = 0;
+            n.arc_thickness = 12;
+            n.color = UI_COLOR_BAR;
             n.fill_color = UI_COLOR_BLUE;
         }
         if (kind == Kind::Slider) {
@@ -568,6 +576,19 @@ void Scene::set_on_value(Node node, ValueCallback callback, void *user)
     }
 }
 
+void Scene::set_on_event(Node node, EventCallback callback, void *user)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->on_event = callback;
+    n->event_user = user;
+    if (callback) {
+        n->hit_enabled = true;
+    }
+}
+
 int Scene::slider_value(Node node) const
 {
     const NodeData *n = resolve(node);
@@ -627,6 +648,55 @@ int Scene::bar_value(Node node) const
     return n ? n->value : 0;
 }
 
+void Scene::set_arc(Node node, int min_value, int max_value, int value,
+                    int thickness)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    if (max_value < min_value) {
+        max_value = min_value;
+    }
+    n->value_min = min_value;
+    n->value_max = max_value;
+    if (value < min_value) value = min_value;
+    if (value > max_value) value = max_value;
+    n->value = value;
+    n->arc_thickness = thickness > 0 ? thickness : 1;
+    mark_dirty();
+}
+
+void Scene::set_image(Node node, const uint8_t *data, int stride,
+                      uint8_t format)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->image = data;
+    n->image_stride = stride;
+    n->image_format = format;
+    mark_dirty();
+}
+
+int Scene::arc_value(Node node) const
+{
+    const NodeData *n = resolve(node);
+    return n ? n->value : 0;
+}
+
+void Scene::set_arc_colors(Node node, uint16_t track, uint16_t fill)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->color = track;
+    n->fill_color = fill;
+    mark_dirty();
+}
+
 void Scene::set_bar_colors(Node node, uint16_t track, uint16_t fill)
 {
     NodeData *n = resolve(node);
@@ -662,6 +732,7 @@ void Scene::update_slider(int index, int x)
     if (n.on_value) {
         n.on_value(n.event_user, make_handle(index), next);
     }
+    bubble_event(index, EventCode::ValueChanged, next, x, n.global_y);
 }
 
 bool Scene::wheel_busy(Node node) const
@@ -764,13 +835,30 @@ bool Scene::bubble_tap(int index, int x, int y)
     return false;
 }
 
+bool Scene::bubble_event(int index, EventCode code, int value, int x, int y)
+{
+    while (index >= 0) {
+        NodeData &n = nodes_[index];
+        if (n.on_event &&
+            n.on_event(n.event_user, make_handle(index), code, value, x, y)) {
+            return true;
+        }
+        index = n.parent;
+    }
+    return false;
+}
+
 bool Scene::dispatch_tap(int x, int y)
 {
     const Node hit = hit_test(x, y);
     if (!hit) {
         return false;
     }
-    return bubble_tap(index_of(hit), x, y);
+    const int index = index_of(hit);
+    if (bubble_event(index, EventCode::Clicked, 0, x, y)) {
+        return true;
+    }
+    return bubble_tap(index, x, y);
 }
 
 bool Scene::bubble_touch(int index, TouchPhase phase, int x, int y, int dx, int dy)
@@ -811,6 +899,8 @@ bool Scene::dispatch_touch(TouchPhase phase, int x, int y, int dx, int dy)
         wheel_capture_ = 0;
         slider_capture_ = 0;
         switch_capture_ = 0;
+        event_capture_ = 0;
+        event_moved_ = false;
         scroll_capture_ = 0;
         scroll_inertia_ = 0;
         scroll_velocity = 0.0f;
@@ -834,6 +924,14 @@ bool Scene::dispatch_touch(TouchPhase phase, int x, int y, int dx, int dy)
             if (sw.on_value) {
                 sw.on_value(sw.event_user, make_handle(hit_index), sw.value);
             }
+            bubble_event(hit_index, EventCode::ValueChanged, sw.value, x, y);
+            bubble_event(hit_index, EventCode::Pressed, sw.value, x, y);
+            return true;
+        }
+        if (hit_index >= 0 && nodes_[hit_index].on_event) {
+            event_capture_ = hit;
+            event_moved_ = false;
+            bubble_event(hit_index, EventCode::Pressed, 0, x, y);
             return true;
         }
         if (hit_index >= 0 && (Kind)nodes_[hit_index].kind == Kind::Slider) {
@@ -862,6 +960,27 @@ bool Scene::dispatch_touch(TouchPhase phase, int x, int y, int dx, int dy)
             return true;
         }
         return false;
+    }
+
+    if (event_capture_) {
+        if (phase == TouchPhase::Move) {
+            if (dx > 12 || dx < -12 || dy > 12 || dy < -12) {
+                event_moved_ = true;
+            }
+            return true;
+        }
+        if (phase == TouchPhase::Up) {
+            const Node captured = event_capture_;
+            const bool clicked = !event_moved_;
+            event_capture_ = 0;
+            event_moved_ = false;
+            bubble_event(index_of(captured), EventCode::Released, 0, x, y);
+            if (clicked) {
+                bubble_event(index_of(captured), EventCode::Clicked, 0, x, y);
+            }
+            return true;
+        }
+        return true;
     }
 
     if (switch_capture_) {
@@ -1388,6 +1507,19 @@ void Scene::emit_node(int index, UiBuilder &ui)
         }
         break;
     }
+    case Kind::Arc: {
+        const int range = n.value_max - n.value_min;
+        const int percent = range > 0
+                                ? (n.value - n.value_min) * 100 / range
+                                : 0;
+        ui.arc(x, y, w, h, n.arc_thickness, n.color, n.fill_color, percent);
+        break;
+    }
+    case Kind::Image:
+        if (n.image) {
+            ui.image(x, y, w, h, n.image, n.image_stride, n.image_format);
+        }
+        break;
     case Kind::Label: {
         const uni_font_t *font = n.font ? n.font : &uni_font_cyr24;
         if (n.text_wrap) {

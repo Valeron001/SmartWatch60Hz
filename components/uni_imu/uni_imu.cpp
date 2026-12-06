@@ -3,6 +3,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -17,8 +18,8 @@ constexpr const char *TAG = "UNI_IMU";
 constexpr const char *NVS_NAMESPACE = "storage";
 constexpr const char *NVS_KEY = "IMU_OFFSETS";
 constexpr uint8_t IMU_I2C_ADDR = QMI8658_ADDRESS_HIGH;
-constexpr int CALIBRATION_SAMPLES = 2000;
-constexpr int CALIBRATION_MIN_SAMPLES = 500;
+constexpr int CALIBRATION_SAMPLES = 3000;
+constexpr int CALIBRATION_MIN_USED = 1000;
 
 struct ImuOffsets {
     int16_t accel_offset_x;
@@ -37,6 +38,7 @@ int s_refcount;
 SemaphoreHandle_t s_mutex;
 ImuOffsets s_offsets;
 bool s_calibrated;
+bool s_calibrating;
 
 void load_offsets(void)
 {
@@ -200,47 +202,156 @@ bool uni_imu_calibrate(void)
         ESP_LOGW(TAG, "calibration called without acquire");
         return false;
     }
+    if (s_calibrating) {
+        xSemaphoreGive(s_mutex);
+        return false;
+    }
+    s_calibrating = true;
+    xSemaphoreGive(s_mutex);
 
-    double sum_x = 0.0;
-    double sum_y = 0.0;
-    double sum_z = 0.0;
+    float *samples = (float *)heap_caps_malloc(
+        (size_t)CALIBRATION_SAMPLES * 3 * sizeof(float),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!samples) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_calibrating = false;
+        xSemaphoreGive(s_mutex);
+        ESP_LOGE(TAG, "calibration: no sample memory");
+        return false;
+    }
+
     int collected = 0;
     for (int i = 0; i < CALIBRATION_SAMPLES; i++) {
         float gx = 0.0f;
         float gy = 0.0f;
         float gz = 0.0f;
         if (qmi8658_read_gyro(&s_dev, &gx, &gy, &gz) == ESP_OK) {
-            sum_x += gx;
-            sum_y += gy;
-            sum_z += gz;
+            samples[collected * 3 + 0] = gx;
+            samples[collected * 3 + 1] = gy;
+            samples[collected * 3 + 2] = gz;
             collected++;
         }
         vTaskDelay(pdMS_TO_TICKS(1));
     }
 
-    if (collected < CALIBRATION_MIN_SAMPLES) {
-        xSemaphoreGive(s_mutex);
-        ESP_LOGW(TAG, "calibration failed: only %d samples", collected);
-        return false;
-    }
-
+    bool ok = false;
     ImuOffsets offsets = {};
-    offsets.gyro_offset_x = (int16_t)lroundf((float)(sum_x / collected));
-    offsets.gyro_offset_y = (int16_t)lroundf((float)(sum_y / collected));
-    offsets.gyro_offset_z = (int16_t)lroundf((float)(sum_z / collected));
-    offsets.calibrated = true;
+    if (collected >= CALIBRATION_SAMPLES / 2) {
+        double sum_x = 0.0, sum_y = 0.0, sum_z = 0.0;
+        for (int i = 0; i < collected; i++) {
+            sum_x += samples[i * 3 + 0];
+            sum_y += samples[i * 3 + 1];
+            sum_z += samples[i * 3 + 2];
+        }
+        const double mean_x = sum_x / collected;
+        const double mean_y = sum_y / collected;
+        const double mean_z = sum_z / collected;
 
-    if (save_offsets(offsets) != ESP_OK) {
-        xSemaphoreGive(s_mutex);
-        ESP_LOGW(TAG, "calibration failed: NVS write");
-        return false;
+        double var_x = 0.0, var_y = 0.0, var_z = 0.0;
+        for (int i = 0; i < collected; i++) {
+            const double dx = samples[i * 3 + 0] - mean_x;
+            const double dy = samples[i * 3 + 1] - mean_y;
+            const double dz = samples[i * 3 + 2] - mean_z;
+            var_x += dx * dx;
+            var_y += dy * dy;
+            var_z += dz * dz;
+        }
+        const double sigma_x = sqrt(var_x / collected);
+        const double sigma_y = sqrt(var_y / collected);
+        const double sigma_z = sqrt(var_z / collected);
+
+        double sum_used_x = 0.0, sum_used_y = 0.0, sum_used_z = 0.0;
+        int used = 0;
+        int discarded = 0;
+        for (int i = 0; i < collected; i++) {
+            const double gx = samples[i * 3 + 0];
+            const double gy = samples[i * 3 + 1];
+            const double gz = samples[i * 3 + 2];
+            if (fabs(gx - mean_x) <= 2.0 * sigma_x &&
+                fabs(gy - mean_y) <= 2.0 * sigma_y &&
+                fabs(gz - mean_z) <= 2.0 * sigma_z) {
+                sum_used_x += gx;
+                sum_used_y += gy;
+                sum_used_z += gz;
+                used++;
+            } else {
+                discarded++;
+            }
+        }
+
+        ESP_LOGI(TAG, "calibration: collected=%d used=%d discarded=%d "
+                      "sigma=%.3f/%.3f/%.3f",
+                 collected, used, discarded, (float)sigma_x, (float)sigma_y,
+                 (float)sigma_z);
+        if (discarded > collected * 3 / 10) {
+            ESP_LOGW(TAG, "calibration: too many outliers (%d/%d)", discarded,
+                     collected);
+        }
+
+        if (used >= CALIBRATION_MIN_USED && used >= collected / 3) {
+            const float ox = (float)(sum_used_x / used);
+            const float oy = (float)(sum_used_y / used);
+            const float oz = (float)(sum_used_z / used);
+            offsets.gyro_offset_x = (int16_t)fmaxf(-32767.0f,
+                                                   fminf(32767.0f, ox));
+            offsets.gyro_offset_y = (int16_t)fmaxf(-32767.0f,
+                                                   fminf(32767.0f, oy));
+            offsets.gyro_offset_z = (int16_t)fmaxf(-32767.0f,
+                                                   fminf(32767.0f, oz));
+            offsets.calibrated = true;
+
+            xSemaphoreTake(s_mutex, portMAX_DELAY);
+            if (save_offsets(offsets) == ESP_OK) {
+                s_offsets = offsets;
+                s_calibrated = true;
+                ok = true;
+            }
+            s_calibrating = false;
+            xSemaphoreGive(s_mutex);
+        }
+    } else {
+        ESP_LOGW(TAG, "calibration: only %d/%d samples", collected,
+                 CALIBRATION_SAMPLES);
     }
 
-    s_offsets = offsets;
-    s_calibrated = true;
-    xSemaphoreGive(s_mutex);
-    ESP_LOGI(TAG, "calibration saved: %d, %d, %d",
-             offsets.gyro_offset_x, offsets.gyro_offset_y,
-             offsets.gyro_offset_z);
-    return true;
+    if (!ok) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_calibrating = false;
+        xSemaphoreGive(s_mutex);
+    }
+    heap_caps_free(samples);
+
+    if (ok) {
+        ESP_LOGI(TAG, "calibration saved: %d, %d, %d",
+                 offsets.gyro_offset_x, offsets.gyro_offset_y,
+                 offsets.gyro_offset_z);
+    }
+    return ok;
+}
+
+esp_err_t uni_imu_read_gyro(float *gx, float *gy, float *gz)
+{
+    if (!gx || !gy || !gz || !s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    float raw_x = 0.0f, raw_y = 0.0f, raw_z = 0.0f;
+    const esp_err_t err = qmi8658_read_gyro(&s_dev, &raw_x, &raw_y, &raw_z);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (s_mutex) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+    }
+    if (s_calibrated) {
+        raw_x -= (float)s_offsets.gyro_offset_x;
+        raw_y -= (float)s_offsets.gyro_offset_y;
+        raw_z -= (float)s_offsets.gyro_offset_z;
+    }
+    if (s_mutex) {
+        xSemaphoreGive(s_mutex);
+    }
+    *gx = raw_x;
+    *gy = raw_y;
+    *gz = raw_z;
+    return ESP_OK;
 }

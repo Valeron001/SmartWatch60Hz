@@ -92,9 +92,14 @@ void build()
     scene->set_style(open_button, open_style);
     scene->set_text(open_button, "OPEN MODAL");
     scene->set_font(open_button, &uni_font_cyr24);
-    scene->set_on_tap(open_button, [](void *, uni_scene::Node, int, int) {
-        overlay.show();
-        return true;
+    scene->set_on_event(open_button, [](void *, uni_scene::Node,
+                                        uni_scene::EventCode code, int,
+                                        int, int) {
+        if (code == uni_scene::EventCode::Clicked) {
+            overlay.show();
+            return true;
+        }
+        return false;
     }, nullptr);
 
     overlay.create(*scene, root, {65, 120, 280, 200},
@@ -113,9 +118,14 @@ void build()
     scene->set_style(modal_close, close_style);
     scene->set_text(modal_close, "\u0417\u0410\u041a\u0420\u042b\u0422\u042c");
     scene->set_font(modal_close, &uni_font_cyr24);
-    scene->set_on_tap(modal_close, [](void *, uni_scene::Node, int, int) {
-        overlay.hide();
-        return true;
+    scene->set_on_event(modal_close, [](void *, uni_scene::Node,
+                                         uni_scene::EventCode code, int,
+                                         int, int) {
+        if (code == uni_scene::EventCode::Clicked) {
+            overlay.hide();
+            return true;
+        }
+        return false;
     }, nullptr);
 
     built = true;

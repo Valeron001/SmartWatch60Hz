@@ -15,6 +15,8 @@ enum class Kind : uint8_t {
     Slider,
     Switch,
     Bar,
+    Arc,
+    Image,
 };
 
 enum class Align : uint8_t {
@@ -75,6 +77,15 @@ using TouchCallback = bool (*)(void *user, Node node, TouchPhase phase,
                                int x, int y, int dx, int dy);
 using ValueCallback = bool (*)(void *user, Node node, int value);
 
+enum class EventCode : uint8_t {
+    Pressed = 0,
+    Released,
+    Clicked,
+    ValueChanged,
+};
+using EventCallback = bool (*)(void *user, Node node, EventCode code,
+                                int value, int x, int y);
+
 class Scene {
 public:
     static constexpr int MAX_NODES = 64;
@@ -124,6 +135,7 @@ public:
     void set_slider_colors(Node node, uint16_t track, uint16_t fill,
                            uint16_t knob);
     void set_on_value(Node node, ValueCallback callback, void *user);
+    void set_on_event(Node node, EventCallback callback, void *user);
     int slider_value(Node node) const;
     void set_switch(Node node, bool on);
     bool switch_on(Node node) const;
@@ -132,6 +144,11 @@ public:
     void set_bar(Node node, int min_value, int max_value, int value);
     int bar_value(Node node) const;
     void set_bar_colors(Node node, uint16_t track, uint16_t fill);
+    void set_arc(Node node, int min_value, int max_value, int value,
+                 int thickness);
+    int arc_value(Node node) const;
+    void set_arc_colors(Node node, uint16_t track, uint16_t fill);
+    void set_image(Node node, const uint8_t *data, int stride, uint8_t format);
 
     Node hit_test(int x, int y) const;
     bool dispatch_tap(int x, int y);
@@ -177,10 +194,15 @@ private:
         int value_min;
         int value_max;
         int value;
+        int arc_thickness;
         bool switch_on;
+        const uint8_t *image;
+        int image_stride;
+        uint8_t image_format;
         uint16_t fill_color;
         uint16_t knob_color;
         ValueCallback on_value;
+        EventCallback on_event;
         int scroll_y;
         int scroll_max;
         int content_h;
@@ -216,6 +238,8 @@ private:
     Node wheel_inertia_;
     Node slider_capture_;
     Node switch_capture_;
+    Node event_capture_;
+    bool event_moved_;
     int wheel_start_y;
     float wheel_start_offset;
     int scroll_start_y;
@@ -238,6 +262,7 @@ private:
     Node hit_test_node(int index, int x, int y, bool clip_valid,
                        int cx0, int cy0, int cx1, int cy1) const;
     bool bubble_tap(int index, int x, int y);
+    bool bubble_event(int index, EventCode code, int value, int x, int y);
     bool bubble_touch(int index, TouchPhase phase, int x, int y, int dx, int dy);
     int scroll_parent_of(int index) const;
 };

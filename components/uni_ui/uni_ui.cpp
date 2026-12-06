@@ -770,6 +770,7 @@ enum {
     UNITEM_RECT,
     UNITEM_RRECT,
     UNITEM_CIRCLE,
+    UNITEM_ARC,
     UNITEM_TEXT,
     UNITEM_IMAGE,
     UNITEM_MASK,
@@ -789,6 +790,7 @@ typedef struct {
     int h;
     int r;
     uint16_t color;
+    uint16_t fill_color;
     uint8_t alpha;
     const char *text;
     int scale;
@@ -866,6 +868,12 @@ static void unitem_commit(unitem *it)
         it->b[2] = (int16_t)(it->x + it->r);
         it->b[3] = (int16_t)(it->y + it->r);
         break;
+    case UNITEM_ARC:
+        it->b[0] = (int16_t)it->x;
+        it->b[1] = (int16_t)it->y;
+        it->b[2] = (int16_t)(it->x + it->w - 1);
+        it->b[3] = (int16_t)(it->y + it->h - 1);
+        break;
     case UNITEM_TEXT: {
         const int tw = it->text ? ui_text_width(it->text, it->scale) : 0;
         const int th = UI_FONT_H * it->scale;
@@ -925,6 +933,7 @@ static void unitem_commit(unitem *it)
     h = unitem_mix(h, (uint32_t)it->h);
     h = unitem_mix(h, (uint32_t)it->r);
     h = unitem_mix(h, it->color);
+    h = unitem_mix(h, it->fill_color);
     h = unitem_mix(h, it->alpha);
     h = unitem_mix(h, (uint32_t)it->scale);
     h = unitem_mix(h, (uint32_t)(uintptr_t)it->font);
@@ -972,6 +981,25 @@ static unitem *unitem_circle(unitem *items, int *count, int x, int y, int r, uin
     it->y = y;
     it->r = r;
     it->color = color;
+    unitem_commit(it);
+    return it;
+}
+
+static unitem *unitem_arc(unitem *items, int *count, int x, int y, int w,
+                          int h, int thickness, uint16_t track,
+                          uint16_t fill, int percent)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_ARC;
+    it->x = x;
+    it->y = y;
+    it->w = w;
+    it->h = h;
+    it->r = thickness;
+    it->color = track;
+    it->fill_color = fill;
+    it->scale = percent;
     unitem_commit(it);
     return it;
 }
@@ -1135,6 +1163,52 @@ static void ui_wheel_draw(ui_canvas_t *c, int x, int y, int w, int h,
                            const ui_wheel_field_t *field);
 static void ui_wheel_field_draw(ui_canvas_t *c, const ui_wheel_field_t *field);
 
+static void ui_draw_arc(ui_canvas_t *c, int x, int y, int w, int h,
+                        int thickness, uint16_t track, uint16_t fill,
+                        int percent)
+{
+    if (w <= 0 || h <= 0 || thickness <= 0) {
+        return;
+    }
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    const int cx = x + w / 2;
+    const int cy = y + h / 2;
+    int outer = (w < h ? w : h) / 2;
+    if (outer <= 0) {
+        return;
+    }
+    int inner = outer - thickness;
+    if (inner < 0) inner = 0;
+    const int outer2 = outer * outer;
+    const int inner2 = inner * inner;
+    const float limit = (float)percent * 3.6f;
+    const uint16_t fill_rgb = __builtin_bswap16(fill);
+    const uint16_t track_rgb = __builtin_bswap16(track);
+    int x0 = cx - outer;
+    int x1 = cx + outer;
+    int y0 = cy - outer;
+    int y1 = cy + outer;
+    if (x0 < c->x0) x0 = c->x0;
+    if (x1 > c->x1) x1 = c->x1;
+    if (y0 < c->y0) y0 = c->y0;
+    if (y1 > c->y1) y1 = c->y1;
+    for (int py = y0; py <= y1; py++) {
+        const int dy = py - cy;
+        for (int px = x0; px <= x1; px++) {
+            const int dx = px - cx;
+            const int d2 = dx * dx + dy * dy;
+            if (d2 > outer2 || d2 < inner2) {
+                continue;
+            }
+            float angle = atan2f((float)dx, (float)-dy) * 57.2957795f;
+            if (angle < 0.0f) angle += 360.0f;
+            const uint16_t rgb = angle <= limit ? fill_rgb : track_rgb;
+            ui_blend_px(c, px, py, rgb, 255);
+        }
+    }
+}
+
 static void unitem_draw_impl(const unitem *it, ui_canvas_t *c)
 {
     if (!it->shown || it->b[2] < c->x0 || it->b[0] > c->x1 ||
@@ -1160,6 +1234,10 @@ static void unitem_draw_impl(const unitem *it, ui_canvas_t *c)
         break;
     case UNITEM_CIRCLE:
         ui_fill_circle(c, it->x, it->y, it->r, it->color);
+        break;
+    case UNITEM_ARC:
+        ui_draw_arc(c, it->x, it->y, it->w, it->h, it->r, it->color,
+                    it->fill_color, it->scale);
         break;
     case UNITEM_TEXT:
         ui_draw_text(c, it->x, it->y, it->scale, it->color, it->text);
@@ -1322,6 +1400,22 @@ void UiBuilder::rrect_alpha(int x, int y, int w, int h, int r,
 void UiBuilder::circle(int x, int y, int r, uint16_t color)
 {
     unitem *it = unitem_circle((unitem *)items_, count_, x, y, r, color);
+    apply_clip(it);
+}
+
+void UiBuilder::arc(int x, int y, int w, int h, int thickness,
+                    uint16_t track, uint16_t fill, int percent)
+{
+    unitem *it = unitem_arc((unitem *)items_, count_, x, y, w, h, thickness,
+                            track, fill, percent);
+    apply_clip(it);
+}
+
+void UiBuilder::image(int x, int y, int w, int h, const uint8_t *data,
+                      int stride, uint8_t format)
+{
+    unitem *it = unitem_image((unitem *)items_, count_, x, y, w, h, data,
+                              stride, format);
     apply_clip(it);
 }
 

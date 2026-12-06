@@ -32,6 +32,12 @@ void ui_layout_app_layout(ui_app_ctx_t *ctx);
 bool ui_layout_app_tap(ui_app_ctx_t *ctx, uint16_t id, int x, int y);
 bool ui_layout_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
                          int x, int y, int dx, int dy);
+void ui_image_app_enter(ui_app_ctx_t *ctx);
+void ui_image_app_layout(ui_app_ctx_t *ctx);
+void ui_arc_app_enter(ui_app_ctx_t *ctx);
+void ui_arc_app_layout(ui_app_ctx_t *ctx);
+bool ui_arc_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
+                      int x, int y, int dx, int dy);
 
 const ui_app_t UI_APPS[] = {
     {"scroll", "SCRL", "SCROLL TEST", UI_COLOR_BLUE, UI_APP_FLAG_SCROLL,
@@ -48,6 +54,12 @@ const ui_app_t UI_APPS[] = {
     {"layout", "LAY", "LAYOUT TEST", UI_COLOR_PINK, UI_APP_FLAG_TAP_BACK,
      ui_layout_app_enter, nullptr, ui_layout_app_layout, ui_layout_app_tap,
      nullptr, nullptr, ui_layout_app_touch},
+    {"arc", "ARC", "ARC TEST", UI_COLOR_BLUE, UI_APP_FLAG_TAP_BACK,
+     ui_arc_app_enter, nullptr, ui_arc_app_layout, nullptr,
+     nullptr, nullptr, ui_arc_app_touch},
+    {"image", "IMG", "IMAGE TEST", UI_COLOR_YELLOW, UI_APP_FLAG_TAP_BACK,
+     ui_image_app_enter, nullptr, ui_image_app_layout, nullptr,
+     nullptr, nullptr, nullptr},
     {"settings", "SET", "SETTINGS", UI_COLOR_ORANGE, 0,
      ui_settings_app_enter, nullptr, ui_settings_app_layout, ui_settings_app_tap,
      ui_settings_app_swipe, nullptr, ui_settings_app_touch},
