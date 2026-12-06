@@ -109,6 +109,13 @@ static const uint16_t UI_COL_NEON_GLOW = ui_rgb565be(0, 16, 42);
 static const uint16_t UI_COL_NEON_MID = ui_rgb565be(0, 58, 120);
 static const uint16_t UI_COL_SELECT_BG = ui_rgb565be(0, 45, 100);
 
+static const ui_wheel_style_t UI_WHEEL_DEFAULT_STYLE = {56, 36};
+
+const ui_wheel_style_t *uni_wheel_default_style(void)
+{
+    return &UI_WHEEL_DEFAULT_STYLE;
+}
+
 #define UI_CLOCK_STYLE_CONSTELLATION 0
 #define UI_CLOCK_STYLE_NEON 1
 
@@ -741,6 +748,8 @@ typedef struct {
     const void *widget;
     int16_t b[4];
     int16_t hb[4];
+    int16_t clip[4];
+    bool clip_valid;
     bool hit_valid;
     uint32_t tag;
     uint32_t hash;
@@ -870,6 +879,13 @@ static void unitem_commit(unitem *it)
     h = unitem_mix(h, (uint32_t)it->image_stride);
     h = unitem_mix(h, it->image_format);
     h = unitem_mix(h, (uint32_t)(uintptr_t)it->widget);
+    h = unitem_mix(h, it->clip_valid ? 1u : 0u);
+    if (it->clip_valid) {
+        h = unitem_mix(h, (uint32_t)(uint16_t)it->clip[0]);
+        h = unitem_mix(h, (uint32_t)(uint16_t)it->clip[1]);
+        h = unitem_mix(h, (uint32_t)(uint16_t)it->clip[2]);
+        h = unitem_mix(h, (uint32_t)(uint16_t)it->clip[3]);
+    }
     h = unitem_mix(h, it->tag);
     if (it->text) {
         for (const char *p = it->text; *p; p++) {
@@ -1054,7 +1070,7 @@ static void ui_wheel_draw(ui_canvas_t *c, int x, int y, int w, int h,
                            const ui_wheel_field_t *field);
 static void ui_wheel_field_draw(ui_canvas_t *c, const ui_wheel_field_t *field);
 
-static void unitem_draw(const unitem *it, ui_canvas_t *c)
+static void unitem_draw_impl(const unitem *it, ui_canvas_t *c)
 {
     if (!it->shown || it->b[2] < c->x0 || it->b[0] > c->x1 ||
         it->b[3] < c->y0 || it->b[1] > c->y1) {
@@ -1099,6 +1115,25 @@ static void unitem_draw(const unitem *it, ui_canvas_t *c)
     }
 }
 
+static void unitem_draw(const unitem *it, ui_canvas_t *c)
+{
+    if (!it->clip_valid) {
+        unitem_draw_impl(it, c);
+        return;
+    }
+    ui_canvas_t cc = *c;
+    const int old_y0 = cc.y0;
+    if (cc.x0 < it->clip[0]) cc.x0 = it->clip[0];
+    if (cc.y0 < it->clip[1]) cc.y0 = it->clip[1];
+    if (cc.x1 > it->clip[2]) cc.x1 = it->clip[2];
+    if (cc.y1 > it->clip[3]) cc.y1 = it->clip[3];
+    if (cc.x0 > cc.x1 || cc.y0 > cc.y1) {
+        return;
+    }
+    cc.buf += (size_t)(cc.y0 - old_y0) * cc.stride;
+    unitem_draw_impl(it, &cc);
+}
+
 static void unitem_draw_all(const unitem *items, int count, ui_canvas_t *c)
 {
     for (int i = 0; i < count; i++) {
@@ -1113,10 +1148,16 @@ static uint16_t ui_hit_test(const unitem *items, int count, int x, int y)
         if (it->id == 0) {
             continue;
         }
-        const int16_t x0 = it->hit_valid ? it->hb[0] : it->b[0];
-        const int16_t y0 = it->hit_valid ? it->hb[1] : it->b[1];
-        const int16_t x1 = it->hit_valid ? it->hb[2] : it->b[2];
-        const int16_t y1 = it->hit_valid ? it->hb[3] : it->b[3];
+        int x0 = it->hit_valid ? it->hb[0] : it->b[0];
+        int y0 = it->hit_valid ? it->hb[1] : it->b[1];
+        int x1 = it->hit_valid ? it->hb[2] : it->b[2];
+        int y1 = it->hit_valid ? it->hb[3] : it->b[3];
+        if (it->clip_valid) {
+            if (x0 < it->clip[0]) x0 = it->clip[0];
+            if (y0 < it->clip[1]) y0 = it->clip[1];
+            if (x1 > it->clip[2]) x1 = it->clip[2];
+            if (y1 > it->clip[3]) y1 = it->clip[3];
+        }
         if (x >= x0 && x <= x1 && y >= y0 && y <= y1) {
             return it->id;
         }
@@ -1124,38 +1165,87 @@ static uint16_t ui_hit_test(const unitem *items, int count, int x, int y)
     return 0;
 }
 
-UiBuilder::UiBuilder(void *items, int *count) : items_(items), count_(count)
+UiBuilder::UiBuilder(void *items, int *count)
+    : items_(items), count_(count), clip_depth_(0)
 {
+    memset(clip_, 0, sizeof(clip_));
 }
 
 void UiBuilder::begin()
 {
     *count_ = 0;
+    clip_depth_ = 0;
+}
+
+void UiBuilder::push_clip(int x0, int y0, int x1, int y1)
+{
+    if (clip_depth_ >= 8) {
+        return;
+    }
+    if (clip_depth_ > 0) {
+        const int16_t *p = clip_[clip_depth_ - 1];
+        if (x0 < p[0]) x0 = p[0];
+        if (y0 < p[1]) y0 = p[1];
+        if (x1 > p[2]) x1 = p[2];
+        if (y1 > p[3]) y1 = p[3];
+    }
+    clip_[clip_depth_][0] = (int16_t)x0;
+    clip_[clip_depth_][1] = (int16_t)y0;
+    clip_[clip_depth_][2] = (int16_t)x1;
+    clip_[clip_depth_][3] = (int16_t)y1;
+    clip_depth_++;
+}
+
+void UiBuilder::pop_clip()
+{
+    if (clip_depth_ > 0) {
+        clip_depth_--;
+    }
+}
+
+void UiBuilder::apply_clip(void *item)
+{
+    if (!item || clip_depth_ <= 0) {
+        return;
+    }
+    unitem *it = (unitem *)item;
+    const int16_t *p = clip_[clip_depth_ - 1];
+    it->clip_valid = true;
+    it->clip[0] = p[0];
+    it->clip[1] = p[1];
+    it->clip[2] = p[2];
+    it->clip[3] = p[3];
+    unitem_commit(it);
 }
 
 void UiBuilder::screen(uint16_t color)
 {
-    unitem_rect((unitem *)items_, count_, 0, 0, UI_W, UI_H, color);
+    unitem *it = unitem_rect((unitem *)items_, count_, 0, 0, UI_W, UI_H, color);
+    apply_clip(it);
 }
 
 void UiBuilder::rect(int x, int y, int w, int h, uint16_t color)
 {
-    unitem_rect((unitem *)items_, count_, x, y, w, h, color);
+    unitem *it = unitem_rect((unitem *)items_, count_, x, y, w, h, color);
+    apply_clip(it);
 }
 
 void UiBuilder::rrect(int x, int y, int w, int h, int r, uint16_t color)
 {
-    unitem_rrect((unitem *)items_, count_, x, y, w, h, r, color);
+    unitem *it = unitem_rrect((unitem *)items_, count_, x, y, w, h, r, color);
+    apply_clip(it);
 }
 
 void UiBuilder::circle(int x, int y, int r, uint16_t color)
 {
-    unitem_circle((unitem *)items_, count_, x, y, r, color);
+    unitem *it = unitem_circle((unitem *)items_, count_, x, y, r, color);
+    apply_clip(it);
 }
 
 void UiBuilder::text(int x, int y, int scale, uint16_t color, const char *text)
 {
-    unitem_text((unitem *)items_, count_, x, y, scale, color, text);
+    unitem *it = unitem_text((unitem *)items_, count_, x, y, scale, color, text);
+    apply_clip(it);
 }
 
 int UiBuilder::text_width(const char *text, int scale) const
@@ -1165,7 +1255,8 @@ int UiBuilder::text_width(const char *text, int scale) const
 
 void UiBuilder::font(const uni_font_t *font, int x, int y, uint16_t color, const char *text)
 {
-    unitem_font((unitem *)items_, count_, font, x, y, color, text);
+    unitem *it = unitem_font((unitem *)items_, count_, font, x, y, color, text);
+    apply_clip(it);
 }
 
 int UiBuilder::font_width(const uni_font_t *font, const char *text) const
@@ -1192,6 +1283,7 @@ void UiBuilder::wheel_field(uint16_t id, const ui_wheel_field_t *field, uint32_t
         it->hb[3] = (int16_t)(wheel_y + field->wheel_h - 1);
         it->tag = tag;
         unitem_commit(it);
+        apply_clip(it);
     }
 }
 
@@ -1203,6 +1295,7 @@ void UiBuilder::panel(uint16_t id, int x, int y, int w, int h, int r,
         it->id = id;
         it->tag = tag;
         unitem_commit(it);
+        apply_clip(it);
     }
 }
 
@@ -1211,10 +1304,13 @@ void UiBuilder::button(uint16_t id, int x, int y, int w, int h, const char *labe
     unitem *bg = unitem_rrect((unitem *)items_, count_, x, y, w, h, 10, UI_COL_BAR);
     if (bg) {
         bg->id = id;
+        unitem_commit(bg);
+        apply_clip(bg);
     }
     const int tw = ui_text_width(label, 3);
-    unitem_text((unitem *)items_, count_, x + (w - tw) / 2,
-                y + (h - UI_FONT_H * 3) / 2, 3, UI_COL_FG, label);
+    unitem *tx = unitem_text((unitem *)items_, count_, x + (w - tw) / 2,
+                             y + (h - UI_FONT_H * 3) / 2, 3, UI_COL_FG, label);
+    apply_clip(tx);
 }
 
 /* ---------------- apps ---------------- */

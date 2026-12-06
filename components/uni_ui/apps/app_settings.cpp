@@ -1,6 +1,7 @@
 #include "uni_app.h"
 #include "uni_settings.h"
 #include "settings_timezones.h"
+#include "uni_scene.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -20,7 +21,6 @@ enum {
     SETTINGS_TZ = 500,
 };
 
-#define WHEEL_STEP 80.0f
 #define WHEEL_H 112
 #define FIELD_H (WHEEL_H + 12)
 #define WHEEL_BOX_W 100
@@ -79,6 +79,13 @@ static int tz_scroll;
 static int tz_touch_start_y;
 static int tz_touch_start_scroll;
 static char tz_posix[24] = "MSK-3";
+
+static uni_scene::Scene tz_scene;
+static uni_scene::Node tz_scene_field;
+static uni_scene::Node tz_scene_list;
+static uni_scene::Node tz_scene_rows[SETTINGS_TZ_COUNT];
+static bool tz_scene_built;
+static bool tz_scene_open;
 
 #define TZ_LIST_OFFSET 142
 #define TZ_ROW_H 48
@@ -140,6 +147,7 @@ static void settings_build_values(void)
 static void wheel_set(date_wheel_t *w, const char *const *items, int count,
                       int selected, int box_w, uint16_t color, uint32_t *tag)
 {
+    const ui_wheel_style_t *style = uni_wheel_default_style();
     w->wheel.items = items;
     w->wheel.count = count;
     w->wheel.selected = selected;
@@ -150,7 +158,7 @@ static void wheel_set(date_wheel_t *w, const char *const *items, int count,
     w->dragging = false;
     w->wheel_h = WHEEL_H;
     w->field.scale = 1.0f;
-    w->field.spacing = 0.50f;
+    w->field.spacing = (float)style->gap_px / (float)WHEEL_H;
     w->field.box_w = box_w;
     w->field.box_h = WHEEL_BOX_H;
     w->field.box_dy = 0;
@@ -268,6 +276,84 @@ static void tz_select_index(int index)
     tz_scroll = index * TZ_ROW_H;
 }
 
+static void tz_scene_set_row_colors(void)
+{
+    for (int i = 0; i < SETTINGS_TZ_COUNT; i++) {
+        tz_scene.set_color(tz_scene_rows[i],
+                           i == tz_index ? SETTINGS_TZ_YELLOW : UI_COLOR_BAR);
+    }
+}
+
+static bool tz_scene_field_tap(void *user, uni_scene::Node node, int x, int y)
+{
+    (void)user;
+    (void)node;
+    (void)x;
+    (void)y;
+    tz_scene_open = !tz_scene_open;
+    tz_scene.set_visible(tz_scene_list, tz_scene_open);
+    uni_app_request_redraw();
+    return true;
+}
+
+static bool tz_scene_row_tap(void *user, uni_scene::Node node, int x, int y)
+{
+    (void)node;
+    (void)x;
+    (void)y;
+    const int index = (int)(intptr_t)user;
+    if (index < 0 || index >= SETTINGS_TZ_COUNT) {
+        return false;
+    }
+    tz_select_index(index);
+    tz_scene.set_text(tz_scene_field, SETTINGS_TZ_LABELS[index]);
+    tz_scene.set_visible(tz_scene_list, false);
+    tz_scene_open = false;
+    tz_scene_set_row_colors();
+    uni_app_request_redraw();
+    return true;
+}
+
+static void tz_scene_build(void)
+{
+    if (tz_scene_built) {
+        return;
+    }
+    const uni_scene::Node root = tz_scene.root();
+
+    tz_scene_field = tz_scene.create(root, uni_scene::Kind::Button);
+    tz_scene.set_rect(tz_scene_field, {18, 80, 374, 56});
+    tz_scene.set_radius(tz_scene_field, 10);
+    tz_scene.set_color(tz_scene_field, ui_color_be(30, 30, 30));
+    tz_scene.set_border(tz_scene_field, 2, UI_COLOR_FG);
+    tz_scene.set_text_color(tz_scene_field, SETTINGS_TZ_YELLOW);
+    tz_scene.set_text(tz_scene_field, SETTINGS_TZ_LABELS[tz_index]);
+    tz_scene.set_font(tz_scene_field, &uni_font_cyr24);
+    tz_scene.set_on_tap(tz_scene_field, tz_scene_field_tap, nullptr);
+
+    tz_scene_list = tz_scene.create(root, uni_scene::Kind::ScrollView);
+    tz_scene.set_rect(tz_scene_list, {18, 142, 374, 348});
+    tz_scene.set_color(tz_scene_list, UI_COLOR_BG);
+    tz_scene.set_layout(tz_scene_list, uni_scene::Layout::Column);
+    tz_scene.set_padding(tz_scene_list, 4, 4, 4, 4);
+    tz_scene.set_gap(tz_scene_list, 4);
+    tz_scene.set_hit_enabled(tz_scene_list, true);
+    tz_scene.set_visible(tz_scene_list, false);
+
+    for (int i = 0; i < SETTINGS_TZ_COUNT; i++) {
+        tz_scene_rows[i] = tz_scene.create(tz_scene_list, uni_scene::Kind::Button);
+        tz_scene.set_rect(tz_scene_rows[i], {0, 0, 366, 44});
+        tz_scene.set_radius(tz_scene_rows[i], 6);
+        tz_scene.set_color(tz_scene_rows[i], UI_COLOR_BAR);
+        tz_scene.set_text_color(tz_scene_rows[i], UI_COLOR_FG);
+        tz_scene.set_text(tz_scene_rows[i], SETTINGS_TZ_LABELS[i]);
+        tz_scene.set_font(tz_scene_rows[i], &uni_font_cyr24);
+        tz_scene.set_on_tap(tz_scene_rows[i], tz_scene_row_tap, (void *)(intptr_t)i);
+    }
+    tz_scene_set_row_colors();
+    tz_scene_built = true;
+}
+
 static void settings_state_refresh(void)
 {
     time_t now = time(NULL);
@@ -291,6 +377,9 @@ void ui_settings_app_enter(ui_app_ctx_t *ctx)
     active_wheel = NULL;
     tz_open = false;
     tz_load_index();
+    tz_scene_build();
+    tz_scene_open = false;
+    tz_scene.set_visible(tz_scene_list, false);
     settings_state_refresh();
 }
 
@@ -347,7 +436,22 @@ static void settings_apply_wheel(date_wheel_t *w, int selected)
 bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
                            int x, int y, int dx, int dy)
 {
-    (void)dx;
+    bool scene_handled = false;
+    if (tz_scene_built) {
+        if (phase == UI_TOUCH_DOWN) {
+            scene_handled = tz_scene.dispatch_touch(uni_scene::TouchPhase::Down, x, y, dx, dy);
+        } else if (phase == UI_TOUCH_MOVE) {
+            scene_handled = tz_scene.dispatch_touch(uni_scene::TouchPhase::Move, x, y, dx, dy);
+        } else if (phase == UI_TOUCH_UP) {
+            scene_handled = tz_scene.dispatch_touch(uni_scene::TouchPhase::Up, x, y, dx, dy);
+        }
+        if (tz_scene.consume_redraw()) {
+            uni_app_request_redraw();
+        }
+        if (scene_handled) {
+            return true;
+        }
+    }
 
     if (tz_open) {
         const int max_scroll = tz_max_scroll(ctx);
@@ -403,7 +507,7 @@ bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
         float dt = (float)(now - active_wheel->last_move_us) / 1000000.0f;
         if (dt < 0.001f) dt = 0.001f;
         if (dt > 0.10f) dt = 0.10f;
-        const float next = active_wheel->base - (float)dy / WHEEL_STEP;
+        const float next = active_wheel->base - (float)dy / (float)uni_wheel_default_style()->drag_step_px;
         float inst = (next - active_wheel->wheel.offset) / dt;
         if (inst > 60.0f) inst = 60.0f;
         if (inst < -60.0f) inst = -60.0f;
@@ -524,17 +628,7 @@ static bool settings_wheels_idle(void)
 
 bool ui_settings_app_tap(ui_app_ctx_t *ctx, uint16_t id, int x, int y)
 {
-    (void)x;
-    (void)y;
-    if (id == SETTINGS_TZ) {
-        tz_open = true;
-        const int visible = tz_list_height(ctx) / TZ_ROW_H;
-        int first = tz_index - visible / 2;
-        if (first < 0) first = 0;
-        tz_scroll = first * TZ_ROW_H;
-        const int max_scroll = tz_max_scroll(ctx);
-        if (tz_scroll > max_scroll) tz_scroll = max_scroll;
-        uni_app_request_redraw();
+    if (tz_scene_built && tz_scene.dispatch_tap(x, y)) {
         return true;
     }
     if (id != SETTINGS_SYNC) {
@@ -573,6 +667,13 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
     }
     const int page1_y = -scroll;
     const int page2_y = height - scroll;
+
+    tz_scene_build();
+    tz_scene.set_rect(tz_scene.root(), {0, page2_y, width, height});
+    tz_scene.update(ctx->now_us);
+    if (tz_scene.consume_redraw()) {
+        uni_app_request_redraw();
+    }
 
     ui.begin();
     ui.screen(t->bg);
@@ -613,24 +714,10 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
 
     /* Page 2: timezone, copied from Brookesia Settings. */
     const int tz_title_y = page2_y + 20;
-    const int tz_dd_y = page2_y + 80;
-    const int tz_dd_w = width - 36;
-    const int tz_dd_h = 56;
-    const int tz_x = 18;
-
     const char *tz_title = "Часовой пояс";
     const int tz_title_w = ui.font_width(&uni_font_cyr36, tz_title);
     ui.font(&uni_font_cyr36, (width - tz_title_w) / 2, tz_title_y,
             SETTINGS_TZ_GREEN, tz_title);
-
-    const uint16_t tz_field_bg = ui_color_be(30, 30, 30);
-    ui.rrect(tz_x - 2, tz_dd_y - 2, tz_dd_w + 4, tz_dd_h + 4, 14, t->fg);
-    ui.panel(SETTINGS_TZ, tz_x, tz_dd_y, tz_dd_w, tz_dd_h, 12,
-             tz_field_bg, 1);
-    const char *tz_label = SETTINGS_TZ_LABELS[tz_index];
-    ui.font(&uni_font_cyr24, tz_x + 14,
-            tz_dd_y + (tz_dd_h - uni_font_cyr24.line_height) / 2,
-            SETTINGS_TZ_YELLOW, tz_label);
 
     static char tz_current[64];
     snprintf(tz_current, sizeof(tz_current), "Текущий: %s", tz_posix);
@@ -648,28 +735,7 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
     ui.font(&uni_font_cyr36, (width - tz_time_w) / 2, page2_y + 170,
             t->fg, tz_time);
 
-    /* Dropdown list below the field; keep field and labels visible. */
-    if (tz_open) {
-        const int list_top = page2_y + TZ_LIST_OFFSET;
-        const int list_h = height - list_top - 12;
-        if (list_h > 0) {
-            ui.rrect(12, list_top - 6, width - 24, list_h + 12, 12, t->bar);
-            for (int i = 0; i < SETTINGS_TZ_COUNT; i++) {
-                const int row_y = list_top + i * TZ_ROW_H - tz_scroll;
-                if (row_y < list_top || row_y + TZ_ROW_H > height - 8) {
-                    continue;
-                }
-                const bool selected = (i == tz_index);
-                if (selected) {
-                    ui.rect(16, row_y + 2, width - 32, TZ_ROW_H - 4, t->fg);
-                }
-                ui.font(&uni_font_cyr24, 24,
-                        row_y + (TZ_ROW_H - uni_font_cyr24.line_height) / 2,
-                        selected ? t->bg : t->fg,
-                        SETTINGS_TZ_LABELS[i]);
-            }
-        }
-    }
+    tz_scene.emit(ui);
 }
 
 float ui_settings_app_max(ui_app_ctx_t *ctx)

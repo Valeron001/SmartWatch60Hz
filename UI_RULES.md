@@ -254,3 +254,32 @@ Redraw: open/close/scroll/select
 Acceptance: поле с белой рамкой, список под ним,
             selected виден, подписи не ломаются при scroll
 ```
+
+## 7. Scene graph — фазы 1–2
+
+Реализована базовая retained-сцена:
+
+- `uni_scene.h` / `uni_scene.cpp`;
+- фиксированный pool на 64 узла;
+- стабильные handle с generation;
+- узлы `Panel`, `Label`, `Button`;
+- локальные координаты + вычисление глобальных;
+- parent/child и z-order по порядку детей;
+- dirty layout и emit в `UiBuilder`;
+- копирование текста в буфер узла;
+- clipping дочерних элементов: `clip_children`;
+- clipping в `UiBuilder`: `push_clip`/`pop_clip`, clip в unitem, draw и hit-test;
+- тестовое приложение `PONG` в `app_pong.cpp`.
+
+Пока **нет**:
+
+- flex/row/column layout;
+- scroll-view контейнера;
+- event capture/bubble;
+- жестов внутри scene;
+- колеса как scene-виджета;
+- per-node damage вместо общего unitem-diff.
+
+Правило: новые UI-компоненты переводить на scene API постепенно, не ломая
+работающие Settings/PONG. Каждая следующая фаза добавляет ровно одну
+возможность: layout-контейнеры, события, scroll-view, widgets.

@@ -63,6 +63,13 @@ typedef struct {
 } ui_wheel_t;
 
 typedef struct {
+    int gap_px;
+    int drag_step_px;
+} ui_wheel_style_t;
+
+const ui_wheel_style_t *uni_wheel_default_style(void);
+
+typedef struct {
     int x;
     int y;
     int w;
@@ -127,9 +134,15 @@ public:
     void wheel_field(uint16_t id, const ui_wheel_field_t *field, uint32_t tag);
     int text_width(const char *text, int scale) const;
 
+    void push_clip(int x0, int y0, int x1, int y1);
+    void pop_clip();
+
 private:
     void *items_;
     int *count_;
+    int clip_depth_;
+    int16_t clip_[8][4];
+    void apply_clip(void *item);
 };
 
 extern const ui_app_t UI_APPS[];

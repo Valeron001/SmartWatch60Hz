@@ -1,95 +1,91 @@
 #include "uni_app.h"
+#include "uni_scene.h"
 
-#include <math.h>
 #include <stdio.h>
-#include <time.h>
-#include "esp_timer.h"
 
-enum {
-    PONG_DAY = 300,
-    PONG_MONTH,
-    PONG_YEAR,
-};
+namespace {
 
-#define PONG_WHEEL_W 176
-#define PONG_WHEEL_H 88
-#define PONG_BOX_W 136
-#define PONG_BOX_H PONG_WHEEL_H
-#define PONG_FIELD_W (PONG_WHEEL_W + 20)
-#define PONG_FIELD_H (PONG_WHEEL_H + 12)
+uni_scene::Scene scene;
+bool scene_built;
 
-typedef struct {
-    ui_wheel_t wheel;
-    ui_wheel_field_t field;
-    uint32_t tag;
-} pong_wheel_t;
-
-static pong_wheel_t day_wheel;
-static pong_wheel_t month_wheel;
-static pong_wheel_t year_wheel;
-
-static const char *pong_blank_items[] = {""};
-
-static void pong_wheel_init(pong_wheel_t *w, const char *const *items, int count,
-                            int selected)
+void scene_build()
 {
-    w->wheel.items = items;
-    w->wheel.count = count;
-    w->wheel.selected = selected;
-    w->wheel.offset = (float)selected;
-    w->tag++;
+    if (scene_built) {
+        return;
+    }
+    const uni_scene::Node root = scene.root();
+    uni_scene::Node scroll_view = scene.create(root, uni_scene::Kind::ScrollView);
+    scene.set_rect(scroll_view, {0, 0, 410, 502});
+    scene.set_color(scroll_view, UI_COLOR_BG);
+    scene.set_layout(scroll_view, uni_scene::Layout::Column);
+    scene.set_padding(scroll_view, 8, 8, 8, 8);
+    scene.set_gap(scroll_view, 8);
+    scene.set_hit_enabled(scroll_view, true);
+
+    for (int i = 0; i < 24; i++) {
+        uni_scene::Node row = scene.create(scroll_view, uni_scene::Kind::Panel);
+        scene.set_rect(row, {0, 0, 394, 48});
+        scene.set_radius(row, 8);
+        scene.set_color(row, UI_COLOR_BAR);
+
+        uni_scene::Node label = scene.create(row, uni_scene::Kind::Label);
+        scene.set_rect(label, {14, 0, 366, 48});
+        char text[24];
+        snprintf(text, sizeof(text), "SCROLL ROW %02d", i + 1);
+        scene.set_text(label, text);
+        scene.set_font(label, &uni_font_cyr24);
+        scene.set_text_color(label, UI_COLOR_FG);
+    }
+
+    scene_built = true;
 }
+
+}  // namespace
 
 void ui_pong_app_enter(ui_app_ctx_t *ctx)
 {
     (void)ctx;
-    pong_wheel_init(&day_wheel, pong_blank_items, 1, 0);
-    pong_wheel_init(&month_wheel, pong_blank_items, 1, 0);
-    pong_wheel_init(&year_wheel, pong_blank_items, 1, 0);
-}
-
-static void pong_wheel_field(pong_wheel_t *w, uint16_t id, int x, int y,
-                             float spacing, float scale, uint16_t tag)
-{
-    w->field.x = x;
-    w->field.y = y;
-    w->field.w = PONG_FIELD_W;
-    w->field.h = PONG_FIELD_H;
-    w->field.wheel_w = PONG_WHEEL_W;
-    w->field.wheel_h = PONG_WHEEL_H;
-    w->field.scale = scale;
-    w->field.spacing = spacing;
-    w->field.box_w = PONG_BOX_W;
-    w->field.box_h = PONG_BOX_H;
-    w->field.box_dy = 0;
-    w->field.label = NULL;
-    w->field.wheel = &w->wheel;
-    (void)id;
-    (void)tag;
+    scene_build();
 }
 
 void ui_pong_app_layout(ui_app_ctx_t *ctx)
 {
     UiBuilder &ui = *ctx->ui;
     const ui_theme_t *t = ctx->theme;
-    const int gap = 12;
-    const int field_x = (ctx->width - PONG_WHEEL_W) / 2;
-    const int group_h = PONG_FIELD_H * 3 + gap * 2;
-    int y = (ctx->height - group_h) / 2;
 
-    pong_wheel_field(&day_wheel, PONG_DAY, field_x, y, 0.507f, 1.69f, day_wheel.tag);
-    pong_wheel_field(&month_wheel, PONG_MONTH, field_x, y + PONG_FIELD_H + gap,
-                     0.468f, 1.69f, month_wheel.tag);
-    pong_wheel_field(&year_wheel, PONG_YEAR, field_x, y + (PONG_FIELD_H + gap) * 2,
-                     0.6552f, 1.30f, year_wheel.tag);
-
+    scene_build();
+    scene.update(ctx->now_us);
+    if (scene.consume_redraw()) {
+        uni_app_request_redraw();
+    }
     ui.begin();
     ui.screen(t->bg);
-
-    ui.wheel_field(PONG_DAY, &day_wheel.field, day_wheel.tag);
-
-    ui.wheel_field(PONG_MONTH, &month_wheel.field, month_wheel.tag);
-
-    ui.wheel_field(PONG_YEAR, &year_wheel.field, year_wheel.tag);
+    scene.emit(ui);
 }
 
+bool ui_pong_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
+                       int x, int y, int dx, int dy)
+{
+    (void)ctx;
+    (void)id;
+    if (phase == UI_TOUCH_DOWN) {
+        scene.dispatch_touch(uni_scene::TouchPhase::Down, x, y, dx, dy);
+    } else if (phase == UI_TOUCH_MOVE) {
+        scene.dispatch_touch(uni_scene::TouchPhase::Move, x, y, dx, dy);
+    } else if (phase == UI_TOUCH_UP) {
+        scene.dispatch_touch(uni_scene::TouchPhase::Up, x, y, dx, dy);
+    }
+    if (scene.consume_redraw()) {
+        uni_app_request_redraw();
+    }
+    return true;
+}
+
+bool ui_pong_app_tap(ui_app_ctx_t *ctx, uint16_t id, int x, int y)
+{
+    (void)ctx;
+    (void)id;
+    (void)x;
+    (void)y;
+    return false;
+}

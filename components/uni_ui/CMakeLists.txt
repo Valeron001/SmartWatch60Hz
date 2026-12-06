@@ -5,7 +5,7 @@ else()
 endif()
 
 idf_component_register(
-    SRCS "uni_ui.cpp" ${UNI_UI_APP_SRCS}
+    SRCS "uni_ui.cpp" "uni_scene.cpp" ${UNI_UI_APP_SRCS}
          "assets/cyrillic_fonts.cpp"
          "assets/brookesia_fonts.cpp"
          "assets/segments.cpp"

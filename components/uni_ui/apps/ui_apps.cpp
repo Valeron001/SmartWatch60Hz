@@ -5,6 +5,18 @@ float ui_scroll_app_max(ui_app_ctx_t *ctx);
 
 void ui_pong_app_enter(ui_app_ctx_t *ctx);
 void ui_pong_app_layout(ui_app_ctx_t *ctx);
+bool ui_pong_app_tap(ui_app_ctx_t *ctx, uint16_t id, int x, int y);
+bool ui_pong_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
+                       int x, int y, int dx, int dy);
+void ui_wheel_app_enter(ui_app_ctx_t *ctx);
+void ui_wheel_app_layout(ui_app_ctx_t *ctx);
+bool ui_wheel_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
+                        int x, int y, int dx, int dy);
+void ui_dropdown_app_enter(ui_app_ctx_t *ctx);
+void ui_dropdown_app_layout(ui_app_ctx_t *ctx);
+bool ui_dropdown_app_tap(ui_app_ctx_t *ctx, uint16_t id, int x, int y);
+bool ui_dropdown_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
+                           int x, int y, int dx, int dy);
 
 void ui_generic_app_layout(ui_app_ctx_t *ctx);
 
@@ -19,8 +31,15 @@ bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
 const ui_app_t UI_APPS[] = {
     {"scroll", "SCRL", "SCROLL TEST", UI_COLOR_BLUE, UI_APP_FLAG_SCROLL,
      ui_scroll_app_enter, nullptr, ui_scroll_app_layout, nullptr, nullptr, ui_scroll_app_max, nullptr},
-    {"pong", "PONG", "NESTED RECT TEST", UI_COLOR_GREEN, UI_APP_FLAG_TAP_BACK,
-     ui_pong_app_enter, nullptr, ui_pong_app_layout, nullptr, nullptr, nullptr, nullptr},
+    {"pong", "PONG", "SCENE TEST", UI_COLOR_GREEN, 0,
+     ui_pong_app_enter, nullptr, ui_pong_app_layout, ui_pong_app_tap,
+     nullptr, nullptr, ui_pong_app_touch},
+    {"wheel", "WHL", "SCENE WHEEL", UI_COLOR_PURPLE, UI_APP_FLAG_TAP_BACK,
+     ui_wheel_app_enter, nullptr, ui_wheel_app_layout, nullptr,
+     nullptr, nullptr, ui_wheel_app_touch},
+    {"dropdown", "DRP", "SCENE DROPDOWN", UI_COLOR_CYAN, 0,
+     ui_dropdown_app_enter, nullptr, ui_dropdown_app_layout, ui_dropdown_app_tap,
+     nullptr, nullptr, ui_dropdown_app_touch},
     {"settings", "SET", "SETTINGS", UI_COLOR_ORANGE, UI_APP_FLAG_SCROLL,
      ui_settings_app_enter, nullptr, ui_settings_app_layout, ui_settings_app_tap,
      ui_settings_app_swipe, ui_settings_app_max, ui_settings_app_touch},

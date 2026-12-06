@@ -181,10 +181,9 @@ c.y0 = new_y0;
 
 ### Как проверить
 
-- PONG: три статичных колеса без цифр, подписей и вращения.
-- У каждого белая панель `176×88`, синий бокс `136×88`.
+- SET: дата-колёса используют тот же `ui_wheel_draw()`.
 - Синий бокс должен быть вровень с белой панелью сверху и снизу.
-- Проверить SET: дата-колёса используют тот же `ui_wheel_draw()`.
+- PONG теперь проверяет retained scene и clipping дочерней панели.
 
 ### Чек-лист диагностики
 
@@ -199,7 +198,7 @@ c.y0 = new_y0;
 ## 5. Текущее состояние
 
 - Canvas-фикс применён глобально в `ui_wheel_draw()`.
-- PONG оставлен как минимальный тест: три колеса, без цифр, подписей и вращения.
+- PONG — тест scene graph: вложенная панель, clipping, кнопки TAP/MOVE/COLOR.
 - SET использует тот же код колеса; отдельный фикс в `app_settings.cpp` не нужен.
 - Последняя сборка и прошивка выполнены успешно.
 
@@ -351,3 +350,17 @@ Z-order, hit-rect, жестов и redraw не добавлять.
 12. Новый примитив сначала проверять в минимальном тестовом приложении:
     границы, band boundary, scroll, open/closed, touch внутри/снаружи.
 13. Перед прошивкой пройти чек-лист и тест-матрицу из `UI_RULES.md`.
+
+## 8. Scene graph — фазы 1–2
+
+- API: `components/uni_ui/include/uni_scene.h`, реализация `uni_scene.cpp`.
+- Pool: 64 узла, стабильные handle с generation.
+- Узлы: `Panel`, `Label`, `Button`.
+- Есть локальные координаты, layout в глобальные, parent/child, z-order,
+  dirty layout, copy-text, emit в `UiBuilder`.
+- Clipping: `clip_children`, `push_clip/pop_clip`, clip в unitem, draw и hit-test.
+- Демо: приложение `PONG` (`app_pong.cpp`), дочерняя панель выходит за родителя
+  и должна обрезаться.
+- Пока нет: flex/grid, scroll-view, event bubble/capture, scene-жестов
+  и scene-колеса. Добавлять эти возможности по одной фазе.
+- Новые элементы переводить на scene API постепенно; Settings/PONG не ломать.
