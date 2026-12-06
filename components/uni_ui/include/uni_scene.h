@@ -188,6 +188,13 @@ private:
         uint8_t opacity;
         uint16_t border_color;
         uint16_t text_color;
+        int prev_x;
+        int prev_y;
+        int prev_w;
+        int prev_h;
+        bool prev_effective_visible;
+        bool prev_valid;
+        bool damage_dirty;
         uint16_t id;
         uint32_t tag;
         bool hit_enabled;
@@ -259,6 +266,8 @@ private:
     int wrap_label_text(const NodeData &node, UiBuilder &ui);
     void append_child(int parent, int child);
     void update_slider(int index, int x);
+    bool is_effectively_visible(int index) const;
+    void damage_prev_subtree(int index);
     Node hit_test_node(int index, int x, int y, bool clip_valid,
                        int cx0, int cy0, int cx1, int cy1) const;
     bool bubble_tap(int index, int x, int y);

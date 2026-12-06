@@ -156,5 +156,6 @@ extern const ui_app_t UI_APPS[];
 extern const int UI_APP_COUNT;
 
 void uni_app_request_redraw(void);
+void uni_app_request_damage(int x0, int y0, int x1, int y1);
 
 void ui_scroll_app_enter(ui_app_ctx_t *ctx);

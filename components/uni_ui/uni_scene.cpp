@@ -205,6 +205,7 @@ void Scene::destroy(Node node)
             }
         }
     }
+    damage_prev_subtree(index);
     n.used = false;
     n.generation++;
     mark_dirty();
@@ -227,6 +228,7 @@ void Scene::set_color(Node node, uint16_t color)
         return;
     }
     n->color = color;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -237,6 +239,7 @@ void Scene::set_opacity(Node node, uint8_t opacity)
         return;
     }
     n->opacity = opacity;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -247,6 +250,7 @@ void Scene::set_text_color(Node node, uint16_t color)
         return;
     }
     n->text_color = color;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -257,6 +261,7 @@ void Scene::set_radius(Node node, int radius)
         return;
     }
     n->radius = radius;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -268,6 +273,7 @@ void Scene::set_border(Node node, int width, uint16_t color)
     }
     n->border = width < 0 ? 0 : width;
     n->border_color = color;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -282,6 +288,7 @@ void Scene::set_style(Node node, const Style &style)
     n->text_color = style.text_color;
     n->radius = style.radius;
     n->border = style.border_width;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -292,6 +299,7 @@ void Scene::set_text_wrap(Node node, bool wrap)
         return;
     }
     n->text_wrap = wrap;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -375,6 +383,7 @@ void Scene::set_font(Node node, const uni_font_t *font)
         return;
     }
     n->font = font ? font : &uni_font_cyr24;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -385,6 +394,7 @@ void Scene::set_text(Node node, const char *text)
         return;
     }
     snprintf(n->text, sizeof(n->text), "%s", text ? text : "");
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -395,6 +405,7 @@ void Scene::set_text_align(Node node, TextAlign align)
         return;
     }
     n->text_align = (uint8_t)align;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -405,6 +416,7 @@ void Scene::set_visible(Node node, bool visible)
         return;
     }
     n->visible = visible;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -473,6 +485,7 @@ void Scene::set_wheel(Node node, const char *const *items, int count, int select
     n->wheel_velocity = 0.0f;
     n->wheel_last_us = 0;
     n->wheel_tag++;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -484,6 +497,7 @@ void Scene::set_wheel_step(Node node, int pixels)
     }
     n->wheel_step_px = pixels;
     n->wheel_tag++;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -495,6 +509,7 @@ void Scene::set_wheel_gap(Node node, int pixels)
     }
     n->wheel_gap_px = pixels;
     n->wheel_tag++;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -510,6 +525,7 @@ void Scene::set_wheel_box(Node node, int width, int height, uint16_t color,
     n->wheel_field.box_color = color;
     n->wheel_field.font = font ? font : &uni_font_cyr36;
     n->wheel_tag++;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -524,6 +540,7 @@ void Scene::set_wheel_selected(Node node, int selected)
     n->wheel.offset = (float)selected;
     n->wheel_velocity = 0.0f;
     n->wheel_tag++;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -547,6 +564,7 @@ void Scene::set_slider(Node node, int min_value, int max_value, int value)
     if (value < min_value) value = min_value;
     if (value > max_value) value = max_value;
     n->value = value;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -560,6 +578,7 @@ void Scene::set_slider_colors(Node node, uint16_t track, uint16_t fill,
     n->color = track;
     n->fill_color = fill;
     n->knob_color = knob;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -603,6 +622,7 @@ void Scene::set_switch(Node node, bool on)
     }
     n->switch_on = on;
     n->value = on ? 1 : 0;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -622,6 +642,7 @@ void Scene::set_switch_colors(Node node, uint16_t track, uint16_t fill,
     n->color = track;
     n->fill_color = fill;
     n->knob_color = knob;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -639,6 +660,7 @@ void Scene::set_bar(Node node, int min_value, int max_value, int value)
     if (value < min_value) value = min_value;
     if (value > max_value) value = max_value;
     n->value = value;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -664,6 +686,7 @@ void Scene::set_arc(Node node, int min_value, int max_value, int value,
     if (value > max_value) value = max_value;
     n->value = value;
     n->arc_thickness = thickness > 0 ? thickness : 1;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -677,6 +700,7 @@ void Scene::set_image(Node node, const uint8_t *data, int stride,
     n->image = data;
     n->image_stride = stride;
     n->image_format = format;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -694,6 +718,7 @@ void Scene::set_arc_colors(Node node, uint16_t track, uint16_t fill)
     }
     n->color = track;
     n->fill_color = fill;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -705,6 +730,7 @@ void Scene::set_bar_colors(Node node, uint16_t track, uint16_t fill)
     }
     n->color = track;
     n->fill_color = fill;
+    n->damage_dirty = true;
     mark_dirty();
 }
 
@@ -727,6 +753,7 @@ void Scene::update_slider(int index, int x)
         return;
     }
     n.value = next;
+    n.damage_dirty = true;
     mark_dirty();
     redraw_requested_ = true;
     if (n.on_value) {
@@ -919,6 +946,7 @@ bool Scene::dispatch_touch(TouchPhase phase, int x, int y, int dx, int dy)
             switch_capture_ = hit;
             sw.switch_on = !sw.switch_on;
             sw.value = sw.switch_on ? 1 : 0;
+            sw.damage_dirty = true;
             mark_dirty();
             redraw_requested_ = true;
             if (sw.on_value) {
@@ -1028,6 +1056,7 @@ bool Scene::dispatch_touch(TouchPhase phase, int x, int y, int dx, int dy)
             w.wheel.selected = wrap_index((int)roundf(next), w.wheel.count);
             w.wheel_last_us = now;
             w.wheel_tag++;
+            w.damage_dirty = true;
             mark_dirty();
             redraw_requested_ = true;
             return true;
@@ -1035,6 +1064,7 @@ bool Scene::dispatch_touch(TouchPhase phase, int x, int y, int dx, int dy)
         if (phase == TouchPhase::Up) {
             w.wheel.selected = wrap_index((int)roundf(w.wheel.offset), w.wheel.count);
             w.wheel_tag++;
+            w.damage_dirty = true;
             if (fabsf(w.wheel_velocity) < 1.0f) {
                 w.wheel.offset = (float)w.wheel.selected;
                 w.wheel_velocity = 0.0f;
@@ -1128,6 +1158,7 @@ void Scene::update(uint32_t now_us)
             w.wheel_velocity *= expf(-3.8f * dt);
             w.wheel.selected = wrap_index((int)roundf(w.wheel.offset), w.wheel.count);
             w.wheel_tag++;
+            w.damage_dirty = true;
             mark_dirty();
             redraw_requested_ = true;
             if (fabsf(w.wheel_velocity) < 0.8f) {
@@ -1601,6 +1632,41 @@ void Scene::emit_node(int index, UiBuilder &ui)
     }
 }
 
+bool Scene::is_effectively_visible(int index) const
+{
+    const NodeData &n = nodes_[index];
+    if (!n.visible) {
+        return false;
+    }
+    for (int p = n.parent; p > 0; p = nodes_[p].parent) {
+        if (!nodes_[p].visible) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Scene::damage_prev_subtree(int index)
+{
+    for (int i = 1; i < MAX_NODES; i++) {
+        NodeData &n = nodes_[i];
+        if (!n.used || !n.prev_valid || !n.prev_effective_visible) {
+            continue;
+        }
+        bool inside = i == index;
+        for (int p = n.parent; !inside && p > 0; p = nodes_[p].parent) {
+            if (p == index) {
+                inside = true;
+            }
+        }
+        if (inside) {
+            uni_app_request_damage(n.prev_x, n.prev_y,
+                                   n.prev_x + n.prev_w - 1,
+                                   n.prev_y + n.prev_h - 1);
+        }
+    }
+}
+
 void Scene::emit(UiBuilder &ui)
 {
     wrap_count_ = 0;
@@ -1608,6 +1674,37 @@ void Scene::emit(UiBuilder &ui)
         layout_node(0);
         layout_dirty_ = false;
     }
+    for (int i = 0; i < MAX_NODES; i++) {
+        NodeData &n = nodes_[i];
+        if (!n.used) {
+            continue;
+        }
+        const bool now_visible = is_effectively_visible(i);
+        const bool bounds_changed =
+            !n.prev_valid || n.prev_x != n.global_x || n.prev_y != n.global_y ||
+            n.prev_w != n.global_w || n.prev_h != n.global_h;
+        if (n.prev_valid && n.prev_effective_visible &&
+            (!now_visible || bounds_changed)) {
+            uni_app_request_damage(n.prev_x, n.prev_y,
+                                   n.prev_x + n.prev_w - 1,
+                                   n.prev_y + n.prev_h - 1);
+        }
+        if (now_visible &&
+            (!n.prev_valid || !n.prev_effective_visible || bounds_changed ||
+             n.damage_dirty)) {
+            uni_app_request_damage(n.global_x, n.global_y,
+                                   n.global_x + n.global_w - 1,
+                                   n.global_y + n.global_h - 1);
+        }
+        n.prev_x = n.global_x;
+        n.prev_y = n.global_y;
+        n.prev_w = n.global_w;
+        n.prev_h = n.global_h;
+        n.prev_effective_visible = now_visible;
+        n.prev_valid = true;
+        n.damage_dirty = false;
+    }
+
     const NodeData &root = nodes_[0];
     for (int child = root.first_child; child >= 0; child = nodes_[child].next_sibling) {
         emit_node(child, ui);

@@ -1566,6 +1566,7 @@ static uint16_t *ui_cache[UI_CACHE_MAX];
 static bool ui_cache_ready[UI_CACHE_MAX];
 static const uint16_t *ui_full_source;
 static bool ui_full_redraw;
+static volatile bool ui_relayout_requested;
 static bool ui_snapshot_mode;
 static uint32_t ui_anim_us;
 static uint32_t ui_last_show_us;
@@ -1807,7 +1808,15 @@ static void ui_mark_all(void)
 
 void uni_app_request_redraw(void)
 {
-    ui_mark_all();
+    ui_relayout_requested = true;
+}
+
+void uni_app_request_damage(int x0, int y0, int x1, int y1)
+{
+    if (ui_snapshot_mode) {
+        return;
+    }
+    ui_mark_damage(x0, y0, x1, y1);
 }
 
 static bool ui_any_dirty(void)
@@ -4447,7 +4456,9 @@ static void ui_frame_task(void *arg)
             continue;
         }
 
+        const bool relayout_requested = ui_relayout_requested;
         ui_layout_current();
+        ui_relayout_requested = false;
         if (ui_screen == UI_SCREEN_WATCH &&
             ui_watch_face == UI_WATCH_FACE_DIGITS && !ui_face_active) {
             ui_mark_all();
@@ -4522,7 +4533,7 @@ static void ui_frame_task(void *arg)
         }
         const bool watch_anim = (ui_screen == UI_SCREEN_WATCH && !ui_aod);
 
-        if (!ui_any_dirty() && !watch_anim) {
+        if (!ui_any_dirty() && !watch_anim && !relayout_requested) {
             vTaskDelay(pdMS_TO_TICKS(10));
             plan_te = uni_display_v2_te_count() + 1;
             if ((int32_t)(ui_now_ms() - st.last_ms) >= 10000) {
