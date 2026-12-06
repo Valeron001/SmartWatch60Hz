@@ -1,0 +1,353 @@
+# AGENT.md — Uni SmartWatch
+
+## 1. Проект
+
+- Устройство: Waveshare ESP32-S3-Touch-AMOLED-2.06.
+- MCU: ESP32-S3, 2 ядра, 240 МГц, 512 КБ SRAM + 8 МБ PSRAM.
+- Дисплей: SH8601, 410×502, QSPI, TE GPIO13, X offset 22.
+- Touch: FT5x06, I2C `0x38`, INT GPIO38, RST GPIO9.
+- RTC: PCF85063, I2C `0x51`.
+- PMU: AXP2101, I2C `0x34`; IMU: QMI8658.
+- OS: ESP-IDF 5.4.4 / FreeRTOS.
+- UI: собственный `uni_ui` на raw `unitem`, **без LVGL**.
+- Основной циферблат: процедурная галактика + Slipstream neon; есть digits-face.
+- Приложения: `scroll`, `pong` (сейчас минимальный тест колёс), `settings`, `selector`, `agent`, `wifi`, `pay`.
+- Настройки: дата-колёса день/месяц/год; RTC-запись пока не реализована.
+- NVS хранит экран/циферблат; BOOT GPIO0 выключает питание через AXP2101.
+
+### Быстрый старт
+
+```powershell
+& "C:\esp\v5.4.4\esp-idf\export.ps1"
+idf.py build
+idf.py -p COM7 flash
+```
+
+Перед прошивкой закрыть/убить VSCode-мониторы, иначе COM7 занят:
+
+```powershell
+Get-CimInstance Win32_Process |
+  Where-Object { $_.CommandLine -match 'esp_idf_monitor|idf_monitor' -and $_.Name -eq 'python.exe' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+```
+
+### Основные файлы
+
+- `components/uni_ui/uni_ui.cpp` — frame engine, canvas, unitem, wheel, damage/bands, NVS/power.
+- `components/uni_ui/include/uni_app.h` — `UiBuilder`, `ui_wheel_t`, `ui_wheel_field_t`, `ui_app_t`.
+- `components/uni_ui/apps/` — приложения и реестр `ui_apps.cpp`.
+- `components/uni_ui/apps/app_settings.cpp` — настройки даты.
+- `components/uni_ui/apps/app_pong.cpp` — минимальный тест вложенных колёс.
+- `components/uni_display_raw/` — raw QSPI backend.
+- `components/uni_display_v2/` — `esp_lcd` fallback.
+- `components/uni_ui/assets/` — шрифты, Slipstream-глифы.
+- `FONTS.md` - ??????? ??????????? UI-??????? ? ???????? (Brookesia: cyr24/cyr36).
+
+## 2. Архитектура UI
+
+- `UiBuilder` строит кадр из `unitem`-элементов.
+- `ui_layout_current()` вызывается один раз за кадр; `ui_build_current()` — чистая сборка.
+- `ui_draw_split()` не делает layout; снимки/кэши используют `ui_draw_snapshot_split()`.
+- Повреждения (damage) ведутся по горизонтальным полосам.
+- Кастомные виджеты: `UNITEM_WHEEL_FIELD`.
+- `ui_wheel_field_t` описывает геометрию строки, viewport колеса, scale/spacing, синий бокс и label.
+- `ui_wheel_field_draw()` рисует фон строки, label, белую скруглённую панель и содержимое колеса.
+- `ui_wheel_draw()` рисует синий selection box и значения; получает **уже обрезанный canvas**.
+
+## 3. Сравнение с REF
+
+REF: [PopaSpinka/REFWatch](https://github.com/PopaSpinka/REFWatch), MIT.
+
+| Параметр | Uni | REF |
+|---|---|---|
+| Плата | Waveshare 2.06 | Waveshare 1.75C |
+| Дисплей | SH8601, 410×502 | CO5300, 466×466 |
+| Touch | FT5x06 | CST9217 |
+| RTC | PCF85063 | нет |
+| PMU/IMU | AXP2101 / QMI8658 | AXP2101 / QMI8658 |
+| OS | ESP-IDF 5.4.4 | Arduino ESP32 core |
+| UI | собственный `unitem`, без LVGL | REF/Wear OS-подобный, без LVGL |
+| Backend | raw QSPI + `esp_lcd` fallback | raw QSPI |
+| Полоса отправки | 32 строки | 16 строк |
+| X offset | 22 | 6 |
+| Frame task | core 1, prio 8; helper core 0 | core 1, prio 5; helper core 0 |
+| TE | GPIO13, raw ISR | GPIO13, raw ISR |
+| Full-frame cache | есть, PSRAM + behind | нет |
+| Полный кадр | ~10.9–11.2 мс raw | ~26 мс |
+| Partial | ~59–60 fps | ~59–60 fps |
+| AOD | затемнение через 10 с | AOD + light sleep |
+| UI-стиль | минимальный shell, 7 приложений | богатый Wear OS-подобный UI |
+
+Ключевое отличие: Uni использует **raw QSPI + 32-строчные полосы + PSRAM full-cache**, REF — 16 строк и другой контроллер. Поэтому нельзя слепо переносить тайминги/офсеты REF.
+
+## 4. Паттерн: сдвиг дочернего рисунка после clip canvas
+
+### Симптом
+
+Внутри белой скруглённой панели синий прямоугольник и текст:
+
+- сдвинуты вниз;
+- имеют разрывы;
+- частично выходят за пределы родителя;
+- белая панель при этом нарисована правильно.
+
+В PONG это воспроизводилось даже на пустых колёсах без цифр и без вращения.
+
+### Причина
+
+В `ui_wheel_draw()` создавалась копия canvas:
+
+```cpp
+ui_canvas_t wc = *c;
+```
+
+Затем `wc.y0` обрезался до верхней границы колеса:
+
+```cpp
+if (wc.y0 < y) wc.y0 = y;
+```
+
+Но `wc.buf` продолжал указывать на **старое начало полосы**. Все функции рисования вычисляют строку как:
+
+```cpp
+buf + (y - c->y0) * stride + (x - c->buf_x0)
+```
+
+После изменения `y0` это давало сдвиг вниз на:
+
+```text
+wheel_y - band_y0
+```
+
+Поэтому синий бокс и значения уезжали вниз и выходили за родителя. Белая панель рисовалась через исходный `c` без клипа, поэтому оставалась правильной.
+
+### Исправление
+
+Файл: `components/uni_ui/uni_ui.cpp`, `ui_wheel_draw()`.
+
+```cpp
+ui_canvas_t wc = *c;
+const int old_y0 = wc.y0;
+
+if (wc.x0 < x) wc.x0 = x;
+if (wc.y0 < y) wc.y0 = y;
+if (wc.x1 > x + w - 1) wc.x1 = x + w - 1;
+if (wc.y1 > y + h - 1) wc.y1 = y + h - 1;
+
+if (wc.x0 > wc.x1 || wc.y0 > wc.y1) {
+    return;
+}
+
+wc.buf += (size_t)(wc.y0 - old_y0) * wc.stride;
+```
+
+Строки исправления: `uni_ui.cpp:489-497`.
+
+### Общее правило
+
+`ui_canvas_t` задаёт не только границы клипа, но и начало буфера:
+
+- `buf` указывает на первый пиксель строки `y0`;
+- `buf_x0` — абсолютная X-координата начала буфера;
+- `ui_fill_rect()` и `ui_blend_px()` используют `y - y0` и `x - buf_x0`.
+
+Если создаёшь дочерний canvas и **поднимаешь верхнюю границу** `y0`, обязательно сдвинь `buf`:
+
+```cpp
+c.buf += (size_t)(new_y0 - old_y0) * c.stride;
+c.y0 = new_y0;
+```
+
+Нельзя менять только `y0`.
+
+Если меняется X-начало буфера, аналогично нужно согласованно менять `buf_x0` (и при необходимости `buf`). Для обычного клипа по X без переноса начала буфера достаточно менять `x0/x1`.
+
+### Почему это важно
+
+Это не ошибка геометрии колеса и не повод двигать синий бокс вручную. Любой дочерний рисунок, сделанный через такой canvas, будет сдвинут:
+
+- синий selection box;
+- цифры/текст;
+- любые будущие вложенные виджеты.
+
+Исправление общее для PONG и SET.
+
+### Как воспроизвести
+
+1. Нарисовать белый скруглённый родитель `176×88`.
+2. Внутри нарисовать синий скруглённый прямоугольник `136×88` с тем же `y`.
+3. Рисовать синий бокс через canvas, у которого `y0` обрезан по верху родителя, но `buf` не сдвинут.
+4. Синий бокс уедет вниз, появятся разрывы и выход за родителя.
+
+### Как проверить
+
+- PONG: три статичных колеса без цифр, подписей и вращения.
+- У каждого белая панель `176×88`, синий бокс `136×88`.
+- Синий бокс должен быть вровень с белой панелью сверху и снизу.
+- Проверить SET: дата-колёса используют тот же `ui_wheel_draw()`.
+
+### Чек-лист диагностики
+
+1. Белый родитель правильный, а дочерний элемент сдвинут? Проверять canvas-копию.
+2. Сравнить `y0` родителя и дочернего canvas.
+3. Проверить, что `buf` сдвинут на `(new_y0 - old_y0) * stride`.
+4. Проверить, что `buf_x0` не изменён без необходимости.
+5. Убедиться, что проблема не маскируется ручным `box_dy`.
+6. Проверить на колесе, которое пересекает границу полосы.
+7. После исправления пересобрать и прошить; проверить PONG и SET.
+
+## 5. Текущее состояние
+
+- Canvas-фикс применён глобально в `ui_wheel_draw()`.
+- PONG оставлен как минимальный тест: три колеса, без цифр, подписей и вращения.
+- SET использует тот же код колеса; отдельный фикс в `app_settings.cpp` не нужен.
+- Последняя сборка и прошивка выполнены успешно.
+
+## 6. Шрифты Brookesia и Uni
+
+Источник правил: Brookesia-проект
+`C:\dev\ESP32\ESP32S3_brookesia_SMART_TTCReferree`.
+
+## 1. Разрешённые шрифты
+
+Разрешено использовать все шрифты и размеры, которые есть в Brookesia.
+
+| Семейство | Размеры | Роль | Где в Brookesia |
+|---|---|---|---|
+| Maison Neue Book | 8–48, шаг 2 (21 размер) | default English/Latin UI | `main/dark/core_data.hpp` |
+| Montserrat (LVGL built-in) | 8–44, шаг 2 | fallback/default Latin UI | `sdkconfig` |
+| Montserrat Medium Cyrillic | 24, 36 | Latin + Cyrillic UI | `main/dark/lv_font_cyrillic_*` |
+| Step Pong digits | 80 | игровые цифры | `step_pong_app` |
+| TT Counter digits | 100, 140 | игровые цифры | `tt_counter_app` |
+
+### Maison Neue Book
+
+Основной английский/латинский default-font Brookesia:
+
+```text
+8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48
+```
+
+21 размер, шаг 2 px. Файлы:
+`components/brookesia_core/systems/base/assets/fonts/maison_neue_book/`.
+
+В speaker quick settings явно используются `12`, `16`, `20` px.
+
+### Montserrat (LVGL built-in)
+
+В `sdkconfig` включены размеры:
+
+```text
+8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44
+```
+
+Default: `CONFIG_LV_FONT_DEFAULT_MONTSERRAT_14=y` — **Montserrat 14 px**.
+
+Явно используются:
+
+| Размер | Где |
+|---:|---|
+| 10 px | QR-виджет |
+| 18 px | календарь digits-face |
+| 24 px | pay ticket |
+| 40 px | pay ticket |
+
+### Montserrat Medium Cyrillic
+
+`lv_font_cyrillic_24` и `lv_font_cyrillic_36` содержат ASCII + Cyrillic,
+поэтому подходят и для английского, и для русского текста.
+
+| Размер | Где |
+|---:|---|
+| 24 px | заголовок `Settings`, labels, buttons, status |
+| 36 px | roller values, colon, large titles |
+
+### Игровые цифровые шрифты
+
+| Шрифт | Размер | Где |
+|---|---:|---|
+| `step_pong_font_digits_80` | 80 px | Step Pong |
+| `tt_counter_font_score_small_100` | 100 px | TT Counter |
+| `tt_counter_font_score_big_140` | 140 px | TT Counter |
+
+## 2. Доступность в Uni
+
+Все перечисленные шрифты физически добавлены в Uni.
+
+| Группа | Символы | Количество |
+|---|---|---:|
+| Maison Neue Book | `uni_font_maison_8` … `uni_font_maison_48` | 21 |
+| Montserrat | `uni_font_montserrat_8` … `uni_font_montserrat_44` | 19 |
+| Montserrat Medium Cyrillic | `uni_font_cyr24`, `uni_font_cyr36` | 2 |
+| Игровые цифры | `uni_font_step_pong_80`, `uni_font_tt_score_100`, `uni_font_tt_score_140` | 3 |
+
+Итого 45 шрифтов, 43 новых набора (21 + 19 + 3).
+
+Заголовок: `components/uni_ui/include/brookesia_fonts.h`.
+
+API реестра:
+
+```cpp
+#include "brookesia_fonts.h"
+
+int count = uni_font_brookesia_count();
+const uni_font_t *font = uni_font_brookesia_get(index);
+```
+
+Готовые extern-имена: `uni_font_maison_*`, `uni_font_montserrat_*`,
+`uni_font_cyr24`, `uni_font_cyr36`, `uni_font_step_pong_80`,
+`uni_font_tt_score_100`, `uni_font_tt_score_140`.
+
+Генератор: `tools/convert_brookesia_fonts.py`.
+
+## 3. Правила
+
+1. Использовать реальные размеры из таблицы Brookesia.
+2. Не придумывать промежуточные размеры.
+3. Не менять размер статического текста через дробный `scale`.
+4. Для колёс дальние значения уменьшать только по прозрачности, не по размеру.
+5. Новый шрифт сначала добавить в `FONTS.md` и `AGENT.md`.
+6. Не использовать случайные системные шрифты вне списка Brookesia.
+
+## 4. Исключения
+
+Графические ассеты циферблатов не являются UI-текстом:
+
+- Slipstream neon-глифы;
+- сегментные цифры digits-face;
+- иконки и изображения.
+
+Они не используются для подписей и обычного UI-текста.
+
+## 5. Текущее использование в Uni
+
+| Место | Шрифт |
+|---|---|
+| Колёса дня/месяца/года/часов/минут | `uni_font_cyr36` |
+| Значения колёс | `uni_font_cyr36`, scale 1.0 |
+| Надпись `Settings` | `uni_font_cyr24`, зелёная |
+| Кнопка `СИНХРОНИЗАЦИЯ` | `uni_font_cyr24` |
+
+## 7. Правила размещения новых UI-элементов
+
+Полная версия: `UI_RULES.md`. Новый экран/виджет без явной схемы координат,
+Z-order, hit-rect, жестов и redraw не добавлять.
+
+1. Сначала описать родителя, координаты, размеры, scroll/content height,
+   Z-order, состояния, hit-rect, владельца жеста и критерии приёмки.
+2. Unitem — абсолютные координаты экрана. Для страниц считать всё от
+   одного `page_y = page_top - scroll`; не смешивать page-local и screen coords.
+3. Любой clip по `y0` обязан сдвигать `buf`; не менять `y0` без сдвига буфера.
+4. Не рисовать прямоугольную заливку поверх скруглённого родителя.
+5. После изменения состояния, не видимого в item hash, вызывать
+   `uni_app_request_redraw()`.
+6. При движении страницы/текста — полный redraw, иначе появляются ghost-глифы.
+7. Текст для `ui.font()` хранить только в static/долгоживущем буфере.
+8. Один жест — один владелец: колесо, список, страница или back.
+9. Список/dropdown позиционировать от поля; поле с белой рамкой не должно
+   исчезать. Selected row должен иметь контрастный фон.
+10. Шрифты — только из `FONTS.md`; без дробного scale.
+11. Ключевые размеры — в именованные константы, не магические числа.
+12. Новый примитив сначала проверять в минимальном тестовом приложении:
+    границы, band boundary, scroll, open/closed, touch внутри/снаружи.
+13. Перед прошивкой пройти чек-лист и тест-матрицу из `UI_RULES.md`.

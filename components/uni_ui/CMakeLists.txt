@@ -1,6 +1,18 @@
+if(CMAKE_SCRIPT_MODE_FILE)
+    file(GLOB UNI_UI_APP_SRCS "apps/*.cpp")
+else()
+    file(GLOB UNI_UI_APP_SRCS CONFIGURE_DEPENDS "apps/*.cpp")
+endif()
+
 idf_component_register(
-    SRCS "uni_ui.cpp" "assets/cyrillic_fonts.cpp" "assets/segments.cpp"
+    SRCS "uni_ui.cpp" ${UNI_UI_APP_SRCS}
+         "assets/cyrillic_fonts.cpp"
+         "assets/brookesia_fonts.cpp"
+         "assets/segments.cpp"
+         "assets/slipstream_glyphs.cpp"
     EMBED_FILES "assets/watch_digits_face.bin"
     INCLUDE_DIRS "include" "assets"
-    PRIV_REQUIRES uni_display_v2 uni_display_raw esp_timer esp_driver_gpio esp_driver_i2c log
+    PRIV_REQUIRES uni_display_v2 uni_display_raw esp_timer esp_driver_gpio esp_driver_i2c nvs_flash log
 )
+
+target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--undefined=uni_fonts_brookesia")

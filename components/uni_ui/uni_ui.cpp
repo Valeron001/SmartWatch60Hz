@@ -12,8 +12,12 @@
  */
 
 #include "uni_ui.h"
+#include "uni_app.h"
+#include "uni_settings.h"
 #include "uni_font.h"
+#include "brookesia_fonts.h"
 #include "segments.h"
+#include "slip_glyphs.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -27,7 +31,10 @@ extern "C" const uint8_t watch_digits_face_bin_end[] asm("_binary_watch_digits_f
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
 #include "esp_timer.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -79,17 +86,58 @@ static inline uint16_t ui_rgb565be(uint8_t r, uint8_t g, uint8_t b)
     return __builtin_bswap16(v);
 }
 
-static const uint16_t UI_COL_BG = ui_rgb565be(0, 0, 0);
-static const uint16_t UI_COL_BAR = ui_rgb565be(14, 16, 20);
-static const uint16_t UI_COL_FG = ui_rgb565be(240, 240, 235);
-static const uint16_t UI_COL_DIM = ui_rgb565be(86, 92, 102);
-static const uint16_t UI_COL_BLUE = ui_rgb565be(80, 170, 255);
-static const uint16_t UI_COL_GREEN = ui_rgb565be(80, 240, 160);
-static const uint16_t UI_COL_ORANGE = ui_rgb565be(255, 150, 60);
-static const uint16_t UI_COL_PURPLE = ui_rgb565be(190, 120, 255);
-static const uint16_t UI_COL_CYAN = ui_rgb565be(80, 220, 240);
-static const uint16_t UI_COL_YELLOW = ui_rgb565be(250, 215, 90);
-static const uint16_t UI_COL_PINK = ui_rgb565be(255, 120, 180);
+static const uint16_t UI_COL_BG = UI_COLOR_BG;
+static const uint16_t UI_COL_BAR = UI_COLOR_BAR;
+static const uint16_t UI_COL_FG = UI_COLOR_FG;
+static const uint16_t UI_COL_DIM = UI_COLOR_DIM;
+static const uint16_t UI_COL_BLUE = UI_COLOR_BLUE;
+static const uint16_t UI_COL_GREEN = UI_COLOR_GREEN;
+static const uint16_t UI_COL_ORANGE = UI_COLOR_ORANGE;
+static const uint16_t UI_COL_PURPLE = UI_COLOR_PURPLE;
+static const uint16_t UI_COL_CYAN = UI_COLOR_CYAN;
+static const uint16_t UI_COL_YELLOW = UI_COLOR_YELLOW;
+static const uint16_t UI_COL_PINK = UI_COLOR_PINK;
+
+static const uint16_t UI_COL_BATT_GREEN = ui_rgb565be(0, 90, 20);
+static const uint16_t UI_COL_BATT_YELLOW = ui_rgb565be(120, 100, 0);
+static const uint16_t UI_COL_BATT_RED = ui_rgb565be(110, 0, 0);
+
+static const uint16_t UI_COL_CONST_LINE = ui_rgb565be(24, 74, 102);
+static const uint16_t UI_COL_CONST_GLOW = ui_rgb565be(30, 130, 170);
+static const uint16_t UI_COL_NEON_GHOST = ui_rgb565be(0, 6, 15);
+static const uint16_t UI_COL_NEON_GLOW = ui_rgb565be(0, 16, 42);
+static const uint16_t UI_COL_NEON_MID = ui_rgb565be(0, 58, 120);
+static const uint16_t UI_COL_SELECT_BG = ui_rgb565be(0, 45, 100);
+
+#define UI_CLOCK_STYLE_CONSTELLATION 0
+#define UI_CLOCK_STYLE_NEON 1
+
+#ifndef UI_CLOCK_STYLE
+#define UI_CLOCK_STYLE UI_CLOCK_STYLE_NEON
+#endif
+
+#define UI_BATT_BAR_H 4
+#define UI_BATT_BAR_Y (UI_H - UI_BATT_BAR_H)
+
+#define CLOCK_CELL 14
+#define CLOCK_GAP 6
+#define CLOCK_DIGIT_W (UI_FONT_W * CLOCK_CELL)
+#define CLOCK_COLON_W CLOCK_CELL
+#define CLOCK_W (4 * CLOCK_DIGIT_W + CLOCK_COLON_W + 4 * CLOCK_GAP)
+#define CLOCK_H (UI_FONT_H * CLOCK_CELL)
+#define CLOCK_Y 342
+
+#define NEON_SPRITE_X 0
+#define NEON_SPRITE_Y 330
+#define NEON_SPRITE_W UI_W
+#define NEON_SPRITE_H 120
+
+static const ui_theme_t UI_THEME = {
+    UI_W, UI_H, UI_FONT_H,
+    UI_COL_BG, UI_COL_BAR, UI_COL_FG, UI_COL_DIM,
+    UI_COL_BLUE, UI_COL_GREEN, UI_COL_ORANGE, UI_COL_PURPLE,
+    UI_COL_CYAN, UI_COL_YELLOW, UI_COL_PINK,
+};
 
 /* ---------------- 5x7 font ---------------- */
 
@@ -368,6 +416,182 @@ static void ui_draw_font(ui_canvas_t *c, const uni_font_t *font, int x, int y,
     }
 }
 
+static int ui_font_scaled_width(const uni_font_t *font, const char *text, float sx)
+{
+    if (!font || !text) {
+        return 0;
+    }
+    int w = 0;
+    const char *p = text;
+    while (*p) {
+        const uni_font_glyph_t *g = ui_font_glyph(font, ui_utf8_next(&p));
+        if (g) {
+            w += (int)((float)g->advance * sx + 0.5f);
+        }
+    }
+    return w;
+}
+
+static void ui_draw_font_scaled(ui_canvas_t *c, const uni_font_t *font,
+                                int x, int y, uint16_t color, const char *text,
+                                float sx, float sy, uint8_t alpha)
+{
+    if (!font || !text || sx <= 0.0f || sy <= 0.0f || alpha == 0) {
+        return;
+    }
+    const uint16_t rgb = __builtin_bswap16(color);
+    int cursor = x;
+    while (*text) {
+        const uni_font_glyph_t *g = ui_font_glyph(font, ui_utf8_next(&text));
+        if (!g) {
+            continue;
+        }
+        if (g->width > 0 && g->height > 0) {
+            const int dw = (int)((float)g->width * sx + 0.5f);
+            const int dh = (int)((float)g->height * sy + 0.5f);
+            const int row_bytes = (g->width + 1) / 2;
+            const int gx = cursor + (int)((float)g->ofs_x * sx);
+            const int gy = y + (int)((float)g->ofs_y * sy);
+            for (int dy = 0; dy < dh; dy++) {
+                const int src_row = (int)((float)dy / sy);
+                if (src_row >= g->height) {
+                    continue;
+                }
+                for (int dx = 0; dx < dw; dx++) {
+                    const int src_col = (int)((float)dx / sx);
+                    if (src_col >= g->width) {
+                        continue;
+                    }
+                    const uint8_t v = font->bitmap[g->bitmap_offset +
+                                                   src_row * row_bytes + src_col / 2];
+                    const uint8_t q = (src_col & 1) ? (v & 0x0F) : (v >> 4);
+                    if (q) {
+                        ui_blend_px(c, gx + dx, gy + dy, rgb,
+                                    (uint8_t)(q * 17 * alpha / 255));
+                    }
+                }
+            }
+        }
+        cursor += (int)((float)g->advance * sx + 0.5f);
+    }
+}
+
+static void ui_fill_rrect(ui_canvas_t *c, int x, int y, int w, int h, int r, uint16_t color);
+
+static void ui_wheel_draw(ui_canvas_t *c, int x, int y, int w, int h,
+                          const ui_wheel_field_t *field)
+{
+    const ui_wheel_t *wheel = field ? field->wheel : NULL;
+    if (!wheel || !wheel->items || wheel->count <= 0) {
+        return;
+    }
+
+    ui_canvas_t wc = *c;
+    const int old_y0 = wc.y0;
+    if (wc.x0 < x) wc.x0 = x;
+    if (wc.y0 < y) wc.y0 = y;
+    if (wc.x1 > x + w - 1) wc.x1 = x + w - 1;
+    if (wc.y1 > y + h - 1) wc.y1 = y + h - 1;
+    if (wc.x0 > wc.x1 || wc.y0 > wc.y1) {
+        return;
+    }
+    wc.buf += (size_t)(wc.y0 - old_y0) * wc.stride;
+
+    const uni_font_t *font = field->font ? field->font : &uni_font_cyr36;
+    const int center_x = x + w / 2;
+    const int center_y = y + h / 2;
+    const float base_scale = field->scale > 0.0f ? field->scale : 1.0f;
+    const float spacing = (field->vertical ? (float)h : (float)w) *
+                          (field->spacing > 0.0f ? field->spacing : 0.5f);
+    int box_w = field->box_w;
+    int box_h = field->box_h;
+    if (box_w > w) box_w = w;
+    if (box_h > h) box_h = h;
+    if (box_w < 0) box_w = 0;
+    if (box_h < 0) box_h = 0;
+    const int bx = center_x - box_w / 2;
+    const int by = center_y - box_h / 2 + field->box_dy;
+
+    if (box_w > 0 && box_h > 0) {
+        int box_r = 10;
+        if (box_r * 2 > box_w) box_r = box_w / 2;
+        if (box_r * 2 > box_h) box_r = box_h / 2;
+        const uint16_t box_color = field->box_color ? field->box_color
+                                                     : UI_COL_SELECT_BG;
+        ui_fill_rrect(&wc, bx, by, box_w, box_h, box_r, box_color);
+    }
+
+    const int center_i = (int)roundf(wheel->offset);
+    const int first = (int)floorf(wheel->offset) - 2;
+    const int last = (int)ceilf(wheel->offset) + 2;
+
+    auto draw_value = [&](int i, bool selected) {
+        const float d = (float)i - wheel->offset;
+        const float ad = fabsf(d);
+        int idx = i % wheel->count;
+        if (idx < 0) idx += wheel->count;
+        const char *text = wheel->items[idx];
+        const float sx = base_scale;
+        const float sy = base_scale;
+        const uint8_t alpha = selected ? 255
+                            : ad < 0.25f ? 255
+                            : (uint8_t)(235.0f - ad * 76.0f);
+        const uint16_t color = UI_COL_BG;
+        const int tw = ui_font_scaled_width(font, text, sx);
+        const int tx = field->vertical
+                           ? center_x - tw / 2
+                           : center_x + (int)roundf(d * spacing) - tw / 2;
+        const int ty = center_y + (field->vertical ? (int)roundf(d * spacing) : 0) -
+                       (int)((float)font->line_height * sy * 0.5f);
+
+        ui_canvas_t vc = wc;
+        if (box_w > 0 && box_h > 0) {
+            if (d < 0.0f) {
+                if (field->vertical) {
+                    if (vc.y1 >= by) vc.y1 = by - 1;
+                } else {
+                    if (vc.x1 >= bx) vc.x1 = bx - 1;
+                }
+            } else {
+                if (field->vertical) {
+                    if (vc.y0 <= by + box_h - 1) vc.y0 = by + box_h;
+                } else {
+                    if (vc.x0 <= bx + box_w - 1) vc.x0 = bx + box_w;
+                }
+            }
+        }
+        if (vc.x0 <= vc.x1) {
+            ui_draw_font_scaled(&vc, font, tx, ty, color, text, sx, sy, alpha);
+        }
+    };
+
+    for (int i = first; i <= last; i++) {
+        if (i == center_i) {
+            continue;
+        }
+        const float ad = fabsf((float)i - wheel->offset);
+        if (ad > 2.5f) {
+            continue;
+        }
+        draw_value(i, false);
+    }
+
+    const char *selected_text = wheel->items[
+        ((center_i % wheel->count) + wheel->count) % wheel->count];
+    const int selected_w = ui_font_scaled_width(font, selected_text, base_scale);
+    const int selected_x = field->vertical
+                               ? center_x - selected_w / 2
+                               : center_x + (int)roundf(((float)center_i - wheel->offset) * spacing) -
+                                     selected_w / 2;
+    const int selected_y = field->vertical
+                               ? center_y +
+                                     (int)roundf(((float)center_i - wheel->offset) * spacing) -
+                                     (int)((float)font->line_height * base_scale * 0.5f)
+                               : center_y - (int)((float)font->line_height * base_scale * 0.5f);
+    ui_draw_font_scaled(&wc, font, selected_x, selected_y, UI_COL_FG,
+                        selected_text, base_scale, base_scale, 255);
+}
+
 static void ui_draw_image(ui_canvas_t *c, int x, int y, int w, int h,
                           const uint8_t *data, int stride, uint8_t format)
 {
@@ -457,6 +681,29 @@ static void ui_fill_rrect(ui_canvas_t *c, int x, int y, int w, int h, int r, uin
     }
 }
 
+static void ui_wheel_field_draw(ui_canvas_t *c, const ui_wheel_field_t *field)
+{
+    if (!field || !field->wheel) {
+        return;
+    }
+    const int x = field->x;
+    const int y = field->y;
+    const int w = field->w;
+    const int h = field->h;
+    const int wheel_x = x + w - 20 - field->wheel_w;
+    const int wheel_y = y + 5;
+
+    ui_fill_rect(c, x, y, w, h, UI_COL_BG);
+    if (field->label) {
+        ui_draw_font(c, &uni_font_cyr24, x + 26, y + h / 2 - 12,
+                     UI_COL_FG, field->label);
+    }
+    ui_fill_rrect(c, wheel_x, wheel_y, field->wheel_w,
+                  field->wheel_h, 10, UI_COL_FG);
+    ui_wheel_draw(c, wheel_x, wheel_y, field->wheel_w, field->wheel_h,
+                  field);
+}
+
 /* ---------------- unitem ---------------- */
 
 #define UNITEM_MAX 160
@@ -469,11 +716,16 @@ enum {
     UNITEM_TEXT,
     UNITEM_IMAGE,
     UNITEM_MASK,
+    UNITEM_GALAXY,
+    UNITEM_CONSTELLATION,
+    UNITEM_NEON_CLOCK,
+    UNITEM_WHEEL_FIELD,
     UNITEM_FONT,
 };
 
 typedef struct {
     uint8_t kind;
+    uint16_t id;
     int x;
     int y;
     int w;
@@ -486,7 +738,11 @@ typedef struct {
     const uint8_t *image;
     int image_stride;
     uint8_t image_format;
+    const void *widget;
     int16_t b[4];
+    int16_t hb[4];
+    bool hit_valid;
+    uint32_t tag;
     uint32_t hash;
     bool shown;
 } unitem;
@@ -495,12 +751,11 @@ static unitem ui_watch_items[UNITEM_MAX];
 static int ui_watch_item_count;
 static unitem ui_launcher_items[UNITEM_MAX];
 static int ui_launcher_item_count;
-static unitem ui_scroll_items[UNITEM_MAX];
-static int ui_scroll_item_count;
-static unitem ui_pong_items[UNITEM_MAX];
-static int ui_pong_item_count;
-static char ui_scroll_row_text[24][16];
-static char ui_pong_row_text[24][24];
+static unitem ui_app_items[UNITEM_MAX];
+static int ui_app_item_count;
+static UiBuilder ui_app_builder(ui_app_items, &ui_app_item_count);
+static const unitem *ui_app_draw_items;
+static int ui_app_draw_count;
 static unitem ui_item_prev[UNITEM_MAX];
 static int ui_item_prev_count;
 static int ui_item_prev_screen = -1;
@@ -526,10 +781,19 @@ static uint32_t unitem_mix(uint32_t h, uint32_t v)
 static void unitem_commit(unitem *it)
 {
     switch (it->kind) {
+    case UNITEM_NEON_CLOCK:
+        it->b[0] = (int16_t)(it->x - 20);
+        it->b[1] = (int16_t)(it->y - 20);
+        it->b[2] = (int16_t)(it->x + it->w + 20);
+        it->b[3] = (int16_t)(it->y + it->h + 20);
+        break;
     case UNITEM_RECT:
     case UNITEM_RRECT:
     case UNITEM_IMAGE:
     case UNITEM_MASK:
+    case UNITEM_GALAXY:
+    case UNITEM_CONSTELLATION:
+    case UNITEM_WHEEL_FIELD:
         it->b[0] = (int16_t)it->x;
         it->b[1] = (int16_t)it->y;
         it->b[2] = (int16_t)(it->x + it->w - 1);
@@ -551,12 +815,39 @@ static void unitem_commit(unitem *it)
         break;
     }
     case UNITEM_FONT: {
-        const int tw = it->font ? ui_font_text_width(it->font, it->text) : 0;
-        const int th = it->font ? it->font->line_height : 0;
-        it->b[0] = (int16_t)it->x;
-        it->b[1] = (int16_t)it->y;
-        it->b[2] = (int16_t)(it->x + tw - 1);
-        it->b[3] = (int16_t)(it->y + th - 1);
+        int left = it->x;
+        int top = it->y;
+        int right = it->x - 1;
+        int bottom = it->y - 1;
+        if (it->font && it->text) {
+            int cursor_x = it->x;
+            const char *text = it->text;
+            while (*text) {
+                const uni_font_glyph_t *g =
+                    ui_font_glyph(it->font, ui_utf8_next(&text));
+                if (g && g->width > 0 && g->height > 0) {
+                    const int gx = cursor_x + g->ofs_x;
+                    const int gy = it->y + g->ofs_y;
+                    if (gx < left) left = gx;
+                    if (gy < top) top = gy;
+                    if (gx + g->width - 1 > right) right = gx + g->width - 1;
+                    if (gy + g->height - 1 > bottom) bottom = gy + g->height - 1;
+                }
+                if (g) {
+                    cursor_x += g->advance;
+                }
+            }
+        }
+        if (right >= left && bottom >= top) {
+            left -= 2;
+            top -= 2;
+            right += 2;
+            bottom += 2;
+        }
+        it->b[0] = (int16_t)left;
+        it->b[1] = (int16_t)top;
+        it->b[2] = (int16_t)right;
+        it->b[3] = (int16_t)bottom;
         break;
     }
     default:
@@ -578,6 +869,8 @@ static void unitem_commit(unitem *it)
     h = unitem_mix(h, (uint32_t)(uintptr_t)it->image);
     h = unitem_mix(h, (uint32_t)it->image_stride);
     h = unitem_mix(h, it->image_format);
+    h = unitem_mix(h, (uint32_t)(uintptr_t)it->widget);
+    h = unitem_mix(h, it->tag);
     if (it->text) {
         for (const char *p = it->text; *p; p++) {
             h = unitem_mix(h, (uint8_t)*p);
@@ -676,6 +969,69 @@ static unitem *unitem_mask(unitem *items, int *count, int x, int y, int w, int h
     return it;
 }
 
+static unitem *unitem_galaxy(unitem *items, int *count, int x, int y, int w, int h,
+                             uint32_t tag)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_GALAXY;
+    it->x = x;
+    it->y = y;
+    it->w = w;
+    it->h = h;
+    it->tag = tag;
+    unitem_commit(it);
+    return it;
+}
+
+[[maybe_unused]] static unitem *unitem_constellation(unitem *items, int *count, int x, int y,
+                                                      int w, int h, uint32_t tag)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_CONSTELLATION;
+    it->x = x;
+    it->y = y;
+    it->w = w;
+    it->h = h;
+    it->tag = tag;
+    unitem_commit(it);
+    return it;
+}
+
+[[maybe_unused]] static unitem *unitem_neon_clock(unitem *items, int *count, int x, int y,
+                                                  int w, int h, uint32_t tag)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_NEON_CLOCK;
+    it->x = x;
+    it->y = y;
+    it->w = w;
+    it->h = h;
+    it->tag = tag;
+    unitem_commit(it);
+    return it;
+}
+
+[[maybe_unused]] static unitem *unitem_wheel_field(unitem *items, int *count,
+                                                   int x, int y, int w, int h,
+                                                   const ui_wheel_field_t *field,
+                                                   uint32_t tag)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_WHEEL_FIELD;
+    it->x = x;
+    it->y = y;
+    it->w = w;
+    it->h = h;
+    it->widget = field;
+    it->tag = tag;
+    unitem_commit(it);
+    return it;
+}
+
 static unitem *unitem_font(unitem *items, int *count, const uni_font_t *font,
                            int x, int y, uint16_t color, const char *text)
 {
@@ -690,6 +1046,13 @@ static unitem *unitem_font(unitem *items, int *count, const uni_font_t *font,
     unitem_commit(it);
     return it;
 }
+
+static void ui_galaxy_draw(ui_canvas_t *c);
+static void ui_constellation_draw(ui_canvas_t *c, int x, int y, int w, int h);
+static void ui_neon_clock_draw(ui_canvas_t *c, int x, int y, int w, int h);
+static void ui_wheel_draw(ui_canvas_t *c, int x, int y, int w, int h,
+                           const ui_wheel_field_t *field);
+static void ui_wheel_field_draw(ui_canvas_t *c, const ui_wheel_field_t *field);
 
 static void unitem_draw(const unitem *it, ui_canvas_t *c)
 {
@@ -716,6 +1079,18 @@ static void unitem_draw(const unitem *it, ui_canvas_t *c)
     case UNITEM_MASK:
         ui_draw_mask(c, it->x, it->y, it->w, it->h, it->image, it->color);
         break;
+    case UNITEM_GALAXY:
+        ui_galaxy_draw(c);
+        break;
+    case UNITEM_CONSTELLATION:
+        ui_constellation_draw(c, it->x, it->y, it->w, it->h);
+        break;
+    case UNITEM_NEON_CLOCK:
+        ui_neon_clock_draw(c, it->x, it->y, it->w, it->h);
+        break;
+    case UNITEM_WHEEL_FIELD:
+        ui_wheel_field_draw(c, (const ui_wheel_field_t *)it->widget);
+        break;
     case UNITEM_FONT:
         ui_draw_font(c, it->font, it->x, it->y, it->color, it->text);
         break;
@@ -731,20 +1106,120 @@ static void unitem_draw_all(const unitem *items, int count, ui_canvas_t *c)
     }
 }
 
+static uint16_t ui_hit_test(const unitem *items, int count, int x, int y)
+{
+    for (int i = count - 1; i >= 0; i--) {
+        const unitem *it = &items[i];
+        if (it->id == 0) {
+            continue;
+        }
+        const int16_t x0 = it->hit_valid ? it->hb[0] : it->b[0];
+        const int16_t y0 = it->hit_valid ? it->hb[1] : it->b[1];
+        const int16_t x1 = it->hit_valid ? it->hb[2] : it->b[2];
+        const int16_t y1 = it->hit_valid ? it->hb[3] : it->b[3];
+        if (x >= x0 && x <= x1 && y >= y0 && y <= y1) {
+            return it->id;
+        }
+    }
+    return 0;
+}
+
+UiBuilder::UiBuilder(void *items, int *count) : items_(items), count_(count)
+{
+}
+
+void UiBuilder::begin()
+{
+    *count_ = 0;
+}
+
+void UiBuilder::screen(uint16_t color)
+{
+    unitem_rect((unitem *)items_, count_, 0, 0, UI_W, UI_H, color);
+}
+
+void UiBuilder::rect(int x, int y, int w, int h, uint16_t color)
+{
+    unitem_rect((unitem *)items_, count_, x, y, w, h, color);
+}
+
+void UiBuilder::rrect(int x, int y, int w, int h, int r, uint16_t color)
+{
+    unitem_rrect((unitem *)items_, count_, x, y, w, h, r, color);
+}
+
+void UiBuilder::circle(int x, int y, int r, uint16_t color)
+{
+    unitem_circle((unitem *)items_, count_, x, y, r, color);
+}
+
+void UiBuilder::text(int x, int y, int scale, uint16_t color, const char *text)
+{
+    unitem_text((unitem *)items_, count_, x, y, scale, color, text);
+}
+
+int UiBuilder::text_width(const char *text, int scale) const
+{
+    return ui_text_width(text, scale);
+}
+
+void UiBuilder::font(const uni_font_t *font, int x, int y, uint16_t color, const char *text)
+{
+    unitem_font((unitem *)items_, count_, font, x, y, color, text);
+}
+
+int UiBuilder::font_width(const uni_font_t *font, const char *text) const
+{
+    return ui_font_text_width(font, text);
+}
+
+void UiBuilder::wheel_field(uint16_t id, const ui_wheel_field_t *field, uint32_t tag)
+{
+    if (!field) {
+        return;
+    }
+    unitem *it = unitem_wheel_field((unitem *)items_, count_,
+                                    field->x, field->y, field->w, field->h,
+                                    field, tag);
+    if (it) {
+        const int wheel_x = field->x + field->w - 20 - field->wheel_w;
+        const int wheel_y = field->y + 5;
+        it->id = id;
+        it->hit_valid = true;
+        it->hb[0] = (int16_t)wheel_x;
+        it->hb[1] = (int16_t)wheel_y;
+        it->hb[2] = (int16_t)(wheel_x + field->wheel_w - 1);
+        it->hb[3] = (int16_t)(wheel_y + field->wheel_h - 1);
+        it->tag = tag;
+        unitem_commit(it);
+    }
+}
+
+void UiBuilder::panel(uint16_t id, int x, int y, int w, int h, int r,
+                      uint16_t color, uint32_t tag)
+{
+    unitem *it = unitem_rrect((unitem *)items_, count_, x, y, w, h, r, color);
+    if (it) {
+        it->id = id;
+        it->tag = tag;
+        unitem_commit(it);
+    }
+}
+
+void UiBuilder::button(uint16_t id, int x, int y, int w, int h, const char *label)
+{
+    unitem *bg = unitem_rrect((unitem *)items_, count_, x, y, w, h, 10, UI_COL_BAR);
+    if (bg) {
+        bg->id = id;
+    }
+    const int tw = ui_text_width(label, 3);
+    unitem_text((unitem *)items_, count_, x + (w - tw) / 2,
+                y + (h - UI_FONT_H * 3) / 2, 3, UI_COL_FG, label);
+}
+
 /* ---------------- apps ---------------- */
 
-#define UI_APP_COUNT 7
-#define UI_CACHE_COUNT (1 + UI_APP_COUNT)
-
-static const char *const UI_APP_LABELS[UI_APP_COUNT] = {
-    "SCRL", "PONG", "SET", "PRX", "AI", "WIFI", "PAY",
-};
-static const char *const UI_APP_TITLES[UI_APP_COUNT] = {
-    "SCROLL TEST", "STEP PONG", "SETTINGS", "SELECTOR", "AGENT AI", "WIFI OTA", "PAY TICKET",
-};
-static const uint16_t UI_APP_COLORS[UI_APP_COUNT] = {
-    UI_COL_BLUE, UI_COL_GREEN, UI_COL_ORANGE, UI_COL_PURPLE, UI_COL_CYAN, UI_COL_YELLOW, UI_COL_PINK,
-};
+#define UI_CACHE_MAX (1 + UI_APP_MAX)
 
 enum {
     UI_SCREEN_WATCH = 0,
@@ -754,6 +1229,54 @@ enum {
 
 static int ui_screen = UI_SCREEN_WATCH;
 static int ui_app_index;
+static ui_app_ctx_t ui_app_ctx = {};
+static void ui_scroll_reset(void);
+
+static const ui_app_t *ui_app_at(int index)
+{
+    if (index < 0 || index >= UI_APP_COUNT) {
+        return NULL;
+    }
+    return &UI_APPS[index];
+}
+
+static bool ui_current_app_has(uint32_t flag)
+{
+    const ui_app_t *app = ui_app_at(ui_app_index);
+    return ui_screen == UI_SCREEN_APP && app && (app->flags & flag);
+}
+
+static void ui_app_enter(int index)
+{
+    const ui_app_t *app = ui_app_at(index);
+    if (!app) {
+        return;
+    }
+    ui_app_ctx.index = index;
+    ui_app_ctx.now_us = 0;
+    ui_app_ctx.width = UI_W;
+    ui_app_ctx.height = UI_H;
+    ui_app_ctx.font_h = UI_FONT_H;
+    ui_app_ctx.theme = &UI_THEME;
+    ui_app_ctx.ui = &ui_app_builder;
+    ui_app_ctx.app = app;
+    ui_app_ctx.state = NULL;
+    if (app->enter) {
+        app->enter(&ui_app_ctx);
+    }
+}
+
+static void ui_app_exit(int index)
+{
+    const ui_app_t *app = ui_app_at(index);
+    if (!app) {
+        return;
+    }
+    ui_app_ctx.index = index;
+    if (app->exit) {
+        app->exit(&ui_app_ctx);
+    }
+}
 
 enum {
     UI_WATCH_FACE_CLASSIC = 0,
@@ -766,20 +1289,18 @@ static int16_t ui_dmg_x1[UI_NBANDS];
 static uint16_t *ui_full_canvas;
 static uint16_t *ui_watch_bg;
 static bool ui_watch_bg_ready;
-static uint16_t *ui_cache[UI_CACHE_COUNT];
-static bool ui_cache_ready[UI_CACHE_COUNT];
+static uint16_t *ui_cache[UI_CACHE_MAX];
+static bool ui_cache_ready[UI_CACHE_MAX];
 static const uint16_t *ui_full_source;
 static bool ui_full_redraw;
 static uint32_t ui_anim_us;
 static uint32_t ui_last_show_us;
-static int ui_dot_x;
 static bool ui_aod;
+static volatile int ui_font_count_probe;
 static uint32_t ui_last_interaction_ms;
-static uint16_t ui_accent = UI_COL_BLUE;
 
 static char ui_time_str[16] = "--:--";
 static char ui_date_str[24] = "--.--.----";
-static char ui_sec_str[16] = "SEC --";
 
 static i2c_master_bus_handle_t ui_i2c_bus;
 static i2c_master_dev_handle_t ui_touch_dev;
@@ -790,6 +1311,9 @@ static int ui_battery_pct = -1;
 static int ui_battery_mv;
 static bool ui_battery_charging;
 static uint32_t ui_battery_last_ms;
+static uint32_t ui_battery_anim_start_us;
+
+static int ui_battery_anim_pct(int pct);
 static volatile uint8_t ui_pwr_events;
 static bool ui_touch_ok;
 static bool ui_touch_prev;
@@ -808,6 +1332,10 @@ static int ui_touch_vy;
 static uint32_t ui_last_motion_ms;
 static uint32_t ui_sticky_ahead_until_ms;
 static bool ui_touch_active;
+static bool ui_app_touch_capture;
+static uint16_t ui_app_touch_id;
+static int ui_app_touch_start_x;
+static int ui_app_touch_start_y;
 static volatile uint32_t ui_touch_irq_us;
 static volatile uint32_t ui_touch_irq_count;
 static uint32_t ui_touch_last_report_ms;
@@ -851,18 +1379,14 @@ static int ui_edge_zone;
 static int ui_gesture_axis;
 static bool ui_gesture_dragging;
 
-#define UI_SCROLL_ROWS 24
-#define UI_SCROLL_ROW_H 56
-#define UI_SCROLL_TOP 0
-#define UI_SCROLL_CONTENT_H (UI_SCROLL_ROWS * UI_SCROLL_ROW_H + 16)
 #define UI_STATUS_H 0
 #define UI_SYSTEM_BOTTOM 0
-#define UI_PONG_TOP UI_SYSTEM_BOTTOM
-#define UI_PONG_ROWS 24
-#define UI_PONG_ROW_H 56
-#define UI_PONG_CONTENT_H (UI_PONG_ROWS * UI_PONG_ROW_H + 16)
 #define UI_LAUNCH_TOP UI_SYSTEM_BOTTOM
-#define UI_LAUNCH_ROW_H 130
+#define UI_LAUNCH_CARD_W 190
+#define UI_LAUNCH_CARD_H 150
+#define UI_LAUNCH_GAP_X 10
+#define UI_LAUNCH_MARGIN_X 10
+#define UI_LAUNCH_ROW_H 160
 #define UI_LAUNCH_ROWS ((UI_APP_COUNT + 1) / 2)
 #define UI_LAUNCH_BODY_H (UI_LAUNCH_ROWS * UI_LAUNCH_ROW_H)
 static float ui_scroll_y;
@@ -1002,6 +1526,11 @@ static void ui_mark_all(void)
     }
 }
 
+void uni_app_request_redraw(void)
+{
+    ui_mark_all();
+}
+
 static bool ui_any_dirty(void)
 {
     for (int b = 0; b < UI_NBANDS; b++) {
@@ -1019,12 +1548,11 @@ static float ui_scroll_max(void)
     if (ui_screen == UI_SCREEN_LAUNCHER) {
         content = (float)UI_LAUNCH_BODY_H;
         view = (float)(UI_H - UI_LAUNCH_TOP);
-    } else if (ui_screen == UI_SCREEN_APP && ui_app_index == 0) {
-        content = (float)UI_SCROLL_CONTENT_H;
-        view = (float)(UI_H - UI_SCROLL_TOP);
-    } else if (ui_screen == UI_SCREEN_APP && ui_app_index == 1) {
-        content = (float)UI_PONG_CONTENT_H;
-        view = (float)(UI_H - UI_PONG_TOP);
+    } else if (ui_screen == UI_SCREEN_APP) {
+        const ui_app_t *app = ui_app_at(ui_app_index);
+        if (app && app->scroll_max) {
+            return app->scroll_max(&ui_app_ctx);
+        }
     }
     const float range = content - view;
     return range > 0 ? range : 0;
@@ -1044,7 +1572,6 @@ static void ui_scroll_drag_to(float raw)
         raw = max + ui_scroll_rubber(raw - max);
     }
     ui_scroll_y = raw;
-    ui_mark_all();
 }
 
 static void ui_scroll_reset(void)
@@ -1055,6 +1582,12 @@ static void ui_scroll_reset(void)
     ui_scroll_dragging = false;
     ui_scroll_owned = false;
     ui_scroll_last_us = ui_now_us();
+}
+
+void ui_scroll_app_enter(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    ui_scroll_reset();
 }
 
 static void ui_scroll_tick(void)
@@ -1091,7 +1624,6 @@ static void ui_scroll_tick(void)
             ui_scroll_anim = true;
         }
     }
-    ui_mark_all();
 }
 
 static void ui_draw_status_bar(ui_canvas_t *c);
@@ -1102,17 +1634,27 @@ static void ui_set_screen(int screen, int app)
     if (screen == ui_screen && app == ui_app_index) {
         return;
     }
+    if (ui_screen == UI_SCREEN_APP && (screen != UI_SCREEN_APP || app != ui_app_index)) {
+        ui_app_exit(ui_app_index);
+    }
     ui_screen = screen;
     ui_app_index = app;
+    ui_app_touch_capture = false;
     ui_clear_damage();
     ui_aod = false;
     ui_last_interaction_ms = ui_now_ms();
-    if ((screen == UI_SCREEN_APP && app <= 1) ||
-        screen == UI_SCREEN_LAUNCHER) {
+    if (screen == UI_SCREEN_LAUNCHER) {
         ui_scroll_reset();
     }
     ui_full_source = NULL;
     ui_full_redraw = false;
+    if (screen == UI_SCREEN_APP) {
+        const ui_app_t *opened = ui_app_at(app);
+        if (opened && (opened->flags & UI_APP_FLAG_SCROLL)) {
+            ui_scroll_reset();
+        }
+        ui_app_enter(app);
+    }
     ui_mark_all();
     ESP_LOGI(UNI_UI_TAG, "screen %d app %d", screen, app);
 }
@@ -1328,8 +1870,12 @@ static bool ui_battery_update(bool force)
     if (new_pct == ui_battery_pct && charging == ui_battery_charging) {
         return false;
     }
+    const bool was_charging = ui_battery_charging;
     ui_battery_pct = new_pct;
     ui_battery_charging = charging;
+    if (charging && !was_charging) {
+        ui_battery_anim_start_us = ui_anim_us;
+    }
     ESP_LOGI(UNI_UI_TAG, "PMU: battery %d%%, %d mV%s", ui_battery_pct,
              ui_battery_mv, charging ? ", charging" : "");
     return true;
@@ -1368,6 +1914,145 @@ uint8_t uni_ui_pwr_event(void)
     return __atomic_exchange_n(&ui_pwr_events, 0, __ATOMIC_RELAXED);
 }
 
+static int ui_brightness_percent = 70;
+static int ui_volume_percent = 30;
+
+void uni_settings_get_power(uni_power_info_t *out)
+{
+    if (!out) {
+        return;
+    }
+    out->battery_pct = ui_battery_pct;
+    out->battery_mv = ui_battery_mv;
+    out->charging = ui_battery_charging;
+}
+
+int uni_settings_brightness_percent(void)
+{
+    return ui_brightness_percent;
+}
+
+int uni_settings_volume_percent(void)
+{
+    return ui_volume_percent;
+}
+
+#define UI_BOOT_GPIO GPIO_NUM_0
+#define UI_BOOT_DEBOUNCE_MS 80
+
+static bool ui_boot_prev;
+static bool ui_boot_off;
+static uint32_t ui_boot_press_ms;
+
+static void ui_state_init(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        err = nvs_flash_init();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(UNI_UI_TAG, "NVS init failed: %s", esp_err_to_name(err));
+    }
+}
+
+static void ui_state_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("uni_ui", NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    uint8_t screen = (uint8_t)ui_screen;
+    uint8_t face = (uint8_t)ui_watch_face;
+    nvs_set_u8(h, "screen", screen);
+    nvs_set_u8(h, "face", face);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void ui_state_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("uni_ui", NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    uint8_t screen = (uint8_t)ui_screen;
+    uint8_t face = (uint8_t)ui_watch_face;
+    nvs_get_u8(h, "screen", &screen);
+    nvs_get_u8(h, "face", &face);
+    nvs_close(h);
+
+    if (face > UI_WATCH_FACE_DIGITS) {
+        face = UI_WATCH_FACE_CLASSIC;
+    }
+    ui_watch_face = face;
+
+    if (screen == UI_SCREEN_LAUNCHER) {
+        ui_screen = UI_SCREEN_LAUNCHER;
+        ui_app_index = 0;
+    } else {
+        ui_screen = UI_SCREEN_WATCH;
+        ui_app_index = 0;
+    }
+    ESP_LOGI(UNI_UI_TAG, "restore screen %d face %d", ui_screen, ui_watch_face);
+}
+
+static void ui_power_off(void)
+{
+    ESP_LOGW(UNI_UI_TAG, "BOOT pressed: PMU shutdown");
+    ui_boot_off = true;
+    ui_state_save();
+    uni_display_v2_set_brightness(0);
+    uni_display_v2_set_power(false);
+
+    ui_i2c_lock();
+    uint8_t cfg = 0;
+    if (ui_pmu_read(0x10, &cfg, 1)) {
+        ui_pmu_write(0x10, (uint8_t)(cfg | 0x01));
+    }
+    ui_i2c_unlock();
+
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    esp_deep_sleep_start();
+    while (1) {
+        vTaskDelay(portMAX_DELAY);
+    }
+}
+
+static void ui_boot_init(void)
+{
+    gpio_config_t cfg = {};
+    cfg.pin_bit_mask = 1ULL << UI_BOOT_GPIO;
+    cfg.mode = GPIO_MODE_INPUT;
+    cfg.pull_up_en = GPIO_PULLUP_ENABLE;
+    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    cfg.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&cfg);
+    ui_boot_prev = gpio_get_level(UI_BOOT_GPIO) == 0;
+    ui_boot_off = false;
+    ui_boot_press_ms = ui_now_ms();
+}
+
+static void ui_boot_poll(void)
+{
+    if (ui_boot_off) {
+        return;
+    }
+    const bool pressed = gpio_get_level(UI_BOOT_GPIO) == 0;
+    const uint32_t now = ui_now_ms();
+    if (pressed && !ui_boot_prev) {
+        ui_boot_press_ms = now;
+    }
+    ui_boot_prev = pressed;
+    if (!pressed || (uint32_t)(now - ui_boot_press_ms) < UI_BOOT_DEBOUNCE_MS) {
+        return;
+    }
+    if (ui_screen == UI_SCREEN_WATCH || ui_screen == UI_SCREEN_LAUNCHER) {
+        ui_power_off();
+    }
+}
+
 static void ui_set_demo_time(void)
 {
     struct timeval tv = {};
@@ -1384,26 +2069,74 @@ static void ui_update_time(void)
 
     char tbuf[16];
     char dbuf[24];
-    char sbuf[16];
     strftime(tbuf, sizeof(tbuf), "%H:%M", &t);
     strftime(dbuf, sizeof(dbuf), "%d.%m.%Y", &t);
-    strftime(sbuf, sizeof(sbuf), "SEC %S", &t);
 
     if (strcmp(tbuf, ui_time_str) != 0) {
         snprintf(ui_time_str, sizeof(ui_time_str), "%s", tbuf);
-        ui_mark_damage(150, 0, 260, 36);
         if (ui_screen == UI_SCREEN_WATCH) {
-            ui_mark_damage(40, 150, 370, 230);
+            ui_mark_damage(20, 355, 390, 480);
         }
     }
     if (ui_screen == UI_SCREEN_WATCH && strcmp(dbuf, ui_date_str) != 0) {
         snprintf(ui_date_str, sizeof(ui_date_str), "%s", dbuf);
-        ui_mark_damage(80, 260, 330, 290);
+        ui_mark_damage(20, 440, 390, 480);
     }
-    if (ui_screen == UI_SCREEN_WATCH && !ui_aod && strcmp(sbuf, ui_sec_str) != 0) {
-        snprintf(ui_sec_str, sizeof(ui_sec_str), "%s", sbuf);
-        ui_mark_damage(100, 320, 310, 355);
+}
+
+static uint8_t ui_bin2bcd(int v)
+{
+    return (uint8_t)(((v / 10) << 4) | (v % 10));
+}
+
+bool uni_settings_set_datetime(int year, int month, int day,
+                               int hour, int minute)
+{
+    if (year < 2000 || year > 2099 || month < 1 || month > 12 ||
+        day < 1 || day > 31 || hour < 0 || hour > 23 ||
+        minute < 0 || minute > 59) {
+        return false;
     }
+
+    struct tm local = {};
+    local.tm_year = year - 1900;
+    local.tm_mon = month - 1;
+    local.tm_mday = day;
+    local.tm_hour = hour;
+    local.tm_min = minute;
+    local.tm_sec = 0;
+    local.tm_isdst = 0;
+    const time_t epoch = mktime(&local);
+
+    struct timeval tv = {};
+    tv.tv_sec = epoch;
+    settimeofday(&tv, NULL);
+
+    if (!ui_rtc_dev) {
+        ui_update_time();
+        return false;
+    }
+
+    struct tm utc;
+    gmtime_r(&epoch, &utc);
+    const uint8_t regs[8] = {
+        0x04,
+        ui_bin2bcd(utc.tm_sec),
+        ui_bin2bcd(utc.tm_min),
+        ui_bin2bcd(utc.tm_hour),
+        ui_bin2bcd(utc.tm_mday),
+        (uint8_t)utc.tm_wday,
+        ui_bin2bcd(utc.tm_mon + 1),
+        ui_bin2bcd(utc.tm_year % 100),
+    };
+
+    ui_i2c_lock();
+    const bool ok = i2c_master_transmit(ui_rtc_dev, regs, sizeof(regs), 50) == ESP_OK;
+    ui_i2c_unlock();
+    ui_update_time();
+    ESP_LOGI(UNI_UI_TAG, "RTC set: %04d-%02d-%02d %02d:%02d MSK (%s)",
+             year, month, day, hour, minute, ok ? "ok" : "i2c fail");
+    return ok;
 }
 
 /* ---------------- touch ---------------- */
@@ -1574,6 +2307,41 @@ static void ui_touch_poll(void)
 {
     uni_touch_sample_t s;
     while (ui_touch_take(&s)) {
+        const ui_app_t *app = ui_screen == UI_SCREEN_APP
+                                  ? ui_app_at(ui_app_index) : NULL;
+        if (app && app->on_touch) {
+            if (!ui_app_touch_capture && s.down && !ui_touch_prev) {
+                const uint16_t id = ui_hit_test(ui_app_draw_items,
+                                               ui_app_draw_count, s.x, s.y);
+                if (app->on_touch(&ui_app_ctx, UI_TOUCH_DOWN, id,
+                                  s.x, s.y, 0, 0)) {
+                    ui_app_touch_capture = true;
+                    ui_app_touch_id = id;
+                    ui_app_touch_start_x = s.x;
+                    ui_app_touch_start_y = s.y;
+                    ui_touch_prev = true;
+                    ui_last_interaction_ms = ui_now_ms();
+                    continue;
+                }
+            } else if (ui_app_touch_capture && s.down) {
+                app->on_touch(&ui_app_ctx, UI_TOUCH_MOVE, ui_app_touch_id,
+                              s.x, s.y,
+                              s.x - ui_app_touch_start_x,
+                              s.y - ui_app_touch_start_y);
+                ui_touch_prev = true;
+                ui_last_interaction_ms = ui_now_ms();
+                continue;
+            } else if (ui_app_touch_capture && !s.down) {
+                app->on_touch(&ui_app_ctx, UI_TOUCH_UP, ui_app_touch_id,
+                              s.x, s.y,
+                              s.x - ui_app_touch_start_x,
+                              s.y - ui_app_touch_start_y);
+                ui_app_touch_capture = false;
+                ui_touch_prev = false;
+                ui_last_interaction_ms = ui_now_ms();
+                continue;
+            }
+        }
         if (s.down) {
             const uint32_t now_ms = s.t_us / 1000;
             ui_touch_x = s.x;
@@ -1641,17 +2409,10 @@ static void ui_touch_poll(void)
                         ui_screen != UI_SCREEN_WATCH) {
                         ui_back_start(false);
                         ui_back_dx = tdx;
-                    } else if (!ui_touch_ignore &&
-                               ui_edge_zone == UI_EDGE_BOTTOM &&
-                               ui_gesture_axis == 2 && tdy < 0 &&
-                               ui_screen != UI_SCREEN_WATCH) {
-                        ui_back_start(true);
-                        ui_back_dy = -tdy;
                     } else if (ui_gesture_axis == 2 &&
                                (ui_screen == UI_SCREEN_LAUNCHER ||
-                                (ui_screen == UI_SCREEN_APP && ui_app_index <= 1)) &&
-                               ui_edge_zone != UI_EDGE_TOP &&
-                               ui_edge_zone != UI_EDGE_BOTTOM) {
+                                ui_current_app_has(UI_APP_FLAG_SCROLL)) &&
+                               ui_edge_zone != UI_EDGE_TOP) {
                         ui_scroll_owned = true;
                         ui_scroll_dragging = true;
                         ui_scroll_drag_start = ui_scroll_y;
@@ -1731,7 +2492,6 @@ static void ui_touch_poll(void)
                         ui_scroll_v = v;
                         ui_scroll_anim = true;
                         ui_scroll_last_us = ui_now_us();
-                        ui_mark_all();
                     } else if (was_back) {
                         const bool was_vertical = ui_back_vertical;
                         ui_back_active = false;
@@ -1750,18 +2510,29 @@ static void ui_touch_poll(void)
                             ui_mark_all();
                         }
                     } else if (ui_gesture_dragging) {
-                        if (ui_gesture_axis == 1 && ui_edge_zone == UI_EDGE_LEFT &&
-                            dx > 36) {
-                            ui_go_back();
-                        } else if (ui_gesture_axis == 2 &&
-                                   ui_edge_zone == UI_EDGE_BOTTOM && dy < -60) {
-                            ui_set_screen(UI_SCREEN_WATCH, 0);
-                        } else if (ui_gesture_axis == 2 &&
-                                   ui_edge_zone == UI_EDGE_TOP && dy > 60) {
-                            ui_set_screen(UI_SCREEN_WATCH, 0);
-                        } else if (ui_gesture_axis == 2 &&
-                                   ui_screen == UI_SCREEN_WATCH && dy < -60) {
-                            ui_set_screen(UI_SCREEN_LAUNCHER, 0);
+                        bool swipe_handled = false;
+                        if (ui_screen == UI_SCREEN_APP &&
+                            abs(dx) > 30 && abs(dx) > abs(dy)) {
+                            const ui_app_t *app = ui_app_at(ui_app_index);
+                            const uint16_t id = ui_hit_test(ui_app_draw_items,
+                                                           ui_app_draw_count,
+                                                           s.x, s.y);
+                            if (app && app->on_swipe &&
+                                app->on_swipe(&ui_app_ctx, id, dx, dy)) {
+                                swipe_handled = true;
+                            }
+                        }
+                        if (!swipe_handled) {
+                            if (ui_gesture_axis == 1 && ui_edge_zone == UI_EDGE_LEFT &&
+                                dx > 36) {
+                                ui_go_back();
+                            } else if (ui_gesture_axis == 2 &&
+                                       ui_edge_zone == UI_EDGE_TOP && dy > 60) {
+                                ui_set_screen(UI_SCREEN_WATCH, 0);
+                            } else if (ui_gesture_axis == 2 &&
+                                       ui_screen == UI_SCREEN_WATCH && dy < -60) {
+                                ui_set_screen(UI_SCREEN_LAUNCHER, 0);
+                            }
                         }
                     } else if (dt < 400 && abs(dx) < 10 && abs(dy) < 10) {
                         ui_handle_tap(s.x, s.y);
@@ -2009,12 +2780,13 @@ static void ui_watch_digits_layout(void)
     unitem_rrect(ui_watch_items, &ui_watch_item_count, bx, by, 50, 31, 2, UI_COL_FG);
     unitem_rrect(ui_watch_items, &ui_watch_item_count, bx + 3, by + 3, 44, 25, 1, UI_COL_BG);
     const int pct = ui_battery_pct < 0 ? 0 : (ui_battery_pct > 100 ? 100 : ui_battery_pct);
-    if (pct > 0) {
+    const int shown_pct = ui_battery_anim_pct(pct);
+    if (shown_pct > 0) {
         uint16_t bcol = pct > 50 ? ui_rgb565be(0, 255, 0)
                        : pct > 30 ? ui_rgb565be(255, 165, 0)
                                   : ui_rgb565be(255, 0, 0);
         unitem_rect(ui_watch_items, &ui_watch_item_count,
-                    bx + 5, by + 5, (40 * pct) / 100, 21, bcol);
+                    bx + 5, by + 5, (40 * shown_pct) / 100, 21, bcol);
     }
     if (ui_battery_pct < 0) {
         snprintf(battery_text, sizeof(battery_text), "--%%");
@@ -2026,6 +2798,677 @@ static void ui_watch_digits_layout(void)
                 bx + (50 - bw) / 2, by + 35, UI_COL_FG, battery_text);
 }
 
+typedef struct {
+    const int8_t *pts;
+    uint8_t count;
+    bool closed;
+} ui_neon_path_t;
+
+typedef struct {
+    const ui_neon_path_t *paths;
+    uint8_t count;
+} ui_neon_digit_t;
+
+static const int8_t neon_d0_0[] = {55, 49, 52, 67, 45, 80, 35, 85, 25, 80, 18, 67, 15, 49, 18, 31, 25, 18, 35, 13, 45, 18, 52, 31};
+static const ui_neon_path_t neon_p0[] = {
+    {neon_d0_0, 12, true},
+};
+
+static const int8_t neon_d1_0[] = {42, 18, 42, 86};
+static const int8_t neon_d1_1[] = {32, 28, 42, 18};
+static const ui_neon_path_t neon_p1[] = {
+    {neon_d1_0, 2, false},
+    {neon_d1_1, 2, false},
+};
+
+static const int8_t neon_d2_0[] = {16, 24, 24, 14, 48, 14, 57, 23, 54, 37, 20, 76, 15, 85, 58, 85};
+static const ui_neon_path_t neon_p2[] = {
+    {neon_d2_0, 8, false},
+};
+
+static const int8_t neon_d3_0[] = {18, 16, 52, 16, 58, 26, 57, 38, 44, 49, 57, 60, 58, 72, 50, 84, 16, 84};
+static const ui_neon_path_t neon_p3[] = {
+    {neon_d3_0, 9, false},
+};
+
+static const int8_t neon_d4_0[] = {48, 14, 16, 62, 62, 62};
+static const int8_t neon_d4_1[] = {48, 14, 48, 86};
+static const ui_neon_path_t neon_p4[] = {
+    {neon_d4_0, 3, false},
+    {neon_d4_1, 2, false},
+};
+
+static const int8_t neon_d5_0[] = {58, 14, 22, 14, 18, 45, 45, 45, 58, 57, 56, 74, 42, 85, 16, 85};
+static const ui_neon_path_t neon_p5[] = {
+    {neon_d5_0, 8, false},
+};
+
+static const int8_t neon_d6_0[] = {50, 14, 28, 18, 17, 34, 14, 56, 17, 76, 32, 86, 50, 84, 58, 70, 54, 55, 44, 49, 28, 50, 17, 59};
+static const ui_neon_path_t neon_p6[] = {
+    {neon_d6_0, 12, false},
+};
+
+static const int8_t neon_d7_0[] = {14, 14, 58, 14, 34, 86};
+static const ui_neon_path_t neon_p7[] = {
+    {neon_d7_0, 3, false},
+};
+
+static const int8_t neon_d8_0[] = {54, 28, 51, 36, 44, 41, 35, 43, 26, 41, 19, 36, 16, 28, 19, 21, 25, 15, 35, 13, 44, 15, 51, 20};
+static const int8_t neon_d8_1[] = {56, 69, 53, 78, 46, 85, 35, 88, 25, 85, 17, 78, 14, 69, 17, 60, 24, 53, 35, 50, 46, 53, 53, 59};
+static const ui_neon_path_t neon_p8[] = {
+    {neon_d8_0, 12, true},
+    {neon_d8_1, 12, true},
+};
+
+static const int8_t neon_d9_0[] = {54, 30, 51, 38, 44, 44, 35, 46, 26, 44, 19, 38, 16, 30, 19, 22, 25, 16, 35, 14, 44, 16, 51, 22};
+static const int8_t neon_d9_1[] = {54, 30, 54, 84};
+static const ui_neon_path_t neon_p9[] = {
+    {neon_d9_0, 12, true},
+    {neon_d9_1, 2, false},
+};
+
+static const ui_neon_digit_t UI_NEON_DIGITS[10] = {
+    {neon_p0, 1},
+    {neon_p1, 2},
+    {neon_p2, 1},
+    {neon_p3, 1},
+    {neon_p4, 2},
+    {neon_p5, 1},
+    {neon_p6, 1},
+    {neon_p7, 1},
+    {neon_p8, 2},
+    {neon_p9, 2},
+};
+
+enum {
+    UI_NEON_GHOST,
+    UI_NEON_GLOW,
+    UI_NEON_MID,
+    UI_NEON_CORE,
+};
+
+static int ui_neon_xf(int v, int center, float scale)
+{
+    return center + (int)(((float)(v - center) * scale) + (v >= center ? 0.5f : -0.5f));
+}
+
+static void ui_neon_stroke(ui_canvas_t *c, int x0, int y0, int x1, int y1,
+                           float scale, int center_x, int center_y,
+                           int radius, uint16_t color)
+{
+    const int dx = abs(x1 - x0);
+    const int dy = abs(y1 - y0);
+    const int len = dx > dy ? dx : dy;
+    const int step = radius >= 8 ? radius / 2 : (radius >= 4 ? 2 : 1);
+    int n = len / step;
+    if (n < 1) {
+        n = 1;
+    }
+
+    for (int i = 0; i <= n; i++) {
+        const int px = x0 + (x1 - x0) * i / n;
+        const int py = y0 + (y1 - y0) * i / n;
+        ui_fill_circle(c, ui_neon_xf(px, center_x, scale),
+                       ui_neon_xf(py, center_y, scale), radius, color);
+    }
+}
+
+static void ui_neon_path(ui_canvas_t *c, const ui_neon_path_t *path,
+                         int ox, int oy, float scale,
+                         int center_x, int center_y, int radius, uint16_t color)
+{
+    const int segments = path->closed ? path->count : path->count - 1;
+    for (int i = 0; i < segments; i++) {
+        const int j = (i + 1) % path->count;
+        ui_neon_stroke(c, ox + path->pts[i * 2], oy + path->pts[i * 2 + 1],
+                       ox + path->pts[j * 2], oy + path->pts[j * 2 + 1],
+                       scale, center_x, center_y, radius, color);
+    }
+}
+
+static void ui_neon_digit(ui_canvas_t *c, int ox, int oy, float scale,
+                          int center_x, int center_y, char ch, int pass)
+{
+    int radius;
+    uint16_t color;
+
+    if (pass == UI_NEON_GHOST) {
+        radius = 7;
+        color = UI_COL_NEON_GHOST;
+    } else if (pass == UI_NEON_GLOW) {
+        radius = 13;
+        color = UI_COL_NEON_GLOW;
+    } else if (pass == UI_NEON_MID) {
+        radius = 6;
+        color = UI_COL_NEON_MID;
+    } else {
+        radius = 4;
+        color = UI_COL_FG;
+    }
+
+    const ui_neon_digit_t *digit = &UI_NEON_DIGITS[ch - '0'];
+    for (int i = 0; i < digit->count; i++) {
+        ui_neon_path(c, &digit->paths[i], ox, oy, scale,
+                     center_x, center_y, radius, color);
+    }
+}
+
+static void ui_neon_dot(ui_canvas_t *c, int x, int y, float scale,
+                        int center_x, int center_y, int pass)
+{
+    int radius;
+    uint16_t color;
+    uint8_t alpha;
+
+    if (pass == UI_NEON_GHOST) {
+        radius = 10;
+        color = UI_COL_NEON_GHOST;
+        alpha = 255;
+    } else if (pass == UI_NEON_GLOW) {
+        radius = 18;
+        color = UI_COL_NEON_GLOW;
+        alpha = 255;
+    } else if (pass == UI_NEON_MID) {
+        radius = 8;
+        color = UI_COL_NEON_MID;
+        alpha = 255;
+    } else {
+        radius = 4;
+        color = UI_COL_FG;
+        alpha = 255;
+    }
+
+    const int cx = ui_neon_xf(x, center_x, scale);
+    const int cy = ui_neon_xf(y, center_y, scale);
+    for (int dy = -radius; dy <= radius; dy++) {
+        for (int dx = -radius; dx <= radius; dx++) {
+            if (dx * dx + dy * dy > radius * radius) {
+                continue;
+            }
+            if (alpha == 255) {
+                ui_blend_px(c, cx + dx, cy + dy, __builtin_bswap16(color), 255);
+            } else {
+                ui_blend_px(c, cx + dx, cy + dy, __builtin_bswap16(color), alpha);
+            }
+        }
+    }
+}
+
+static void ui_neon_time_pass(ui_canvas_t *c, int x, int y, float scale,
+                              int center_x, int center_y, int pass)
+{
+    int cursor = x;
+
+    for (const char *p = ui_time_str; *p; p++) {
+        if (*p >= '0' && *p <= '9') {
+            ui_neon_digit(c, cursor, y, scale, center_x, center_y,
+                          *p, pass);
+            cursor += CLOCK_DIGIT_W + CLOCK_GAP;
+        } else if (*p == ':') {
+            ui_neon_dot(c, cursor + CLOCK_COLON_W / 2, y + 32,
+                        scale, center_x, center_y, pass);
+            ui_neon_dot(c, cursor + CLOCK_COLON_W / 2, y + 66,
+                        scale, center_x, center_y, pass);
+            cursor += CLOCK_COLON_W + CLOCK_GAP;
+        }
+    }
+}
+
+static void ui_neon_clock_draw(ui_canvas_t *c, int x, int y, int w, int h)
+{
+    (void)w;
+    (void)h;
+    const int center_x = x + CLOCK_W / 2;
+    const int center_y = y + CLOCK_H / 2;
+
+    ui_neon_time_pass(c, x, y, 1.12f, center_x, center_y, UI_NEON_GHOST);
+    ui_neon_time_pass(c, x, y, 1.0f, center_x, center_y, UI_NEON_GLOW);
+    ui_neon_time_pass(c, x, y, 1.0f, center_x, center_y, UI_NEON_MID);
+    ui_neon_time_pass(c, x, y, 1.0f, center_x, center_y, UI_NEON_CORE);
+}
+
+typedef struct {
+    uint16_t *rgb;
+    uint8_t *alpha;
+    int x0;
+    int y0;
+} ui_neon_sprite_t;
+
+static void ui_neon_spr_blit(ui_neon_sprite_t *s, const slip_glyph_t *g,
+                             int x, int y, uint16_t color, uint8_t alpha_scale)
+{
+    for (int row = 0; row < g->h; row++) {
+        const int gy = y + row;
+        if (gy < s->y0 || gy >= s->y0 + NEON_SPRITE_H) {
+            continue;
+        }
+        for (int col = 0; col < g->w; col++) {
+            const int gx = x + col;
+            if (gx < s->x0 || gx >= s->x0 + NEON_SPRITE_W) {
+                continue;
+            }
+            const uint8_t v = g->mask[(size_t)row * g->w + col];
+            if (v == 0) {
+                continue;
+            }
+            const uint8_t a = (uint8_t)(((uint16_t)v * alpha_scale + 127) / 255);
+            if (a == 0) {
+                continue;
+            }
+            const int lx = gx - s->x0;
+            const int ly = gy - s->y0;
+            const size_t i = (size_t)ly * NEON_SPRITE_W + lx;
+            if (a >= s->alpha[i]) {
+                s->rgb[i] = color;
+                s->alpha[i] = a;
+            }
+        }
+    }
+}
+
+static uint8_t *ui_neon_cache;
+static uint32_t ui_neon_cache_tag;
+static bool ui_neon_cache_valid;
+
+static bool ui_neon_cache_build(uint32_t tag)
+{
+    const size_t pixels = (size_t)NEON_SPRITE_W * NEON_SPRITE_H;
+    if (!ui_neon_cache) {
+        ui_neon_cache = (uint8_t *)heap_caps_malloc(pixels * 3, MALLOC_CAP_SPIRAM);
+        if (!ui_neon_cache) {
+            return false;
+        }
+    }
+
+    ui_neon_sprite_t s = {
+        (uint16_t *)ui_neon_cache,
+        ui_neon_cache + pixels * 2,
+        NEON_SPRITE_X,
+        NEON_SPRITE_Y,
+    };
+    memset(s.alpha, 0, pixels);
+
+    int glyph[5];
+    int pos[5];
+    int count = 0;
+    int cursor = 0;
+
+    for (const char *p = ui_time_str; *p && count < 5; p++) {
+        int idx = -1;
+        if (*p >= '0' && *p <= '9') {
+            idx = *p - '0';
+        } else if (*p == ':') {
+            idx = 10;
+        }
+        if (idx < 0) {
+            continue;
+        }
+        glyph[count] = idx;
+        pos[count] = cursor;
+        count++;
+        cursor += slip_glyphs[idx].advance - 8;
+    }
+
+    if (count == 0) {
+        ui_neon_cache_tag = tag;
+        ui_neon_cache_valid = true;
+        return true;
+    }
+
+    int minx = 10000;
+    int maxx = -10000;
+    for (int i = 0; i < count; i++) {
+        const slip_glyph_t *g = &slip_glyphs[glyph[i]];
+        const int x = pos[i] + g->ofs_x;
+        if (x < minx) minx = x;
+        if (x + g->w > maxx) maxx = x + g->w;
+    }
+    const int start = (UI_W - (maxx - minx)) / 2 - minx;
+    const int baseline = 428;
+
+    const uint16_t ghost = __builtin_bswap16(UI_COL_NEON_GHOST);
+    const uint16_t glow = __builtin_bswap16(UI_COL_NEON_GLOW);
+    const uint16_t mid = __builtin_bswap16(UI_COL_NEON_MID);
+    const uint16_t core = __builtin_bswap16(UI_COL_FG);
+
+    for (int i = 0; i < count; i++) {
+        const slip_glyph_t *g = &slip_glyphs[glyph[i]];
+        ui_neon_spr_blit(&s, g, start + pos[i] + g->ofs_x + 6,
+                         baseline + g->ofs_y + 6, ghost, 80);
+    }
+
+    for (int k = 0; k < 24; k++) {
+        const float a = 6.2831853f * (float)k / 24.0f;
+        const int dx = (int)roundf(cosf(a) * 12.0f);
+        const int dy = (int)roundf(sinf(a) * 12.0f);
+        for (int i = 0; i < count; i++) {
+            const slip_glyph_t *g = &slip_glyphs[glyph[i]];
+            ui_neon_spr_blit(&s, g, start + pos[i] + g->ofs_x + dx,
+                             baseline + g->ofs_y + dy, glow, 140);
+        }
+    }
+
+    for (int k = 0; k < 16; k++) {
+        const float a = 6.2831853f * (float)k / 16.0f;
+        const int dx = (int)roundf(cosf(a) * 5.0f);
+        const int dy = (int)roundf(sinf(a) * 5.0f);
+        for (int i = 0; i < count; i++) {
+            const slip_glyph_t *g = &slip_glyphs[glyph[i]];
+            ui_neon_spr_blit(&s, g, start + pos[i] + g->ofs_x + dx,
+                             baseline + g->ofs_y + dy, mid, 220);
+        }
+    }
+
+    for (int i = 0; i < count; i++) {
+        const slip_glyph_t *g = &slip_glyphs[glyph[i]];
+        ui_neon_spr_blit(&s, g, start + pos[i] + g->ofs_x,
+                         baseline + g->ofs_y, core, 255);
+    }
+
+    ui_neon_cache_tag = tag;
+    ui_neon_cache_valid = true;
+    return true;
+}
+
+[[maybe_unused]] static void ui_neon_cache_update(uint32_t tag)
+{
+    if (ui_neon_cache_valid && ui_neon_cache_tag == tag) {
+        return;
+    }
+    if (ui_neon_cache_build(tag)) {
+        ui_neon_cache_valid = true;
+    }
+}
+
+static void ui_const_line(ui_canvas_t *c, int x0, int y0, int x1, int y1)
+{
+    int dx = abs(x1 - x0);
+    int sx = x0 < x1 ? 1 : -1;
+    int dy = -abs(y1 - y0);
+    int sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    const uint16_t rgb = __builtin_bswap16(UI_COL_CONST_LINE);
+
+    for (;;) {
+        ui_blend_px(c, x0, y0, rgb, 150);
+        if (x0 == x1 && y0 == y1) {
+            break;
+        }
+        const int e2 = 2 * err;
+        if (e2 >= dy) {
+            err += dy;
+            x0 += sx;
+        }
+        if (e2 <= dx) {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+static void ui_const_node(ui_canvas_t *c, int cx, int cy, bool accent)
+{
+    const uint16_t glow = __builtin_bswap16(accent ? UI_COL_CYAN : UI_COL_CONST_GLOW);
+    for (int dy = -5; dy <= 5; dy++) {
+        for (int dx = -5; dx <= 5; dx++) {
+            const int d2 = dx * dx + dy * dy;
+            if (d2 > 25 || d2 == 0) {
+                continue;
+            }
+            const uint8_t alpha = (uint8_t)(70 * (25 - d2) / 25);
+            ui_blend_px(c, cx + dx, cy + dy, glow, alpha);
+        }
+    }
+    ui_fill_circle(c, cx, cy, 2, accent ? UI_COL_CYAN : UI_COL_FG);
+    ui_fill_circle(c, cx, cy, 1, UI_COL_FG);
+}
+
+static void ui_const_digit(ui_canvas_t *c, int ox, int oy, char ch, int digit)
+{
+    const uint8_t *glyph = ui_glyph(ch);
+    bool lit[UI_FONT_W][UI_FONT_H] = {};
+
+    for (int col = 0; col < UI_FONT_W; col++) {
+        for (int row = 0; row < UI_FONT_H; row++) {
+            lit[col][row] = (glyph[col] & (1u << row)) != 0;
+        }
+    }
+
+    for (int col = 0; col < UI_FONT_W; col++) {
+        for (int row = 0; row < UI_FONT_H; row++) {
+            if (!lit[col][row]) {
+                continue;
+            }
+            const int cx = ox + col * CLOCK_CELL + CLOCK_CELL / 2;
+            const int cy = oy + row * CLOCK_CELL + CLOCK_CELL / 2;
+            if (col + 1 < UI_FONT_W && lit[col + 1][row]) {
+                ui_const_line(c, cx, cy,
+                              cx + CLOCK_CELL, cy);
+            }
+            if (row + 1 < UI_FONT_H && lit[col][row + 1]) {
+                ui_const_line(c, cx, cy,
+                              cx, cy + CLOCK_CELL);
+            }
+        }
+    }
+
+    for (int col = 0; col < UI_FONT_W; col++) {
+        for (int row = 0; row < UI_FONT_H; row++) {
+            if (!lit[col][row]) {
+                continue;
+            }
+            const int cx = ox + col * CLOCK_CELL + CLOCK_CELL / 2;
+            const int cy = oy + row * CLOCK_CELL + CLOCK_CELL / 2;
+            const bool accent = ((row * 3 + col + digit * 5) % 9) == 0;
+            ui_const_node(c, cx, cy, accent);
+        }
+    }
+}
+
+static void ui_constellation_draw(ui_canvas_t *c, int x, int y, int w, int h)
+{
+    (void)w;
+    (void)h;
+    int cursor = x;
+    int digit = 0;
+
+    for (const char *p = ui_time_str; *p; p++) {
+        if (*p >= '0' && *p <= '9') {
+            ui_const_digit(c, cursor, y, *p, digit++);
+            cursor += CLOCK_DIGIT_W + CLOCK_GAP;
+        } else if (*p == ':') {
+            ui_const_node(c, cursor + CLOCK_COLON_W / 2,
+                          y + 2 * CLOCK_CELL + CLOCK_CELL / 2, true);
+            ui_const_node(c, cursor + CLOCK_COLON_W / 2,
+                          y + 4 * CLOCK_CELL + CLOCK_CELL / 2, true);
+            cursor += CLOCK_COLON_W + CLOCK_GAP;
+        }
+    }
+}
+
+static uint32_t ui_constellation_tag(void)
+{
+    uint32_t h = 2166136261u;
+    for (const char *p = ui_time_str; *p; p++) {
+        h ^= (uint8_t)*p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+#define UI_GALAXY_STARS 900
+#define UI_GALAXY_CX 205
+#define UI_GALAXY_CY 225
+#define UI_GALAXY_RX 480
+#define UI_GALAXY_RY 260
+#define UI_GALAXY_PERIOD_US 50000u
+
+typedef struct {
+    float r;
+    float angle;
+    float speed;
+    float phase;
+    uint8_t bright;
+    uint8_t size;
+    uint16_t color;
+} ui_galaxy_star_t;
+
+static ui_galaxy_star_t ui_galaxy_stars[UI_GALAXY_STARS];
+static int16_t ui_galaxy_px[UI_GALAXY_STARS];
+static int16_t ui_galaxy_py[UI_GALAXY_STARS];
+static uint8_t ui_galaxy_pa[UI_GALAXY_STARS];
+static uint8_t ui_galaxy_ps[UI_GALAXY_STARS];
+static uint32_t ui_galaxy_pos_tag;
+static bool ui_galaxy_pos_ready;
+static bool ui_galaxy_ready;
+static uint32_t ui_galaxy_seed = 0x51A7C0DEu;
+
+static uint32_t ui_galaxy_rand(void)
+{
+    ui_galaxy_seed = ui_galaxy_seed * 1664525u + 1013904223u;
+    return ui_galaxy_seed;
+}
+
+static inline uint16_t ui_galaxy_rgb(uint8_t r, uint8_t g, uint8_t b)
+{
+    return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
+static const uint16_t UI_GALAXY_COLORS[3] = {
+    ui_galaxy_rgb(150, 18, 18),
+    ui_galaxy_rgb(30, 85, 210),
+    ui_galaxy_rgb(235, 205, 35),
+};
+
+static void ui_galaxy_init(void)
+{
+    if (ui_galaxy_ready) {
+        return;
+    }
+    const int core_count = 100;
+    const int per_arm = (UI_GALAXY_STARS - core_count) / 4;
+    for (int i = 0; i < UI_GALAXY_STARS; i++) {
+        ui_galaxy_star_t *s = &ui_galaxy_stars[i];
+        if (i < core_count) {
+            s->r = 0.03f + (float)(ui_galaxy_rand() % 1000) / 1000.0f * 0.20f;
+            s->angle = (float)(ui_galaxy_rand() % 6283) / 1000.0f;
+            s->bright = (uint8_t)(205 + ui_galaxy_rand() % 50);
+            s->size = (uint8_t)(1 + ui_galaxy_rand() % 3);
+        } else {
+            const int j = i - core_count;
+            const bool field = (j % 11) == 0;
+            if (field) {
+                s->r = 0.18f + (float)(ui_galaxy_rand() % 1000) / 1000.0f * 0.82f;
+                s->angle = (float)(ui_galaxy_rand() % 6283) / 1000.0f;
+                s->bright = (uint8_t)(60 + ui_galaxy_rand() % 70);
+                s->size = (uint8_t)(1 + ui_galaxy_rand() % 2);
+            } else {
+                const int arm = j % 4;
+                const int k = j / 4;
+                float t = (float)(k + 1) / (float)per_arm;
+                s->r = 0.10f + 0.90f * sqrtf(t);
+                s->angle = (float)arm * 1.5707963f +
+                           2.90f * logf(1.0f + s->r * 3.0f) +
+                           ((float)(ui_galaxy_rand() % 1000) / 1000.0f - 0.5f) * 0.24f;
+                s->bright = (uint8_t)(110 + ui_galaxy_rand() % 120 +
+                                      (s->r < 0.35f ? 20 : 0));
+                s->size = ((ui_galaxy_rand() % 100) < 8)
+                              ? (uint8_t)(4 + ui_galaxy_rand() % 7)
+                              : (uint8_t)(1 + ui_galaxy_rand() % 3);
+            }
+        }
+        s->speed = 0.035f + 0.16f / (0.25f + s->r);
+        s->phase = (float)(ui_galaxy_rand() % 6283) / 1000.0f;
+        s->color = ((ui_galaxy_rand() % 100) < 10)
+                       ? UI_GALAXY_COLORS[ui_galaxy_rand() % 3]
+                       : 0xFFFF;
+    }
+    ui_galaxy_ready = true;
+}
+
+static void ui_galaxy_update_positions(void)
+{
+    const uint32_t tag = ui_anim_us / UI_GALAXY_PERIOD_US;
+    if (ui_galaxy_pos_ready && tag == ui_galaxy_pos_tag) {
+        return;
+    }
+    ui_galaxy_pos_tag = tag;
+    const float t = (float)tag * ((float)UI_GALAXY_PERIOD_US / 1000000.0f);
+    for (int i = 0; i < UI_GALAXY_STARS; i++) {
+        const ui_galaxy_star_t *s = &ui_galaxy_stars[i];
+        const float a = s->angle + s->speed * t;
+        ui_galaxy_px[i] = (int16_t)(UI_GALAXY_CX +
+                                    (int)(cosf(a) * s->r * UI_GALAXY_RX));
+        ui_galaxy_py[i] = (int16_t)(UI_GALAXY_CY +
+                                    (int)(sinf(a) * s->r * UI_GALAXY_RY));
+        const float tw = 0.86f + 0.14f * sinf(t * 1.7f + s->phase);
+        ui_galaxy_pa[i] = (uint8_t)(s->bright * tw);
+        ui_galaxy_ps[i] = s->size;
+    }
+    ui_galaxy_pos_ready = true;
+}
+
+static void ui_galaxy_draw(ui_canvas_t *c)
+{
+    for (int i = 0; i < UI_GALAXY_STARS; i++) {
+        const int x = ui_galaxy_px[i];
+        const int y = ui_galaxy_py[i];
+        const int r = ui_galaxy_ps[i] - 1;
+        if (x < c->x0 - r || x > c->x1 + r ||
+            y < c->y0 - r || y > c->y1 + r) {
+            continue;
+        }
+        const int alpha = ui_galaxy_pa[i];
+        const uint16_t color = ui_galaxy_stars[i].color;
+        if (r <= 2) {
+            for (int dy = -r; dy <= r; dy++) {
+                for (int dx = -r; dx <= r; dx++) {
+                    const int d = abs(dx) + abs(dy);
+                    if (d <= r) {
+                        const uint8_t a = (d == 0) ? (uint8_t)alpha
+                                                  : (uint8_t)(alpha / (2 + d));
+                        ui_blend_px(c, x + dx, y + dy, color, a);
+                    }
+                }
+            }
+        } else {
+            for (int d = 0; d <= r; d++) {
+                const uint8_t a = (uint8_t)(alpha / (1 + d / 2));
+                ui_blend_px(c, x + d, y, color, a);
+                ui_blend_px(c, x - d, y, color, a);
+                ui_blend_px(c, x, y + d, color, a);
+                ui_blend_px(c, x, y - d, color, a);
+            }
+        }
+    }
+}
+
+static uint16_t ui_battery_bar_color(int pct)
+{
+    if (pct >= 100) {
+        return UI_COL_BLUE;
+    }
+    if (pct >= 60) {
+        return UI_COL_BATT_GREEN;
+    }
+    if (pct >= 20) {
+        return UI_COL_BATT_YELLOW;
+    }
+    return UI_COL_BATT_RED;
+}
+
+static int ui_battery_anim_pct(int pct)
+{
+    if (!ui_battery_charging || pct >= 100) {
+        return pct;
+    }
+    const uint32_t period = 3333333u;
+    const uint32_t elapsed = ui_anim_us - ui_battery_anim_start_us;
+    const float phase = 0.5f - 0.5f * cosf(6.2831853f *
+                                             (float)(elapsed % period) / (float)period);
+    return pct + (int)((float)(100 - pct) * phase + 0.5f);
+}
+
 static void ui_watch_layout(void)
 {
     if (ui_watch_face == UI_WATCH_FACE_DIGITS) {
@@ -2035,22 +3478,43 @@ static void ui_watch_layout(void)
     ui_watch_item_count = 0;
     unitem_rect(ui_watch_items, &ui_watch_item_count, 0, 0, UI_W, UI_H, UI_COL_BG);
 
-    const int tw = ui_text_width(ui_time_str, 10);
-    unitem_text(ui_watch_items, &ui_watch_item_count,
-                (UI_W - tw) / 2, 150, 10, UI_COL_FG, ui_time_str);
+    const uint32_t gtag = (ui_anim_us / UI_GALAXY_PERIOD_US) * UI_GALAXY_PERIOD_US;
+    unitem_galaxy(ui_watch_items, &ui_watch_item_count,
+                  0, 0, UI_W, UI_H, gtag);
+
+#if UI_CLOCK_STYLE == UI_CLOCK_STYLE_NEON
+    const uint32_t clock_tag = ui_constellation_tag();
+    ui_neon_cache_update(clock_tag);
+    if (ui_neon_cache_valid) {
+        unitem *it = unitem_image(ui_watch_items, &ui_watch_item_count,
+                                  NEON_SPRITE_X, NEON_SPRITE_Y,
+                                  NEON_SPRITE_W, NEON_SPRITE_H,
+                                  ui_neon_cache, NEON_SPRITE_W * 2, 1);
+        if (it) {
+            it->tag = clock_tag;
+            unitem_commit(it);
+        }
+    } else {
+        unitem_neon_clock(ui_watch_items, &ui_watch_item_count,
+                          (UI_W - CLOCK_W) / 2, CLOCK_Y, CLOCK_W, CLOCK_H,
+                          clock_tag);
+    }
+#else
+    unitem_constellation(ui_watch_items, &ui_watch_item_count,
+                         (UI_W - CLOCK_W) / 2, CLOCK_Y, CLOCK_W, CLOCK_H,
+                         ui_constellation_tag());
+#endif
 
     const int dw = ui_text_width(ui_date_str, 3);
     unitem_text(ui_watch_items, &ui_watch_item_count,
-                (UI_W - dw) / 2, 260, 3, UI_COL_DIM, ui_date_str);
+                (UI_W - dw) / 2, 450, 3, UI_COL_DIM, ui_date_str);
 
-    const int sw = ui_text_width(ui_sec_str, 4);
-    unitem_text(ui_watch_items, &ui_watch_item_count,
-                (UI_W - sw) / 2, 320, 4, ui_accent, ui_sec_str);
-
+    const int pct = ui_battery_pct < 0 ? 0 : (ui_battery_pct > 100 ? 100 : ui_battery_pct);
+    const int shown_pct = ui_battery_anim_pct(pct);
+    const int min_w = UI_W / 4;
+    const int bat_w = min_w + (UI_W - min_w) * shown_pct / 100;
     unitem_rect(ui_watch_items, &ui_watch_item_count,
-                20, 464, UI_W - 40, 2, UI_COL_DIM);
-    unitem_circle(ui_watch_items, &ui_watch_item_count,
-                  ui_dot_x, 465, 7, ui_accent);
+                0, UI_BATT_BAR_Y, bat_w, UI_BATT_BAR_H, ui_battery_bar_color(pct));
 }
 
 static void ui_draw_watch(ui_canvas_t *c)
@@ -2061,20 +3525,17 @@ static void ui_draw_watch(ui_canvas_t *c)
 
 static void ui_watch_mark_dynamic(void)
 {
-    ui_mark_damage(0, 0, UI_W - 1, 39);
-    ui_mark_damage(0, 140, UI_W - 1, 230);
-    ui_mark_damage(0, 250, UI_W - 1, 295);
-    ui_mark_damage(0, 310, UI_W - 1, 360);
-    ui_mark_damage(0, 455, UI_W - 1, 480);
+    ui_mark_damage(0, 0, UI_W - 1, 240);
+    ui_mark_damage(0, 350, UI_W - 1, 480);
 }
 
 static void ui_tile_rect(int i, int *x, int *y, int *w, int *h)
 {
     const int col = i % 2;
     const int row = i / 2;
-    *w = 180;
-    *h = 92;
-    *x = 20 + col * 195;
+    *w = UI_LAUNCH_CARD_W;
+    *h = UI_LAUNCH_CARD_H;
+    *x = UI_LAUNCH_MARGIN_X + col * (UI_LAUNCH_CARD_W + UI_LAUNCH_GAP_X);
     *y = UI_LAUNCH_TOP + row * UI_LAUNCH_ROW_H - (int)(ui_scroll_y + 0.5f);
 }
 
@@ -2090,13 +3551,13 @@ static void ui_launcher_layout(void)
         unitem_rect(ui_launcher_items, &ui_launcher_item_count,
                     x, y, w, h, UI_COL_BAR);
         unitem_rect(ui_launcher_items, &ui_launcher_item_count,
-                    x, y, w, 3, UI_APP_COLORS[i]);
+                    x, y, w, 3, UI_APPS[i].color);
         unitem_circle(ui_launcher_items, &ui_launcher_item_count,
-                      x + 32, y + h / 2, 18, UI_APP_COLORS[i]);
+                      x + 36, y + h / 2, 24, UI_APPS[i].color);
         unitem_text(ui_launcher_items, &ui_launcher_item_count,
-                    x + 64, y + 18, 3, UI_COL_FG, UI_APP_LABELS[i]);
+                    x + 70, y + 44, 4, UI_COL_FG, UI_APPS[i].label);
         unitem_text(ui_launcher_items, &ui_launcher_item_count,
-                    x + 64, y + 56, 2, UI_COL_DIM, "OPEN");
+                    x + 70, y + 112, 2, UI_COL_DIM, "OPEN");
     }
 }
 
@@ -2114,10 +3575,28 @@ static void ui_draw_launcher(ui_canvas_t *c)
     ui_draw_status_bar(c);
 }
 
-static void ui_scroll_layout(void);
-static void ui_pong_layout(void);
+static void ui_refresh_app_layout(void)
+{
+    const ui_app_t *app = ui_app_at(ui_app_index);
+    ui_app_item_count = 0;
+    ui_app_ctx.index = ui_app_index;
+    ui_app_ctx.now_us = ui_now_us();
+    ui_app_ctx.scroll_y = ui_scroll_y;
+    ui_app_ctx.width = UI_W;
+    ui_app_ctx.height = UI_H;
+    ui_app_ctx.font_h = UI_FONT_H;
+    ui_app_ctx.theme = &UI_THEME;
+    ui_app_ctx.ui = &ui_app_builder;
+    ui_app_ctx.app = app;
+    ui_app_builder.begin();
+    if (app && app->layout) {
+        app->layout(&ui_app_ctx);
+    }
+    ui_app_draw_items = ui_app_items;
+    ui_app_draw_count = ui_app_item_count;
+}
 
-static void ui_layout_current(void)
+static const unitem *ui_build_current(int *count_out)
 {
     const unitem *items = NULL;
     int count = 0;
@@ -2130,141 +3609,30 @@ static void ui_layout_current(void)
         ui_watch_layout();
         items = ui_watch_items;
         count = ui_watch_item_count;
-    } else if (ui_screen == UI_SCREEN_APP && ui_app_index == 0) {
-        ui_scroll_layout();
-        items = ui_scroll_items;
-        count = ui_scroll_item_count;
-    } else if (ui_screen == UI_SCREEN_APP && ui_app_index == 1) {
-        ui_pong_layout();
-        items = ui_pong_items;
-        count = ui_pong_item_count;
+    } else if (ui_screen == UI_SCREEN_APP) {
+        ui_refresh_app_layout();
+        items = ui_app_draw_items;
+        count = ui_app_draw_count;
     }
 
+    ui_galaxy_update_positions();
+    *count_out = count;
+    return items;
+}
+
+static void ui_layout_current(void)
+{
+    int count = 0;
+    const unitem *items = ui_build_current(&count);
     ui_item_diff(items, count);
-}
-
-static void ui_scroll_layout(void)
-{
-    ui_scroll_item_count = 0;
-    unitem_rect(ui_scroll_items, &ui_scroll_item_count,
-                0, 0, UI_W, UI_H, UI_COL_BG);
-
-    const int scroll = (int)(ui_scroll_y + 0.5f);
-    for (int i = 0; i < UI_SCROLL_ROWS; i++) {
-        const int y = UI_SCROLL_TOP + i * UI_SCROLL_ROW_H - scroll;
-        const int x = 16;
-        const int w = UI_W - 44;
-        const int h = UI_SCROLL_ROW_H - 8;
-        const uint16_t col = UI_APP_COLORS[i % UI_APP_COUNT];
-        unitem_rect(ui_scroll_items, &ui_scroll_item_count,
-                    x, y + 4, w, h, UI_COL_BAR);
-        unitem_rect(ui_scroll_items, &ui_scroll_item_count,
-                    x, y + 4, 5, h, col);
-        snprintf(ui_scroll_row_text[i], sizeof(ui_scroll_row_text[i]), "ROW %02d", i + 1);
-        unitem_text(ui_scroll_items, &ui_scroll_item_count,
-                    x + 18, y + 12, 3, UI_COL_FG, ui_scroll_row_text[i]);
-        unitem_text(ui_scroll_items, &ui_scroll_item_count,
-                    x + 18, y + 36, 2, UI_COL_DIM, "SWIPE / FLING");
-    }
-
-    const int max = (int)ui_scroll_max();
-    if (max > 0) {
-        const int track_x = UI_W - 10;
-        const int track_y = UI_SCROLL_TOP;
-        const int track_h = UI_H - UI_SCROLL_TOP - 4;
-        const int thumb_h = track_h * (UI_H - UI_SCROLL_TOP) / UI_SCROLL_CONTENT_H;
-        const int thumb_y = track_y + (track_h - thumb_h) * (int)(ui_scroll_y * 100.0f) / (max * 100);
-        unitem_rect(ui_scroll_items, &ui_scroll_item_count,
-                    track_x, track_y, 4, track_h, UI_COL_DIM);
-        unitem_rect(ui_scroll_items, &ui_scroll_item_count,
-                    track_x, thumb_y, 4, thumb_h < 12 ? 12 : thumb_h, UI_COL_CYAN);
-    }
-}
-
-static void ui_draw_scroll(ui_canvas_t *c)
-{
-    ui_canvas_t body = *c;
-    if (body.y0 < UI_SCROLL_TOP) {
-        body.y0 = UI_SCROLL_TOP;
-    }
-    unitem_draw(&ui_scroll_items[0], c);
-    for (int i = 1; i < ui_scroll_item_count; i++) {
-        unitem_draw(&ui_scroll_items[i], &body);
-    }
-    ui_draw_status_bar(c);
-}
-
-static void ui_pong_layout(void)
-{
-    ui_pong_item_count = 0;
-    unitem_rect(ui_pong_items, &ui_pong_item_count,
-                0, 0, UI_W, UI_H, UI_COL_FG);
-
-    const int scroll = (int)(ui_scroll_y + 0.5f);
-    for (int i = 0; i < UI_PONG_ROWS; i++) {
-        const int y = UI_PONG_TOP + i * UI_PONG_ROW_H - scroll;
-        const int h = UI_PONG_ROW_H - 8;
-        unitem_rect(ui_pong_items, &ui_pong_item_count,
-                    20, y + 4, UI_W - 40, h, UI_COL_BAR);
-        unitem_rect(ui_pong_items, &ui_pong_item_count,
-                    20, y + 4, 5, h, UI_APP_COLORS[1]);
-        snprintf(ui_pong_row_text[i], sizeof(ui_pong_row_text[i]), "PONG ROW %02d", i + 1);
-        unitem_text(ui_pong_items, &ui_pong_item_count,
-                    40, y + 16, 3, UI_COL_FG, ui_pong_row_text[i]);
-        unitem_text(ui_pong_items, &ui_pong_item_count,
-                    40, y + 40, 2, UI_COL_DIM, "SCROLL TEST");
-    }
-
-    const int max = (int)ui_scroll_max();
-    if (max > 0) {
-        const int track_x = UI_W - 6;
-        const int track_y = UI_PONG_TOP;
-        const int track_h = UI_H - UI_PONG_TOP - 4;
-        const int thumb_h = track_h * (UI_H - UI_PONG_TOP) / UI_PONG_CONTENT_H;
-        const int thumb_y = track_y + (track_h - thumb_h) * (int)(ui_scroll_y * 100.0f) / (max * 100);
-        unitem_rect(ui_pong_items, &ui_pong_item_count,
-                    track_x, track_y, 4, track_h, UI_COL_DIM);
-        unitem_rect(ui_pong_items, &ui_pong_item_count,
-                    track_x, thumb_y, 4, thumb_h < 12 ? 12 : thumb_h, UI_COL_CYAN);
-    }
-}
-
-static void ui_draw_pong(ui_canvas_t *c)
-{
-    ui_canvas_t body = *c;
-    if (body.y0 < UI_PONG_TOP) {
-        body.y0 = UI_PONG_TOP;
-    }
-    unitem_draw(&ui_pong_items[0], c);
-    for (int i = 1; i < ui_pong_item_count; i++) {
-        unitem_draw(&ui_pong_items[i], &body);
-    }
-    ui_draw_status_bar(c);
 }
 
 static void ui_draw_app(ui_canvas_t *c)
 {
-    const int index = (ui_app_index >= 0 && ui_app_index < UI_APP_COUNT) ? ui_app_index : 0;
-    if (index == 0) {
-        ui_draw_scroll(c);
-        return;
+    if (ui_app_draw_items && ui_app_draw_count > 0) {
+        unitem_draw_all(ui_app_draw_items, ui_app_draw_count, c);
     }
-    if (index == 1) {
-        ui_draw_pong(c);
-        return;
-    }
-
-    ui_fill_rect(c, 0, 0, UI_W, UI_H, UI_COL_BG);
     ui_draw_status_bar(c);
-
-    const char *title = UI_APP_TITLES[index];
-    const int tw = ui_text_width(title, 5);
-    ui_draw_text(c, (UI_W - tw) / 2, 150, 5, UI_COL_FG, title);
-
-    ui_fill_circle(c, UI_W / 2, 270, 50, UI_APP_COLORS[index]);
-
-    const int bw = ui_text_width("TAP TO BACK", 3);
-    ui_draw_text(c, (UI_W - bw) / 2, 380, 3, UI_COL_DIM, "TAP TO BACK");
 }
 
 static void ui_draw_current(ui_canvas_t *c)
@@ -2299,7 +3667,6 @@ static void ui_helper_task(void *arg)
 
 static void ui_draw_split(uint16_t *buf, int buf_x0, int x0, int x1, int y0, int y1, int stride)
 {
-    ui_layout_current();
     const int width = x1 - x0 + 1;
     if (ui_half_go && width >= 160) {
         const int mid = x0 + width / 2;
@@ -2312,6 +3679,14 @@ static void ui_draw_split(uint16_t *buf, int buf_x0, int x0, int x1, int y0, int
         ui_canvas_t all = {buf, buf_x0, x0, x1, y0, y1, stride};
         ui_draw_current(&all);
     }
+}
+
+static void ui_draw_snapshot_split(uint16_t *buf, int buf_x0, int x0, int x1,
+                                   int y0, int y1, int stride)
+{
+    int count = 0;
+    ui_build_current(&count);
+    ui_draw_split(buf, buf_x0, x0, x1, y0, y1, stride);
 }
 
 static bool ui_face_start(int from_face)
@@ -2328,11 +3703,11 @@ static bool ui_face_start(int from_face)
 
     ui_watch_face = from_face;
     memset(ui_back_snap, 0, bytes);
-    ui_draw_split(ui_back_snap, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
+    ui_draw_snapshot_split(ui_back_snap, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
 
     ui_watch_face = to_face;
     memset(ui_back_prev, 0, bytes);
-    ui_draw_split(ui_back_prev, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
+    ui_draw_snapshot_split(ui_back_prev, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
 
     ui_watch_face = saved_face;
     ui_face_from = from_face;
@@ -2442,7 +3817,7 @@ static void ui_back_start(bool vertical)
         memcpy(ui_back_snap, cur, bytes);
     } else {
         memset(ui_back_snap, 0, bytes);
-        ui_draw_split(ui_back_snap, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
+        ui_draw_snapshot_split(ui_back_snap, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
     }
 
     if (ui_back_prev) {
@@ -2452,7 +3827,7 @@ static void ui_back_start(bool vertical)
             ui_screen = UI_SCREEN_WATCH;
             ui_app_index = 0;
             memset(ui_back_prev, 0, bytes);
-            ui_draw_split(ui_back_prev, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
+            ui_draw_snapshot_split(ui_back_prev, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
             ui_screen = saved_screen;
             ui_app_index = saved_app;
         } else if (saved_screen == UI_SCREEN_APP && ui_cache_ready[0]) {
@@ -2462,7 +3837,7 @@ static void ui_back_start(bool vertical)
                                                       : UI_SCREEN_WATCH;
             ui_app_index = 0;
             memset(ui_back_prev, 0, bytes);
-            ui_draw_split(ui_back_prev, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
+            ui_draw_snapshot_split(ui_back_prev, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
             ui_screen = saved_screen;
             ui_app_index = saved_app;
         }
@@ -2491,10 +3866,17 @@ static void ui_handle_tap(int x, int y)
         return;
     }
     if (ui_screen == UI_SCREEN_APP) {
-        if (ui_app_index == 0) {
+        const ui_app_t *app = ui_app_at(ui_app_index);
+        if (!app) {
             return;
         }
-        ui_set_screen(UI_SCREEN_LAUNCHER, 0);
+        const uint16_t id = ui_hit_test(ui_app_draw_items, ui_app_draw_count, x, y);
+        if (app->on_tap && app->on_tap(&ui_app_ctx, id, x, y)) {
+            return;
+        }
+        if (app->flags & UI_APP_FLAG_TAP_BACK) {
+            ui_set_screen(UI_SCREEN_LAUNCHER, 0);
+        }
     }
 }
 
@@ -2631,10 +4013,11 @@ static void ui_frame_task(void *arg)
     ui_stats_t st = {};
     st.last_ms = ui_now_ms();
     for (;;) {
+        ui_boot_poll();
         ui_update_time();
         ui_touch_poll();
         if (ui_battery_update(false)) {
-            for (int i = 0; i < UI_CACHE_COUNT; i++) {
+            for (int i = 0; i < UI_CACHE_MAX; i++) {
                 if (ui_cache_ready[i]) {
                     ui_cache_update_top(ui_cache[i]);
                 }
@@ -2644,15 +4027,8 @@ static void ui_frame_task(void *arg)
 #if CONFIG_UNI_FRAME_BENCH
         ui_bench_step();
 #endif
-        if (ui_screen == UI_SCREEN_LAUNCHER ||
-            (ui_screen == UI_SCREEN_APP && ui_app_index <= 1)) {
+        if (ui_screen == UI_SCREEN_LAUNCHER || ui_current_app_has(UI_APP_FLAG_SCROLL)) {
             ui_scroll_tick();
-        }
-
-        ui_layout_current();
-        if (ui_screen == UI_SCREEN_WATCH &&
-            ui_watch_face == UI_WATCH_FACE_DIGITS && !ui_face_active) {
-            ui_mark_all();
         }
 
         if (ui_face_active) {
@@ -2726,6 +4102,12 @@ static void ui_frame_task(void *arg)
             uni_display_v2_wait_idle();
             plan_te = uni_display_v2_te_count() + 1;
             continue;
+        }
+
+        ui_layout_current();
+        if (ui_screen == UI_SCREEN_WATCH &&
+            ui_watch_face == UI_WATCH_FACE_DIGITS && !ui_face_active) {
+            ui_mark_all();
         }
 
         if (ui_full_redraw && ui_full_canvas) {
@@ -2824,23 +4206,13 @@ static void ui_frame_task(void *arg)
         const uint32_t te_rise = uni_display_v2_te_rise();
 
         if (watch_anim) {
-            const uint32_t show_us = te_rise + period; /* behind: shown on the next pass */
+            const uint32_t show_us = te_rise + period;
             int32_t dt = (int32_t)(show_us - ui_last_show_us);
             if (dt <= 0 || dt > 100000) {
                 dt = (int32_t)period;
             }
             ui_last_show_us = show_us;
             ui_anim_us += (uint32_t)dt;
-
-            const int travel = UI_W - 44;
-            const uint32_t p = (ui_anim_us * 180u / 1000000u) % (uint32_t)(2 * travel);
-            const int x = (p < (uint32_t)travel) ? (int)p : (2 * travel - (int)p);
-            const int new_x = 22 + x;
-            const int old_x = ui_dot_x;
-            ui_dot_x = new_x;
-            const int mx0 = (old_x < new_x ? old_x : new_x) - 10;
-            const int mx1 = (old_x > new_x ? old_x : new_x) + 10;
-            ui_mark_damage(mx0, 457, mx1, 473);
         }
 
         int16_t x0s[UI_NBANDS];
@@ -2903,6 +4275,8 @@ static void ui_frame_task(void *arg)
 
 bool uni_ui_begin(void)
 {
+    ui_font_count_probe = uni_font_brookesia_count();
+    ui_state_init();
     setenv("TZ", "MSK-3", 1);
     tzset();
 
@@ -2923,6 +4297,7 @@ bool uni_ui_begin(void)
 
     ui_i2c_init();
     ui_touch_init();
+    ui_boot_init();
     ui_battery_init();
     if (!ui_rtc_init()) {
         ui_set_demo_time();
@@ -2936,7 +4311,7 @@ bool uni_ui_begin(void)
     ui_last_interaction_ms = ui_now_ms();
     ui_last_show_us = 0;
     ui_anim_us = 0;
-    ui_dot_x = 22;
+    ui_galaxy_init();
     ui_clear_damage();
 
     ui_full_canvas = NULL;
@@ -2962,9 +4337,12 @@ bool uni_ui_begin(void)
         ESP_LOGW(UNI_UI_TAG, "back-swipe previous allocation failed");
     }
 
-    for (int i = 0; i < UI_CACHE_COUNT; i++) {
-        if (i == 1) {
-            continue;
+    for (int i = 0; i < UI_CACHE_MAX; i++) {
+        if (i > 0) {
+            const ui_app_t *app = ui_app_at(i - 1);
+            if (!app || !(app->flags & UI_APP_FLAG_CACHE)) {
+                continue;
+            }
         }
         ui_cache[i] = (uint16_t *)heap_caps_malloc((size_t)UI_W * UI_H * 2, MALLOC_CAP_SPIRAM);
         if (!ui_cache[i]) {
@@ -2976,8 +4354,8 @@ bool uni_ui_begin(void)
 
     xTaskCreatePinnedToCore(ui_helper_task, "uni_helper", 4096, NULL, 10, NULL, 0);
 
-    for (int i = 0; i < UI_CACHE_COUNT; i++) {
-        if (i == 1 || !ui_cache[i]) {
+    for (int i = 0; i < UI_CACHE_MAX; i++) {
+        if (!ui_cache[i]) {
             continue;
         }
         memset(ui_cache[i], 0, (size_t)UI_W * UI_H * 2);
@@ -2988,12 +4366,14 @@ bool uni_ui_begin(void)
             ui_screen = UI_SCREEN_APP;
             ui_app_index = i - 1;
         }
-        ui_draw_split(ui_cache[i], 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
+        ui_draw_snapshot_split(ui_cache[i], 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
         ui_cache_ready[i] = true;
     }
     ui_screen = UI_SCREEN_WATCH;
     ui_app_index = 0;
+    ui_state_load();
     ui_full_source = NULL;
+    ui_mark_all();
 
     xTaskCreatePinnedToCore(ui_frame_task, "uni_ui", 6144, NULL, 8, NULL, 1);
     ESP_LOGI(UNI_UI_TAG, "Uni UI shell started");
