@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sdkconfig.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -9,7 +11,7 @@ extern "C" {
 
 #define UNI_DISPLAY_RAW_WIDTH       410
 #define UNI_DISPLAY_RAW_HEIGHT      502
-#define UNI_DISPLAY_RAW_BAND_ROWS   32
+#define UNI_DISPLAY_RAW_BAND_ROWS   CONFIG_UNI_DISPLAY_BAND_ROWS
 
 typedef void (*uni_display_raw_damage_cb_t)(int y0, int y1);
 

@@ -387,7 +387,6 @@ bool uni_display_raw_begin(uint32_t bus_hz, int buffers, uint8_t brightness)
     if (buffers > RAW_MAX_BUFS) {
         buffers = RAW_MAX_BUFS;
     }
-    s_nbufs = buffers;
 
     gpio_config_t cs = {};
     cs.pin_bit_mask = 1ULL << RAW_PIN_CS;
@@ -418,14 +417,33 @@ bool uni_display_raw_begin(uint32_t bus_hz, int buffers, uint8_t brightness)
         return false;
     }
 
-    for (int i = 0; i < s_nbufs; i++) {
-        s_bufs[i] = (uint16_t *)heap_caps_aligned_alloc(
-            16, RAW_MAX_PX * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-        if (s_bufs[i] == NULL) {
-            ESP_LOGE(RAW_TAG, "no DMA memory");
-            return false;
+    s_nbufs = 0;
+    for (int want = buffers; want >= 2; want--) {
+        int allocated = 0;
+        for (; allocated < want; allocated++) {
+            s_bufs[allocated] = (uint16_t *)heap_caps_aligned_alloc(
+                16, RAW_MAX_PX * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+            if (s_bufs[allocated] == NULL) {
+                break;
+            }
+            memset(s_bufs[allocated], 0, RAW_MAX_PX * 2);
         }
-        memset(s_bufs[i], 0, RAW_MAX_PX * 2);
+        if (allocated == want) {
+            s_nbufs = want;
+            break;
+        }
+        for (int i = 0; i < allocated; i++) {
+            heap_caps_free(s_bufs[i]);
+            s_bufs[i] = NULL;
+        }
+        if (want > 2) {
+            ESP_LOGW(RAW_TAG, "only %d DMA buffers fit, retrying with %d",
+                     allocated, want - 1);
+        }
+    }
+    if (s_nbufs == 0) {
+        ESP_LOGE(RAW_TAG, "no DMA memory");
+        return false;
     }
 
     raw_panel_init();

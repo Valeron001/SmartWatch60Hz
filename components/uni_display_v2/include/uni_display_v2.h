@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sdkconfig.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -9,7 +11,7 @@ extern "C" {
 
 #define UNI_DISPLAY_V2_WIDTH       410
 #define UNI_DISPLAY_V2_HEIGHT      502
-#define UNI_DISPLAY_V2_BAND_ROWS   32
+#define UNI_DISPLAY_V2_BAND_ROWS   CONFIG_UNI_DISPLAY_BAND_ROWS
 
 bool uni_display_v2_begin(uint32_t bus_hz, int buffers, uint8_t brightness);
 

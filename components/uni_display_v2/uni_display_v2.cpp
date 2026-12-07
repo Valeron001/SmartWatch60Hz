@@ -168,15 +168,39 @@ bool uni_display_v2_begin(uint32_t bus_hz, int buffers, uint8_t brightness)
     ESP_ERROR_CHECK(esp_lcd_panel_init(uni_v2_panel));
     ESP_ERROR_CHECK(esp_lcd_panel_set_gap(uni_v2_panel, 22, 0));
 
-    uni_v2_nbufs = buffers < 2 ? 2 : (buffers > UNI_V2_MAX_BUFS ? UNI_V2_MAX_BUFS : buffers);
-    for (int i = 0; i < uni_v2_nbufs; i++) {
-        uni_v2_bufs[i] = (uint16_t *)heap_caps_aligned_alloc(16, UNI_V2_BAND_BYTES,
-                                                             MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-        if (!uni_v2_bufs[i]) {
-            ESP_LOGE(UNI_V2_TAG, "no internal DMA memory for band buffers");
-            return false;
+    if (buffers < 2) {
+        buffers = 2;
+    }
+    if (buffers > UNI_V2_MAX_BUFS) {
+        buffers = UNI_V2_MAX_BUFS;
+    }
+    uni_v2_nbufs = 0;
+    for (int want = buffers; want >= 2; want--) {
+        int allocated = 0;
+        for (; allocated < want; allocated++) {
+            uni_v2_bufs[allocated] = (uint16_t *)heap_caps_aligned_alloc(
+                16, UNI_V2_BAND_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+            if (!uni_v2_bufs[allocated]) {
+                break;
+            }
+            memset(uni_v2_bufs[allocated], 0, UNI_V2_BAND_BYTES);
         }
-        memset(uni_v2_bufs[i], 0, UNI_V2_BAND_BYTES);
+        if (allocated == want) {
+            uni_v2_nbufs = want;
+            break;
+        }
+        for (int i = 0; i < allocated; i++) {
+            heap_caps_free(uni_v2_bufs[i]);
+            uni_v2_bufs[i] = NULL;
+        }
+        if (want > 2) {
+            ESP_LOGW(UNI_V2_TAG, "only %d DMA buffers fit, retrying with %d",
+                     allocated, want - 1);
+        }
+    }
+    if (uni_v2_nbufs == 0) {
+        ESP_LOGE(UNI_V2_TAG, "no internal DMA memory for band buffers");
+        return false;
     }
     uni_v2_next_buf = 0;
     uni_v2_last_buf = NULL;

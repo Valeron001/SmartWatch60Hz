@@ -8,4 +8,14 @@ menu "Uni UI"
         bool "Run automated frame bench at boot"
         default n
 
+    config UNI_DISPLAY_BAND_ROWS
+        int "Display band rows"
+        range 8 64
+        default 32
+
+    config UNI_DISPLAY_DMA_BUFFERS
+        int "Raw QSPI DMA buffers"
+        range 2 4
+        default 3
+
 endmenu

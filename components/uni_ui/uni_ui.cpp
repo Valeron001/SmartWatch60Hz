@@ -4671,7 +4671,7 @@ bool uni_ui_begin(void)
 #if CONFIG_UNI_DISPLAY_RAW
     uni_display_v2_set_damage_cb(ui_display_damage_cb);
 #endif
-    if (!uni_display_v2_begin(80000000, 3, 180)) {
+    if (!uni_display_v2_begin(80000000, CONFIG_UNI_DISPLAY_DMA_BUFFERS, 180)) {
         ESP_LOGE(UNI_UI_TAG, "display v2 init failed");
         return false;
     }
