@@ -355,3 +355,11 @@ esp_err_t uni_imu_read_gyro(float *gx, float *gy, float *gz)
     *gz = raw_z;
     return ESP_OK;
 }
+
+esp_err_t uni_imu_read_accel(float *ax, float *ay, float *az)
+{
+    if (!ax || !ay || !az || !s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return qmi8658_read_accel(&s_dev, ax, ay, az);
+}

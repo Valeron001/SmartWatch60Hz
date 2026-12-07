@@ -17,6 +17,7 @@ bool uni_imu_is_ready(void);
 bool uni_imu_calibrate(void);
 bool uni_imu_is_calibrated(void);
 esp_err_t uni_imu_read_gyro(float *gx, float *gy, float *gz);
+esp_err_t uni_imu_read_accel(float *ax, float *ay, float *az);
 
 #ifdef __cplusplus
 }

@@ -2640,7 +2640,12 @@ static bool ui_touch_take(uni_touch_sample_t *out)
 static bool ui_app_back_swipe(const ui_app_t *app, int x, int y)
 {
     if (!app || !ui_app_touch_capture || ui_screen == UI_SCREEN_WATCH ||
-        ui_app_touch_id != 0 || !ui_back_snap || !ui_back_prev) {
+        !ui_back_snap || !ui_back_prev) {
+        return false;
+    }
+    const bool priority =
+        app->back_priority && app->back_priority(&ui_app_ctx);
+    if (ui_app_touch_id != 0 && !priority) {
         return false;
     }
     const int dx = x - ui_app_touch_start_x;
@@ -2669,8 +2674,10 @@ static bool ui_app_back_swipe(const ui_app_t *app, int x, int y)
     ui_gesture_dragging = true;
     ui_gesture_axis = 1;
     ui_edge_zone = UI_EDGE_NONE;
-    ui_back_start(false);
-    ui_back_dx = dx;
+    if (!priority) {
+        ui_back_start(false);
+        ui_back_dx = dx;
+    }
     return true;
 }
 
@@ -4052,7 +4059,11 @@ static void ui_layout_current(void)
 {
     int count = 0;
     const unitem *items = ui_build_current(&count);
-    ui_item_diff(items, count);
+    const ui_app_t *app = ui_screen == UI_SCREEN_APP
+                              ? ui_app_at(ui_app_index) : nullptr;
+    if (!app || !(app->flags & UI_APP_FLAG_SCENE_ONLY)) {
+        ui_item_diff(items, count);
+    }
 }
 
 static void ui_draw_app(ui_canvas_t *c)
@@ -4308,7 +4319,7 @@ static void ui_handle_tap(int x, int y)
             return;
         }
         if (app->flags & UI_APP_FLAG_TAP_BACK) {
-            ui_set_screen(UI_SCREEN_LAUNCHER, 0);
+            ui_go_back();
         }
     }
 }
@@ -4316,6 +4327,11 @@ static void ui_handle_tap(int x, int y)
 static void ui_go_back(void)
 {
     if (ui_screen == UI_SCREEN_APP) {
+        const ui_app_t *app = ui_app_at(ui_app_index);
+        if (app && app->on_back && app->on_back(&ui_app_ctx)) {
+            ui_mark_all();
+            return;
+        }
         ui_set_screen(UI_SCREEN_LAUNCHER, 0);
     } else if (ui_screen == UI_SCREEN_LAUNCHER) {
         ui_set_screen(UI_SCREEN_WATCH, 0);

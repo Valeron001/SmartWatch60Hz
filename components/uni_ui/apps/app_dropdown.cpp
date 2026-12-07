@@ -88,6 +88,22 @@ bool ui_dropdown_app_tap(ui_app_ctx_t *ctx, uint16_t id, int x, int y)
     return scene.dispatch_tap(x, y);
 }
 
+bool ui_dropdown_app_back(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    if (dropdown.is_open()) {
+        dropdown.close();
+        return true;
+    }
+    return false;
+}
+
+bool ui_dropdown_app_back_priority(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    return dropdown.is_open();
+}
+
 bool ui_dropdown_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
                            int x, int y, int dx, int dy)
 {

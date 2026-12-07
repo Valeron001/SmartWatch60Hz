@@ -139,6 +139,22 @@ void ui_layout_app_enter(ui_app_ctx_t *ctx)
     build();
 }
 
+bool ui_layout_app_back(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    if (overlay.visible()) {
+        overlay.hide();
+        return true;
+    }
+    return false;
+}
+
+bool ui_layout_app_back_priority(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    return overlay.visible();
+}
+
 void ui_layout_app_layout(ui_app_ctx_t *ctx)
 {
     UiBuilder &ui = *ctx->ui;

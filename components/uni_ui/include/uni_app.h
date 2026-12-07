@@ -9,6 +9,7 @@
 #define UI_APP_FLAG_SCROLL 0x01u
 #define UI_APP_FLAG_TAP_BACK 0x02u
 #define UI_APP_FLAG_CACHE 0x04u
+#define UI_APP_FLAG_SCENE_ONLY 0x08u
 
 constexpr uint16_t ui_color_be(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -117,6 +118,8 @@ struct ui_app {
     float (*scroll_max)(ui_app_ctx_t *ctx);
     bool (*on_touch)(ui_app_ctx_t *ctx, int phase, uint16_t id,
                      int x, int y, int dx, int dy);
+    bool (*on_back)(ui_app_ctx_t *ctx) = nullptr;
+    bool (*back_priority)(ui_app_ctx_t *ctx) = nullptr;
 };
 
 class UiBuilder {

@@ -936,6 +936,23 @@ bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
     return handled;
 }
 
+bool ui_settings_app_back(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    if (tz_scene_built && tz_dropdown.is_open()) {
+        tz_dropdown.close();
+        uni_app_request_redraw();
+        return true;
+    }
+    return false;
+}
+
+bool ui_settings_app_back_priority(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    return tz_scene_built && tz_dropdown.is_open();
+}
+
 bool ui_settings_app_swipe(ui_app_ctx_t *ctx, uint16_t id, int dx, int dy)
 {
     (void)ctx;
