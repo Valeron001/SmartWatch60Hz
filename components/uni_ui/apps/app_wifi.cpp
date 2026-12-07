@@ -5,9 +5,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
+
 namespace {
 
 constexpr int SCREEN_W = 410;
+constexpr int SCREEN_H = 502;
 constexpr int SCAN_ROWS = 4;
 constexpr int KEY_MAX = 33;
 constexpr int KEY_W = 52;
@@ -79,6 +82,30 @@ int shown_ota_arc = -1;
 bool ota_boot_success;
 int ota_layout_mode = -1;
 uint16_t ota_shown_color;
+uint16_t *ota_back_underlay;
+
+void free_ota_underlay(void)
+{
+    if (ota_back_underlay) {
+        heap_caps_free(ota_back_underlay);
+        ota_back_underlay = nullptr;
+    }
+}
+
+bool capture_ota_underlay_from_current(void)
+{
+    if (!scene) {
+        return false;
+    }
+    if (!ota_back_underlay) {
+        ota_back_underlay = (uint16_t *)heap_caps_malloc(
+            (size_t)SCREEN_W * SCREEN_H * 2, MALLOC_CAP_SPIRAM);
+    }
+    if (!ota_back_underlay) {
+        return false;
+    }
+    return uni_ui_snapshot_scene(scene, ota_back_underlay, SCREEN_W);
+}
 
 void set_text_if_changed(uni_scene::Node node, char *cache, size_t cache_size,
                          const char *text)
@@ -285,6 +312,7 @@ void set_mode(Mode next)
                                      uni_scene::EventCode code, int,
                                      int, int) {
             if (code == uni_scene::EventCode::Pressed) {
+                capture_ota_underlay_from_current();
                 uni_wifi_start_ota();
                 pending_target = Mode::OTA;
                 pending_mode = true;
@@ -712,12 +740,21 @@ void ui_wifi_app_enter(ui_app_ctx_t *ctx)
     uni_wifi_init();
     creds_present = uni_wifi_has_credentials();
     ota_boot_success = uni_wifi_consume_ota_success();
-    mode = ota_boot_success ? Mode::OTA : Mode::MAIN;
     kbd_mode = KbdMode::LOWER;
     pending_mode = false;
     password[0] = '\0';
     scan_count = 0;
-    set_mode(mode);
+    free_ota_underlay();
+    if (ota_boot_success) {
+        mode = Mode::MAIN;
+        set_mode(Mode::MAIN);
+        capture_ota_underlay_from_current();
+        mode = Mode::OTA;
+        set_mode(Mode::OTA);
+    } else {
+        mode = Mode::MAIN;
+        set_mode(Mode::MAIN);
+    }
     uni_app_request_redraw();
 }
 
@@ -727,9 +764,16 @@ bool ui_wifi_app_back_priority(ui_app_ctx_t *ctx)
     return mode == Mode::OTA;
 }
 
+const uint16_t *ui_wifi_app_back_underlay(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    return mode == Mode::OTA ? ota_back_underlay : nullptr;
+}
+
 void ui_wifi_app_exit(ui_app_ctx_t *ctx)
 {
     (void)ctx;
+    free_ota_underlay();
     destroy_scene();
     uni_wifi_stop();
 }
@@ -740,6 +784,7 @@ bool ui_wifi_app_back(ui_app_ctx_t *ctx)
     if (uni_wifi_is_busy()) return true;
     if (mode == Mode::OTA) {
         ota_boot_success = false;
+        free_ota_underlay();
         set_mode(Mode::MAIN);
         uni_app_request_redraw();
         return true;

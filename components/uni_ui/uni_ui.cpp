@@ -13,6 +13,7 @@
 
 #include "uni_ui.h"
 #include "uni_app.h"
+#include "uni_scene.h"
 #include "uni_settings.h"
 #include "uni_audio.h"
 #include "uni_imu.h"
@@ -1310,6 +1311,28 @@ static void unitem_draw_all(const unitem *items, int count, ui_canvas_t *c)
     for (int i = 0; i < count; i++) {
         unitem_draw(&items[i], c);
     }
+}
+
+bool uni_ui_snapshot_scene(uni_scene::Scene *scene, uint16_t *dst, int stride)
+{
+    if (!scene || !dst || stride < UI_W) {
+        return false;
+    }
+    unitem *items = (unitem *)heap_caps_malloc(
+        sizeof(unitem) * UNITEM_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!items) {
+        return false;
+    }
+    int count = 0;
+    UiBuilder builder(items, &count);
+    builder.begin();
+    builder.screen(UI_COL_BG);
+    scene->emit(builder);
+    memset(dst, 0, (size_t)stride * UI_H * 2);
+    ui_canvas_t canvas = {dst, 0, 0, UI_W - 1, 0, UI_H - 1, stride};
+    unitem_draw_all(items, count, &canvas);
+    heap_caps_free(items);
+    return true;
 }
 
 static uint16_t ui_hit_test(const unitem *items, int count, int x, int y)
@@ -4292,6 +4315,14 @@ static void ui_back_start(bool vertical)
         ui_draw_snapshot_split(ui_back_snap, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
     }
 
+    const uint16_t *app_underlay = nullptr;
+    if (!vertical && ui_screen == UI_SCREEN_APP) {
+        const ui_app_t *app = ui_app_at(ui_app_index);
+        if (app && app->back_underlay) {
+            app_underlay = app->back_underlay(&ui_app_ctx);
+        }
+    }
+
     if (ui_back_prev) {
         const int saved_screen = ui_screen;
         const int saved_app = ui_app_index;
@@ -4302,6 +4333,8 @@ static void ui_back_start(bool vertical)
             ui_draw_snapshot_split(ui_back_prev, 0, 0, UI_W - 1, 0, UI_H - 1, UI_W);
             ui_screen = saved_screen;
             ui_app_index = saved_app;
+        } else if (app_underlay) {
+            memcpy(ui_back_prev, app_underlay, bytes);
         } else if (saved_screen == UI_SCREEN_APP && ui_cache_ready[0]) {
             memcpy(ui_back_prev, ui_cache[0], bytes);
         } else {

@@ -30,6 +30,7 @@ constexpr uint16_t UI_COLOR_YELLOW = ui_color_be(250, 215, 90);
 constexpr uint16_t UI_COLOR_PINK = ui_color_be(255, 120, 180);
 
 class UiBuilder;
+namespace uni_scene { class Scene; }
 
 typedef struct {
     int width;
@@ -120,6 +121,7 @@ struct ui_app {
                      int x, int y, int dx, int dy);
     bool (*on_back)(ui_app_ctx_t *ctx) = nullptr;
     bool (*back_priority)(ui_app_ctx_t *ctx) = nullptr;
+    const uint16_t *(*back_underlay)(ui_app_ctx_t *ctx) = nullptr;
 };
 
 class UiBuilder {
@@ -162,5 +164,6 @@ extern const int UI_APP_COUNT;
 
 void uni_app_request_redraw(void);
 void uni_app_request_damage(int x0, int y0, int x1, int y1);
+bool uni_ui_snapshot_scene(uni_scene::Scene *scene, uint16_t *dst, int stride);
 
 void ui_scroll_app_enter(ui_app_ctx_t *ctx);

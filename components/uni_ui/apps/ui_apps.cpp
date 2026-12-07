@@ -27,6 +27,7 @@ void ui_wifi_app_exit(ui_app_ctx_t *ctx);
 void ui_wifi_app_layout(ui_app_ctx_t *ctx);
 bool ui_wifi_app_back(ui_app_ctx_t *ctx);
 bool ui_wifi_app_back_priority(ui_app_ctx_t *ctx);
+const uint16_t *ui_wifi_app_back_underlay(ui_app_ctx_t *ctx);
 bool ui_wifi_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
                        int x, int y, int dx, int dy);
 
@@ -97,7 +98,7 @@ const ui_app_t UI_APPS[] = {
     {"wifi", "WIFI", "WI-FI OTA", UI_COLOR_YELLOW, UI_APP_FLAG_BACK_ANIM,
      ui_wifi_app_enter, ui_wifi_app_exit, ui_wifi_app_layout, nullptr,
      nullptr, nullptr, ui_wifi_app_touch, ui_wifi_app_back,
-     ui_wifi_app_back_priority},
+     ui_wifi_app_back_priority, ui_wifi_app_back_underlay},
     {"pay", "PAY", "PAY TICKET", UI_COLOR_PINK, UI_APP_FLAG_CACHE,
      nullptr, nullptr, ui_generic_app_layout, nullptr, nullptr, nullptr, nullptr},
 };

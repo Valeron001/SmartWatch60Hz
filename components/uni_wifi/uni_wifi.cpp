@@ -30,6 +30,7 @@ constexpr const char *KEY_SSID = "wifi_ssid";
 constexpr const char *KEY_PASSWORD = "wifi_pass";
 constexpr const char *KEY_OTA_URL = "ota_url";
 constexpr const char *KEY_OTA_SUCCESS = "ota_success";
+constexpr const char *KEY_OTA_SERVER_VERSION = "ota_server_version";
 constexpr const char *DEFAULT_OTA_URL =
     "https://otattcounter.ru/smartWatch_60hz.bin";
 constexpr const char *DEFAULT_OTA_PATH = "/smartWatch_60hz.bin";
@@ -143,6 +144,7 @@ void clear_ota_success(void)
         return;
     }
     nvs_erase_key(handle, KEY_OTA_SUCCESS);
+    nvs_erase_key(handle, KEY_OTA_SERVER_VERSION);
     nvs_commit(handle);
     nvs_close(handle);
 }
@@ -154,6 +156,10 @@ void save_ota_success(void)
         return;
     }
     nvs_set_u8(handle, KEY_OTA_SUCCESS, 1);
+    lock();
+    const char *server_version = s_ota_remote_version;
+    unlock();
+    nvs_set_str(handle, KEY_OTA_SERVER_VERSION, server_version);
     nvs_commit(handle);
     nvs_close(handle);
 }
@@ -874,14 +880,20 @@ void uni_wifi_get_ota_versions(char *current, size_t current_len,
                                char *remote, size_t remote_len)
 {
     const esp_app_desc_t *app = esp_app_get_description();
+    char stored_remote[32] = {};
     lock();
+    snprintf(stored_remote, sizeof(stored_remote), "%s", s_ota_remote_version);
+    unlock();
+    if (stored_remote[0] == '\0') {
+        read_nvs_string(KEY_OTA_SERVER_VERSION, stored_remote,
+                        sizeof(stored_remote));
+    }
     if (current && current_len) {
         snprintf(current, current_len, "%s", app ? app->version : "");
     }
     if (remote && remote_len) {
-        snprintf(remote, remote_len, "%s", s_ota_remote_version);
+        snprintf(remote, remote_len, "%s", stored_remote);
     }
-    unlock();
 }
 
 bool uni_wifi_is_busy(void)

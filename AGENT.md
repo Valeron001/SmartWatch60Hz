@@ -453,8 +453,13 @@ Wi-Fi OTA:
   TLS/OTA-вызовы из UI task;
 - при `NO_UPDATE`/`ERROR` ARC и проценты скрываются, показывается сообщение
   с текущей/серверной версией;
-- после успешного OTA backend пишет `settings/ota_success`, UI при загрузке
-  открывает приложение `WIFI OTA`, app потребляет флаг и показывает успех;
+- после успешного OTA backend пишет `settings/ota_success` и
+  `settings/ota_server_version`, UI при загрузке открывает приложение
+  `WIFI OTA`, app потребляет флаг и показывает успех;
+- для back-анимации app может вернуть готовый PSRAM-снимок целевого экрана
+  через `back_underlay`; UI копирует его в `ui_back_prev`.
+  Это применимо к приложениям с отдельными экранами; SET с длинным pager
+  не меняется;
 - перед записью OTA сравниваются `remote.version` из
   `esp_https_ota_get_img_desc()` и `esp_app_get_description()->version`;
   образ прошивается только если remote **строго новее**; иначе abort и
