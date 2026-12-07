@@ -1,0 +1,59 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    char ssid[33];
+    int8_t rssi;
+} uni_wifi_ap_t;
+
+typedef enum {
+    UNI_WIFI_IDLE = 0,
+    UNI_WIFI_SCANNING,
+    UNI_WIFI_SCAN_DONE,
+    UNI_WIFI_CONNECTING,
+    UNI_WIFI_CONNECTED,
+    UNI_WIFI_OTA_RUNNING,
+    UNI_WIFI_OTA_SUCCESS,
+    UNI_WIFI_OTA_NO_UPDATE,
+    UNI_WIFI_ERROR,
+} uni_wifi_state_t;
+
+typedef struct {
+    int percent;
+    int bytes_read;
+    int bytes_total;
+} uni_wifi_ota_progress_t;
+
+esp_err_t uni_wifi_init(void);
+
+bool uni_wifi_has_credentials(void);
+void uni_wifi_get_ssid(char *out, size_t len);
+void uni_wifi_get_status(uni_wifi_state_t *state, char *ssid, size_t ssid_len,
+                         char *ip, size_t ip_len);
+uni_wifi_state_t uni_wifi_get_state(void);
+const char *uni_wifi_state_text(uni_wifi_state_t state);
+
+esp_err_t uni_wifi_connect(void);
+esp_err_t uni_wifi_connect_ap(const char *ssid, const char *password);
+esp_err_t uni_wifi_scan_start(void);
+int uni_wifi_scan_copy(uni_wifi_ap_t *out, int max);
+esp_err_t uni_wifi_start_ota(void);
+void uni_wifi_get_ota_progress(uni_wifi_ota_progress_t *out);
+void uni_wifi_get_ota_versions(char *current, size_t current_len,
+                               char *remote, size_t remote_len);
+bool uni_wifi_has_ota_success(void);
+bool uni_wifi_consume_ota_success(void);
+void uni_wifi_stop(void);
+bool uni_wifi_is_busy(void);
+
+#ifdef __cplusplus
+}
+#endif

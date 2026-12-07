@@ -7,9 +7,9 @@
 #define UI_APP_MAX 16
 
 #define UI_APP_FLAG_SCROLL 0x01u
-#define UI_APP_FLAG_TAP_BACK 0x02u
 #define UI_APP_FLAG_CACHE 0x04u
 #define UI_APP_FLAG_SCENE_ONLY 0x08u
+#define UI_APP_FLAG_BACK_ANIM 0x10u
 
 constexpr uint16_t ui_color_be(uint8_t r, uint8_t g, uint8_t b)
 {

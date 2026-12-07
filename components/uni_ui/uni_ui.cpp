@@ -16,6 +16,7 @@
 #include "uni_settings.h"
 #include "uni_audio.h"
 #include "uni_imu.h"
+#include "uni_wifi.h"
 #include "uni_font.h"
 #include "brookesia_fonts.h"
 #include "segments.h"
@@ -2343,18 +2344,18 @@ static void ui_state_save(void)
 static void ui_state_load(void)
 {
     nvs_handle_t h;
-    if (nvs_open("uni_ui", NVS_READONLY, &h) != ESP_OK) {
-        return;
-    }
     uint8_t screen = (uint8_t)ui_screen;
     uint8_t face = (uint8_t)ui_watch_face;
     uint8_t bright = (uint8_t)ui_brightness_percent;
     uint8_t volume = (uint8_t)ui_volume_percent;
-    nvs_get_u8(h, "screen", &screen);
-    nvs_get_u8(h, "face", &face);
-    nvs_get_u8(h, "bright", &bright);
-    nvs_get_u8(h, "volume", &volume);
-    nvs_close(h);
+
+    if (nvs_open("uni_ui", NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, "screen", &screen);
+        nvs_get_u8(h, "face", &face);
+        nvs_get_u8(h, "bright", &bright);
+        nvs_get_u8(h, "volume", &volume);
+        nvs_close(h);
+    }
 
     if (bright >= 5 && bright <= 100) {
         ui_brightness_percent = bright;
@@ -2379,6 +2380,16 @@ static void ui_state_load(void)
     } else {
         ui_screen = UI_SCREEN_WATCH;
         ui_app_index = 0;
+    }
+
+    if (uni_wifi_has_ota_success()) {
+        for (int i = 0; i < UI_APP_COUNT; i++) {
+            if (strcmp(UI_APPS[i].id, "wifi") == 0) {
+                ESP_LOGI(UNI_UI_TAG, "OTA success: opening WIFI OTA app");
+                ui_set_screen(UI_SCREEN_APP, i);
+                return;
+            }
+        }
     }
     ESP_LOGI(UNI_UI_TAG, "restore screen %d face %d", ui_screen, ui_watch_face);
 }
@@ -2674,7 +2685,9 @@ static bool ui_app_back_swipe(const ui_app_t *app, int x, int y)
     ui_gesture_dragging = true;
     ui_gesture_axis = 1;
     ui_edge_zone = UI_EDGE_NONE;
-    if (!priority) {
+    const bool animate_back = !priority ||
+                              (app->flags & UI_APP_FLAG_BACK_ANIM);
+    if (animate_back) {
         ui_back_start(false);
         ui_back_dx = dx;
     }
@@ -3747,7 +3760,7 @@ typedef struct {
     uint16_t color;
 } ui_galaxy_star_t;
 
-static ui_galaxy_star_t ui_galaxy_stars[UI_GALAXY_STARS];
+static ui_galaxy_star_t *ui_galaxy_stars;
 static int16_t ui_galaxy_px[UI_GALAXY_STARS];
 static int16_t ui_galaxy_py[UI_GALAXY_STARS];
 static uint8_t ui_galaxy_pa[UI_GALAXY_STARS];
@@ -3778,6 +3791,15 @@ static void ui_galaxy_init(void)
 {
     if (ui_galaxy_ready) {
         return;
+    }
+    if (!ui_galaxy_stars) {
+        ui_galaxy_stars = (ui_galaxy_star_t *)heap_caps_malloc(
+            sizeof(ui_galaxy_star_t) * UI_GALAXY_STARS,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!ui_galaxy_stars) {
+            ESP_LOGW(UNI_UI_TAG, "galaxy: no PSRAM");
+            return;
+        }
     }
     const int core_count = 100;
     const int per_arm = (UI_GALAXY_STARS - core_count) / 4;
@@ -3822,6 +3844,9 @@ static void ui_galaxy_init(void)
 
 static void ui_galaxy_update_positions(void)
 {
+    if (!ui_galaxy_stars) {
+        return;
+    }
     const uint32_t tag = ui_anim_us / UI_GALAXY_PERIOD_US;
     if (ui_galaxy_pos_ready && tag == ui_galaxy_pos_tag) {
         return;
@@ -3844,6 +3869,9 @@ static void ui_galaxy_update_positions(void)
 
 static void ui_galaxy_draw(ui_canvas_t *c)
 {
+    if (!ui_galaxy_stars) {
+        return;
+    }
     for (int i = 0; i < UI_GALAXY_STARS; i++) {
         const int x = ui_galaxy_px[i];
         const int y = ui_galaxy_py[i];
@@ -4318,9 +4346,7 @@ static void ui_handle_tap(int x, int y)
         if (app->on_tap && app->on_tap(&ui_app_ctx, id, x, y)) {
             return;
         }
-        if (app->flags & UI_APP_FLAG_TAP_BACK) {
-            ui_go_back();
-        }
+        /* Tap exits are intentionally disabled; apps use back-swipe/on_back. */
     }
 }
 

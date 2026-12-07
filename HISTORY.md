@@ -179,7 +179,23 @@
     открыт;
   - чистые Scene-приложения (`UI_APP_FLAG_SCENE_ONLY`) больше не гоняют
     unitem-diff, а используют только Scene damage; SET и ручной UI сохраняют
-    diff как fallback.
+    diff как fallback;
+  - выход по tap удалён для всех приложений; остаются back-свайп и
+    приложенческий `on_back`.
+
+### Wi-Fi OTA
+
+- Добавлен `components/uni_wifi`: Wi-Fi STA, connect/deinit, HTTPS OTA.
+- Используются NVS-ключи Brookesia: `settings/wifi_ssid`, `settings/wifi_pass`,
+  `settings/ota_url`.
+- Если `ota_url` не задан, используется
+  `https://otattcounter.ru/smartWatch_60hz.bin`.
+- Wi-Fi и OTA выполняются в отдельных задачах Core 1, UI не блокируется.
+- После успешного OTA образ помечается валидным и выполняется reboot.
+- Приложение `WIFI OTA`: статус, IP, SSID, CONNECT и UPDATE FIRMWARE.
+- Ориентация осей QMI8658 исправлена и записана в `AGENT.md`.
+- Для освобождения DRAM массив звёзд галактики перенесён в PSRAM; после
+  добавления Wi-Fi дисплей использует fallback на 2 DMA-буфера.
 
 ## Исправленные проблемы
 
@@ -254,21 +270,23 @@ PONG прошёл путь от проверки вложенных скругл
   наклоном. Текущий маппинг: screen X = -ay, screen Y = ax; Z не
   используется. Для шара очищаются full-width band'ы старой и новой позиции
   (не вся поверхность): узкий dirty-rect оставлял рваные следы.
+- Wi-Fi OTA: `components/uni_wifi`, HTTPS OTA по NVS `settings/ota_url`,
+  credentials из `settings/wifi_ssid` и `settings/wifi_pass`.
 - Добавлены все шрифты Brookesia: Maison Neue Book 8–48, Montserrat 8–44,
   игровые 80/100/140; всего 45 наборов, 43 новых.
 - OTA-схема как в Brookesia: `otadata` + `ota_0`/`ota_1` по `0x7F0000`.
 - NVS 24 КБ, образ ~2.0 МБ помещается в каждый OTA-слот.
 - Сборка и прошивка через COM14 работают; при смене порта обновлять команду.
 - Созданы `AGENT.md`, `FONTS.md`, `UI_RULES.md`, `HISTORY.md`.
-- Последний коммит: `62cf1c9` — touch arbitration и layout scheduling.
-- В рабочем дереве: back priority для dropdown/modal, Scene-only damage,
-  обновлённый шаблон приложения и `IMU BALL` без шлейфа (ещё не закоммичены).
+- Последний коммит: `af14b20` — IMU BALL и app-level back priorities;
+  `874cf4f` — обновление истории.
+- В рабочем дереве: Wi-Fi OTA (`components/uni_wifi` и приложение WIFI OTA),
+  fallback DMA на 2 буфера и звёзды галактики в PSRAM (ещё не закоммичены).
 
 ## Открытые задачи
 
 - Проверить и закоммитить полностраничный back-свайп и touch-cancel.
 - BLE-уведомления: GATT-сервис, парсер сообщений, badge/overlay на watch face.
-- Wi-Fi OTA: подключение к сети и установка прошивки поверх OTA-разделов.
 - Light sleep/AOD: энергопотребление и пробуждение по таймеру/POWER/IMU.
 - Аудио/микрофон: ES7210, уровень сигнала и звуковая обратная связь.
 - Почистить тестовые приложения и названия.

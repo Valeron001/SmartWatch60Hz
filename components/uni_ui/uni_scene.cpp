@@ -1576,6 +1576,7 @@ void Scene::emit_node(int index, UiBuilder &ui)
         break;
     case Kind::Label: {
         const uni_font_t *font = n.font ? n.font : &uni_font_cyr24;
+        ui.push_clip(x + bw, y + bw, x + w - bw - 1, y + h - bw - 1);
         if (n.text_wrap) {
             const int first = wrap_count_;
             const int count = wrap_label_text(n, ui);
@@ -1603,6 +1604,7 @@ void Scene::emit_node(int index, UiBuilder &ui)
             const int ty = y + (h - font->line_height) / 2;
             ui.font(font, tx, ty, n.text_color, n.text);
         }
+        ui.pop_clip();
         break;
     }
     case Kind::Button: {
@@ -1627,7 +1629,9 @@ void Scene::emit_node(int index, UiBuilder &ui)
         const int tw = ui.font_width(font, n.text);
         const int tx = x + (w - tw) / 2;
         const int ty = y + (h - font->line_height) / 2;
+        ui.push_clip(x + bw, y + bw, x + w - bw - 1, y + h - bw - 1);
         ui.font(font, tx, ty, n.text_color, n.text);
+        ui.pop_clip();
         break;
     }
     }
@@ -1701,27 +1705,40 @@ void Scene::emit(UiBuilder &ui)
         layout_node(0);
         layout_dirty_ = false;
     }
+    const int scene_w = nodes_[0].global_w > 0 ? nodes_[0].global_w : 410;
     for (int i = 0; i < MAX_NODES; i++) {
         NodeData &n = nodes_[i];
         if (!n.used) {
             continue;
         }
+        const bool text_node = (Kind)n.kind == Kind::Label ||
+                               (Kind)n.kind == Kind::Button;
         const bool now_visible = is_effectively_visible(i);
         const bool bounds_changed =
             !n.prev_valid || n.prev_x != n.global_x || n.prev_y != n.global_y ||
             n.prev_w != n.global_w || n.prev_h != n.global_h;
         if (n.prev_valid && n.prev_effective_visible &&
             (!now_visible || bounds_changed)) {
-            uni_app_request_damage(n.prev_x, n.prev_y,
-                                   n.prev_x + n.prev_w - 1,
-                                   n.prev_y + n.prev_h - 1);
+            if (text_node) {
+                uni_app_request_damage(0, n.prev_y, scene_w - 1,
+                                       n.prev_y + n.prev_h - 1);
+            } else {
+                uni_app_request_damage(n.prev_x, n.prev_y,
+                                       n.prev_x + n.prev_w - 1,
+                                       n.prev_y + n.prev_h - 1);
+            }
         }
         if (now_visible &&
             (!n.prev_valid || !n.prev_effective_visible || bounds_changed ||
              n.damage_dirty)) {
-            uni_app_request_damage(n.global_x, n.global_y,
-                                   n.global_x + n.global_w - 1,
-                                   n.global_y + n.global_h - 1);
+            if (text_node) {
+                uni_app_request_damage(0, n.global_y, scene_w - 1,
+                                       n.global_y + n.global_h - 1);
+            } else {
+                uni_app_request_damage(n.global_x, n.global_y,
+                                       n.global_x + n.global_w - 1,
+                                       n.global_y + n.global_h - 1);
+            }
         }
         n.prev_x = n.global_x;
         n.prev_y = n.global_y;

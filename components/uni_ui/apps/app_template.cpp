@@ -5,7 +5,7 @@
  * 2. Add it to CMakeLists.txt.
  * 3. Add one entry to apps/ui_apps.cpp:
  *
- *    {"name", "NM", "APP NAME", UI_COLOR_BLUE, UI_APP_FLAG_TAP_BACK,
+ *    {"name", "NM", "APP NAME", UI_COLOR_BLUE, 0,
  *     ui_template_app_enter, ui_template_app_exit, ui_template_app_layout,
  *     nullptr, nullptr, nullptr, ui_template_app_touch,
  *     ui_template_app_back, ui_template_app_back_priority},

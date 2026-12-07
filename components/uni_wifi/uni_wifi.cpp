@@ -1,0 +1,893 @@
+#include "uni_wifi.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_event.h"
+#include "esp_http_client.h"
+#include "esp_https_ota.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_ota_ops.h"
+#include "esp_wifi.h"
+#include "esp_app_desc.h"
+#include "esp_crt_bundle.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+
+namespace {
+
+constexpr const char *TAG = "UNI_WIFI";
+constexpr const char *NVS_NAMESPACE = "settings";
+constexpr const char *KEY_SSID = "wifi_ssid";
+constexpr const char *KEY_PASSWORD = "wifi_pass";
+constexpr const char *KEY_OTA_URL = "ota_url";
+constexpr const char *KEY_OTA_SUCCESS = "ota_success";
+constexpr const char *DEFAULT_OTA_URL =
+    "https://otattcounter.ru/smartWatch_60hz.bin";
+constexpr const char *DEFAULT_OTA_PATH = "/smartWatch_60hz.bin";
+constexpr int WIFI_MAX_RETRY = 5;
+constexpr int WIFI_SCAN_MAX_AP = 16;
+
+constexpr EventBits_t WIFI_CONNECTED_BIT = BIT0;
+constexpr EventBits_t WIFI_FAIL_BIT = BIT1;
+
+SemaphoreHandle_t s_lock;
+EventGroupHandle_t s_events;
+esp_netif_t *s_netif;
+esp_event_handler_instance_t s_wifi_handler;
+esp_event_handler_instance_t s_ip_handler;
+bool s_handlers_registered;
+bool s_wifi_started;
+bool s_deiniting;
+bool s_busy;
+int s_retry;
+uni_wifi_state_t s_state = UNI_WIFI_IDLE;
+char s_ssid[33];
+char s_ip[16];
+uni_wifi_ap_t s_scan[WIFI_SCAN_MAX_AP];
+int s_scan_count;
+uni_wifi_ota_progress_t s_ota_progress;
+char s_ota_remote_version[32];
+
+void lock(void)
+{
+    if (s_lock) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+    }
+}
+
+void unlock(void)
+{
+    if (s_lock) {
+        xSemaphoreGive(s_lock);
+    }
+}
+
+void set_state(uni_wifi_state_t state)
+{
+    lock();
+    s_state = state;
+    unlock();
+}
+
+void set_ota_progress(int read, int total)
+{
+    if (read < 0) read = 0;
+    if (total < 0) total = 0;
+    int percent = total > 0 ? (int)((int64_t)read * 100 / total) : 0;
+    if (percent > 100) percent = 100;
+    lock();
+    s_ota_progress.percent = percent;
+    s_ota_progress.bytes_read = read;
+    s_ota_progress.bytes_total = total;
+    unlock();
+}
+
+void reset_ota_progress(void)
+{
+    lock();
+    s_ota_progress = {};
+    s_ota_remote_version[0] = '\0';
+    unlock();
+}
+
+void read_nvs_string(const char *key, char *out, size_t len)
+{
+    if (!out || len == 0) {
+        return;
+    }
+    out[0] = '\0';
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
+        return;
+    }
+    size_t size = len;
+    if (nvs_get_str(handle, key, out, &size) != ESP_OK) {
+        out[0] = '\0';
+    }
+    nvs_close(handle);
+}
+
+bool load_credentials(char *ssid, size_t ssid_len, char *password,
+                      size_t password_len)
+{
+    read_nvs_string(KEY_SSID, ssid, ssid_len);
+    read_nvs_string(KEY_PASSWORD, password, password_len);
+    return ssid[0] != '\0';
+}
+
+void save_credentials(const char *ssid, const char *password)
+{
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    nvs_set_str(handle, KEY_SSID, ssid ? ssid : "");
+    nvs_set_str(handle, KEY_PASSWORD, password ? password : "");
+    nvs_commit(handle);
+    nvs_close(handle);
+}
+
+void clear_ota_success(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    nvs_erase_key(handle, KEY_OTA_SUCCESS);
+    nvs_commit(handle);
+    nvs_close(handle);
+}
+
+void save_ota_success(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    nvs_set_u8(handle, KEY_OTA_SUCCESS, 1);
+    nvs_commit(handle);
+    nvs_close(handle);
+}
+
+bool read_ota_success(bool erase)
+{
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE, erase ? NVS_READWRITE : NVS_READONLY,
+                 &handle) != ESP_OK) {
+        return false;
+    }
+    uint8_t value = 0;
+    const bool found = nvs_get_u8(handle, KEY_OTA_SUCCESS, &value) == ESP_OK &&
+                       value != 0;
+    if (found && erase) {
+        nvs_erase_key(handle, KEY_OTA_SUCCESS);
+        nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return found;
+}
+
+void load_ota_url(char *out, size_t len)
+{
+    read_nvs_string(KEY_OTA_URL, out, len);
+    if (out[0] == '\0') {
+        snprintf(out, len, "%s", DEFAULT_OTA_URL);
+        return;
+    }
+    const char *scheme = strstr(out, "://");
+    if (scheme && strchr(scheme + 3, '/') == nullptr) {
+        const size_t used = strlen(out);
+        if (used + strlen(DEFAULT_OTA_PATH) + 1 < len) {
+            strlcat(out, DEFAULT_OTA_PATH, len);
+        }
+    }
+}
+
+void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id,
+                        void *data)
+{
+    (void)arg;
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        lock();
+        s_ip[0] = '\0';
+        if (s_deiniting) {
+            unlock();
+            return;
+        }
+        const bool retry = s_retry < WIFI_MAX_RETRY;
+        if (retry) {
+            s_retry++;
+        }
+        unlock();
+        if (retry) {
+            esp_wifi_connect();
+        } else if (s_events) {
+            xEventGroupSetBits(s_events, WIFI_FAIL_BIT);
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *event = (const ip_event_got_ip_t *)data;
+        char ip[16];
+        snprintf(ip, sizeof(ip), IPSTR, IP2STR(&event->ip_info.ip));
+        lock();
+        s_retry = 0;
+        snprintf(s_ip, sizeof(s_ip), "%s", ip);
+        unlock();
+        if (s_events) {
+            xEventGroupSetBits(s_events, WIFI_CONNECTED_BIT);
+        }
+        ESP_LOGI(TAG, "got IP: %s", ip);
+    }
+}
+
+void wifi_deinit_impl(void)
+{
+    if (s_handlers_registered) {
+        esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                               s_wifi_handler);
+        esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                               s_ip_handler);
+        s_handlers_registered = false;
+    }
+    if (s_wifi_started) {
+        esp_wifi_disconnect();
+        esp_wifi_stop();
+        s_wifi_started = false;
+    }
+    if (s_netif) {
+        esp_netif_destroy_default_wifi(s_netif);
+        s_netif = nullptr;
+    }
+    esp_wifi_deinit();
+    lock();
+    s_ip[0] = '\0';
+    s_retry = 0;
+    s_deiniting = false;
+    unlock();
+}
+
+esp_err_t wifi_ensure_started(void)
+{
+    if (s_wifi_started) {
+        return ESP_OK;
+    }
+
+    esp_err_t err = nvs_flash_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        return err;
+    }
+    if (!s_events) {
+        s_events = xEventGroupCreate();
+        if (!s_events) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    err = esp_netif_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        return err;
+    }
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        return err;
+    }
+    s_netif = esp_netif_create_default_wifi_sta();
+    if (!s_netif) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    init_cfg.static_rx_buf_num = 2;
+    init_cfg.dynamic_rx_buf_num = 8;
+    init_cfg.dynamic_tx_buf_num = 8;
+    init_cfg.rx_mgmt_buf_num = 2;
+    init_cfg.mgmt_sbuf_num = 6;
+    err = esp_wifi_init(&init_cfg);
+    if (err != ESP_OK) {
+        wifi_deinit_impl();
+        return err;
+    }
+    s_wifi_started = true;
+
+    err = esp_event_handler_instance_register(
+        WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, nullptr,
+        &s_wifi_handler);
+    if (err == ESP_OK) {
+        err = esp_event_handler_instance_register(
+            IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, nullptr,
+            &s_ip_handler);
+    }
+    if (err != ESP_OK) {
+        wifi_deinit_impl();
+        return err;
+    }
+    s_handlers_registered = true;
+
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err == ESP_OK) {
+        err = esp_wifi_start();
+    }
+    if (err != ESP_OK) {
+        wifi_deinit_impl();
+        return err;
+    }
+    return ESP_OK;
+}
+
+esp_err_t wifi_connect_impl(const char *ssid, const char *password)
+{
+    esp_err_t err = wifi_ensure_started();
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    xEventGroupClearBits(s_events, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
+    lock();
+    s_retry = 0;
+    s_ip[0] = '\0';
+    unlock();
+
+    wifi_config_t cfg = {};
+    snprintf((char *)cfg.sta.ssid, sizeof(cfg.sta.ssid), "%s", ssid);
+    snprintf((char *)cfg.sta.password, sizeof(cfg.sta.password), "%s",
+             password);
+    cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+
+    err = esp_wifi_disconnect();
+    if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_INIT &&
+        err != ESP_ERR_WIFI_CONN && err != ESP_ERR_WIFI_NOT_CONNECT) {
+        return err;
+    }
+    err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    if (err == ESP_OK) {
+        err = esp_wifi_connect();
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    ESP_LOGI(TAG, "connecting to %s", ssid);
+    const EventBits_t bits = xEventGroupWaitBits(
+        s_events, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT, pdTRUE, pdFALSE,
+        pdMS_TO_TICKS(20000));
+    if (bits & WIFI_CONNECTED_BIT) {
+        lock();
+        snprintf(s_ssid, sizeof(s_ssid), "%s", ssid);
+        unlock();
+        return ESP_OK;
+    }
+    esp_wifi_disconnect();
+    return (bits & WIFI_FAIL_BIT) ? ESP_FAIL : ESP_ERR_TIMEOUT;
+}
+
+esp_err_t wifi_scan_impl(void)
+{
+    esp_err_t err = wifi_ensure_started();
+    if (err != ESP_OK) {
+        return err;
+    }
+    xEventGroupClearBits(s_events, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
+    esp_wifi_disconnect();
+
+    wifi_scan_config_t scan_cfg = {};
+    scan_cfg.show_hidden = true;
+    scan_cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    scan_cfg.scan_time.active.min = 100;
+    scan_cfg.scan_time.active.max = 300;
+    err = esp_wifi_scan_start(&scan_cfg, true);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    uint16_t count = WIFI_SCAN_MAX_AP;
+    wifi_ap_record_t records[WIFI_SCAN_MAX_AP] = {};
+    err = esp_wifi_scan_get_ap_records(&count, records);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (count > WIFI_SCAN_MAX_AP) {
+        count = WIFI_SCAN_MAX_AP;
+    }
+
+    lock();
+    s_scan_count = 0;
+    for (int i = 0; i < count; i++) {
+        const char *ssid = (const char *)records[i].ssid;
+        if (!ssid[0]) {
+            continue;
+        }
+        bool duplicate = false;
+        for (int j = 0; j < s_scan_count; j++) {
+            if (strcmp(s_scan[j].ssid, ssid) == 0) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            continue;
+        }
+        snprintf(s_scan[s_scan_count].ssid,
+                 sizeof(s_scan[s_scan_count].ssid), "%s", ssid);
+        s_scan[s_scan_count].rssi = records[i].rssi;
+        s_scan_count++;
+    }
+    const int n = s_scan_count;
+    for (int i = 0; i < n - 1; i++) {
+        for (int j = i + 1; j < n; j++) {
+            if (s_scan[j].rssi > s_scan[i].rssi) {
+                const uni_wifi_ap_t tmp = s_scan[i];
+                s_scan[i] = s_scan[j];
+                s_scan[j] = tmp;
+            }
+        }
+    }
+    unlock();
+    return ESP_OK;
+}
+
+void connect_task(void *arg)
+{
+    (void)arg;
+    char ssid[33] = {};
+    char password[65] = {};
+    if (!load_credentials(ssid, sizeof(ssid), password, sizeof(password))) {
+        set_state(UNI_WIFI_ERROR);
+        lock();
+        s_busy = false;
+        unlock();
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    set_state(UNI_WIFI_CONNECTING);
+    const esp_err_t err = wifi_connect_impl(ssid, password);
+    set_state(err == ESP_OK ? UNI_WIFI_CONNECTED : UNI_WIFI_ERROR);
+    lock();
+    s_busy = false;
+    unlock();
+    vTaskDelete(nullptr);
+}
+
+void scan_task(void *arg)
+{
+    (void)arg;
+    ESP_LOGI(TAG, "scan start, free heap=%u internal=%u largest_int=%u largest_dma=%u",
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+    set_state(UNI_WIFI_SCANNING);
+    const esp_err_t err = wifi_scan_impl();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "scan failed: %s", esp_err_to_name(err));
+    }
+    set_state(err == ESP_OK ? UNI_WIFI_SCAN_DONE : UNI_WIFI_ERROR);
+    lock();
+    s_busy = false;
+    unlock();
+    vTaskDelete(nullptr);
+}
+
+struct ConnectJob {
+    char ssid[33];
+    char password[65];
+};
+
+void connect_ap_task(void *arg)
+{
+    ConnectJob *job = static_cast<ConnectJob *>(arg);
+    if (!job) {
+        vTaskDelete(nullptr);
+        return;
+    }
+    set_state(UNI_WIFI_CONNECTING);
+    const esp_err_t err = wifi_connect_impl(job->ssid, job->password);
+    if (err == ESP_OK) {
+        save_credentials(job->ssid, job->password);
+    }
+    set_state(err == ESP_OK ? UNI_WIFI_CONNECTED : UNI_WIFI_ERROR);
+    lock();
+    s_busy = false;
+    unlock();
+    free(job);
+    vTaskDelete(nullptr);
+}
+
+enum class OtaOutcome { Success, NoUpdate, Failed };
+
+struct VersionParts {
+    unsigned major;
+    unsigned minor;
+    unsigned patch;
+};
+
+bool parse_version(const char *text, VersionParts *out)
+{
+    if (!text || !out) {
+        return false;
+    }
+    out->major = 0;
+    out->minor = 0;
+    out->patch = 0;
+    unsigned *parts[] = {&out->major, &out->minor, &out->patch};
+    const char *p = text;
+    for (int i = 0; i < 3; i++) {
+        while (*p && (*p < '0' || *p > '9') && *p != '.') {
+            p++;
+        }
+        if (*p < '0' || *p > '9') {
+            break;
+        }
+        unsigned value = 0;
+        while (*p >= '0' && *p <= '9') {
+            value = value * 10u + (unsigned)(*p - '0');
+            p++;
+        }
+        *parts[i] = value;
+        if (*p != '.') {
+            break;
+        }
+        p++;
+    }
+    return out->major != 0 || out->minor != 0 || out->patch != 0;
+}
+
+int compare_versions(const char *a, const char *b)
+{
+    VersionParts va = {};
+    VersionParts vb = {};
+    const bool valid_a = parse_version(a, &va);
+    const bool valid_b = parse_version(b, &vb);
+    if (!valid_a || !valid_b) {
+        return 0;
+    }
+    if (va.major != vb.major) {
+        return va.major < vb.major ? -1 : 1;
+    }
+    if (va.minor != vb.minor) {
+        return va.minor < vb.minor ? -1 : 1;
+    }
+    if (va.patch != vb.patch) {
+        return va.patch < vb.patch ? -1 : 1;
+    }
+    return 0;
+}
+
+OtaOutcome perform_ota(const char *url)
+{
+    esp_http_client_config_t http = {};
+    http.url = url;
+    http.timeout_ms = 30000;
+    http.crt_bundle_attach = esp_crt_bundle_attach;
+
+    esp_https_ota_config_t cfg = {};
+    cfg.http_config = &http;
+
+    esp_https_ota_handle_t handle = nullptr;
+    esp_err_t err = esp_https_ota_begin(&cfg, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA begin failed: %s", esp_err_to_name(err));
+        return OtaOutcome::Failed;
+    }
+
+    esp_app_desc_t remote = {};
+    err = esp_https_ota_get_img_desc(handle, &remote);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA image description failed: %s",
+                 esp_err_to_name(err));
+        esp_https_ota_abort(handle);
+        return OtaOutcome::Failed;
+    }
+    const esp_app_desc_t *current = esp_app_get_description();
+    const char *current_version = current ? current->version : "";
+    lock();
+    snprintf(s_ota_remote_version, sizeof(s_ota_remote_version), "%s",
+             remote.version);
+    unlock();
+    const int version_cmp = compare_versions(remote.version, current_version);
+    ESP_LOGI(TAG, "OTA versions: current=%s remote=%s compare=%d",
+             current_version, remote.version, version_cmp);
+    if (version_cmp <= 0) {
+        ESP_LOGI(TAG, "OTA skipped: remote version is not newer");
+        esp_https_ota_abort(handle);
+        return OtaOutcome::NoUpdate;
+    }
+
+    int total = esp_https_ota_get_image_size(handle);
+    int read = esp_https_ota_get_image_len_read(handle);
+    set_ota_progress(read, total);
+    int last_logged = -1;
+
+    while (true) {
+        err = esp_https_ota_perform(handle);
+        read = esp_https_ota_get_image_len_read(handle);
+        const int now_total = esp_https_ota_get_image_size(handle);
+        if (now_total > 0) {
+            total = now_total;
+        }
+        set_ota_progress(read, total);
+        lock();
+        const uni_wifi_ota_progress_t progress = s_ota_progress;
+        unlock();
+        if (progress.percent / 10 != last_logged / 10) {
+            last_logged = progress.percent;
+            ESP_LOGI(TAG, "OTA progress: %d%% (%d/%d)", progress.percent,
+                     progress.bytes_read, progress.bytes_total);
+        }
+        if (err != ESP_ERR_HTTPS_OTA_IN_PROGRESS) {
+            break;
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA perform failed: %s", esp_err_to_name(err));
+        esp_https_ota_abort(handle);
+        return OtaOutcome::Failed;
+    }
+    set_ota_progress(total > 0 ? total : read, total > 0 ? total : read);
+    err = esp_https_ota_finish(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA finish failed: %s", esp_err_to_name(err));
+        return OtaOutcome::Failed;
+    }
+    return OtaOutcome::Success;
+}
+
+void ota_task(void *arg)
+{
+    (void)arg;
+    char url[320];
+    load_ota_url(url, sizeof(url));
+    reset_ota_progress();
+    clear_ota_success();
+    set_state(UNI_WIFI_OTA_RUNNING);
+    ESP_LOGI(TAG, "OTA URL: %s", url);
+    const OtaOutcome outcome = perform_ota(url);
+    if (outcome == OtaOutcome::Success) {
+        esp_ota_mark_app_valid_cancel_rollback();
+        save_ota_success();
+        set_state(UNI_WIFI_OTA_SUCCESS);
+        lock();
+        s_busy = false;
+        unlock();
+        ESP_LOGI(TAG, "OTA success, rebooting");
+        vTaskDelay(pdMS_TO_TICKS(2500));
+        esp_restart();
+    }
+    if (outcome == OtaOutcome::NoUpdate) {
+        set_state(UNI_WIFI_OTA_NO_UPDATE);
+        lock();
+        s_busy = false;
+        unlock();
+        ESP_LOGI(TAG, "OTA skipped, version is up to date");
+        vTaskDelete(nullptr);
+        return;
+    }
+    set_state(UNI_WIFI_ERROR);
+    wifi_deinit_impl();
+    lock();
+    s_busy = false;
+    unlock();
+    ESP_LOGE(TAG, "OTA failed");
+    vTaskDelete(nullptr);
+}
+
+esp_err_t start_task_arg(TaskFunction_t task, const char *name, void *arg)
+{
+    if (!s_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    lock();
+    if (s_busy) {
+        unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_busy = true;
+    unlock();
+
+    if (xTaskCreatePinnedToCore(task, name, 8192, arg, 3, nullptr, 1) !=
+        pdPASS) {
+        lock();
+        s_busy = false;
+        unlock();
+        set_state(UNI_WIFI_ERROR);
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+esp_err_t start_task(TaskFunction_t task, const char *name)
+{
+    return start_task_arg(task, name, nullptr);
+}
+
+}  // namespace
+
+esp_err_t uni_wifi_init(void)
+{
+    if (!s_lock) {
+        s_lock = xSemaphoreCreateMutex();
+        if (!s_lock) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    char ssid[33];
+    char password[65];
+    if (load_credentials(ssid, sizeof(ssid), password, sizeof(password))) {
+        lock();
+        snprintf(s_ssid, sizeof(s_ssid), "%s", ssid);
+        unlock();
+    }
+    return ESP_OK;
+}
+
+bool uni_wifi_has_credentials(void)
+{
+    char ssid[33];
+    char password[65];
+    return load_credentials(ssid, sizeof(ssid), password, sizeof(password));
+}
+
+void uni_wifi_get_ssid(char *out, size_t len)
+{
+    if (!out || len == 0) {
+        return;
+    }
+    lock();
+    snprintf(out, len, "%s", s_ssid);
+    unlock();
+}
+
+void uni_wifi_get_status(uni_wifi_state_t *state, char *ssid, size_t ssid_len,
+                         char *ip, size_t ip_len)
+{
+    lock();
+    if (state) *state = s_state;
+    if (ssid && ssid_len) snprintf(ssid, ssid_len, "%s", s_ssid);
+    if (ip && ip_len) snprintf(ip, ip_len, "%s", s_ip);
+    unlock();
+}
+
+uni_wifi_state_t uni_wifi_get_state(void)
+{
+    lock();
+    const uni_wifi_state_t state = s_state;
+    unlock();
+    return state;
+}
+
+const char *uni_wifi_state_text(uni_wifi_state_t state)
+{
+    switch (state) {
+    case UNI_WIFI_SCANNING: return "ПОИСК СЕТЕЙ";
+    case UNI_WIFI_SCAN_DONE: return "ВЫБЕРИТЕ СЕТЬ";
+    case UNI_WIFI_CONNECTING: return "ПОДКЛЮЧЕНИЕ";
+    case UNI_WIFI_CONNECTED: return "ПОДКЛЮЧЕНО";
+    case UNI_WIFI_OTA_RUNNING: return "ОБНОВЛЕНИЕ ПРОШИВКИ";
+    case UNI_WIFI_OTA_SUCCESS: return "ОБНОВЛЕНИЕ УСПЕШНО";
+    case UNI_WIFI_OTA_NO_UPDATE: return "ПОСЛЕДНЯЯ ВЕРСИЯ";
+    case UNI_WIFI_ERROR: return "ОШИБКА ОБНОВЛЕНИЯ";
+    case UNI_WIFI_IDLE:
+    default: return "ОЖИДАНИЕ";
+    }
+}
+
+esp_err_t uni_wifi_connect(void)
+{
+    if (uni_wifi_get_state() == UNI_WIFI_CONNECTED) {
+        return ESP_OK;
+    }
+    return start_task(connect_task, "UNI_WIFI_CONN");
+}
+
+esp_err_t uni_wifi_scan_start(void)
+{
+    return start_task(scan_task, "UNI_WIFI_SCAN");
+}
+
+int uni_wifi_scan_copy(uni_wifi_ap_t *out, int max)
+{
+    if (!out || max <= 0) {
+        return 0;
+    }
+    lock();
+    int count = s_scan_count < max ? s_scan_count : max;
+    for (int i = 0; i < count; i++) {
+        out[i] = s_scan[i];
+    }
+    unlock();
+    return count;
+}
+
+esp_err_t uni_wifi_connect_ap(const char *ssid, const char *password)
+{
+    if (!ssid || !ssid[0] || !password || !password[0]) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ConnectJob *job = static_cast<ConnectJob *>(malloc(sizeof(ConnectJob)));
+    if (!job) {
+        return ESP_ERR_NO_MEM;
+    }
+    memset(job, 0, sizeof(*job));
+    snprintf(job->ssid, sizeof(job->ssid), "%s", ssid);
+    snprintf(job->password, sizeof(job->password), "%s", password);
+    const esp_err_t err = start_task_arg(connect_ap_task, "UNI_WIFI_AP", job);
+    if (err != ESP_OK) {
+        free(job);
+    }
+    return err;
+}
+
+esp_err_t uni_wifi_start_ota(void)
+{
+    const uni_wifi_state_t state = uni_wifi_get_state();
+    if (state != UNI_WIFI_CONNECTED && state != UNI_WIFI_OTA_NO_UPDATE &&
+        state != UNI_WIFI_OTA_SUCCESS) {
+        set_state(UNI_WIFI_ERROR);
+        return ESP_ERR_INVALID_STATE;
+    }
+    return start_task(ota_task, "UNI_WIFI_OTA");
+}
+
+void uni_wifi_stop(void)
+{
+    if (!s_lock) {
+        return;
+    }
+    lock();
+    if (s_busy) {
+        unlock();
+        return;
+    }
+    unlock();
+    wifi_deinit_impl();
+    set_state(UNI_WIFI_IDLE);
+}
+
+void uni_wifi_get_ota_progress(uni_wifi_ota_progress_t *out)
+{
+    if (!out) {
+        return;
+    }
+    lock();
+    *out = s_ota_progress;
+    unlock();
+}
+
+bool uni_wifi_has_ota_success(void)
+{
+    return read_ota_success(false);
+}
+
+bool uni_wifi_consume_ota_success(void)
+{
+    return read_ota_success(true);
+}
+
+void uni_wifi_get_ota_versions(char *current, size_t current_len,
+                               char *remote, size_t remote_len)
+{
+    const esp_app_desc_t *app = esp_app_get_description();
+    lock();
+    if (current && current_len) {
+        snprintf(current, current_len, "%s", app ? app->version : "");
+    }
+    if (remote && remote_len) {
+        snprintf(remote, remote_len, "%s", s_ota_remote_version);
+    }
+    unlock();
+}
+
+bool uni_wifi_is_busy(void)
+{
+    lock();
+    const bool busy = s_busy;
+    unlock();
+    return busy;
+}
