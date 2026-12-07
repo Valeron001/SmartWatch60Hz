@@ -779,6 +779,7 @@ enum {
     UNITEM_NEON_CLOCK,
     UNITEM_WHEEL_FIELD,
     UNITEM_FONT,
+    UNITEM_HIT,
 };
 
 typedef struct {
@@ -857,6 +858,7 @@ static void unitem_commit(unitem *it)
     case UNITEM_GALAXY:
     case UNITEM_CONSTELLATION:
     case UNITEM_WHEEL_FIELD:
+    case UNITEM_HIT:
         it->b[0] = (int16_t)it->x;
         it->b[1] = (int16_t)it->y;
         it->b[2] = (int16_t)(it->x + it->w - 1);
@@ -1014,6 +1016,21 @@ static unitem *unitem_text(unitem *items, int *count, int x, int y, int scale, u
     it->scale = scale;
     it->color = color;
     it->text = text;
+    unitem_commit(it);
+    return it;
+}
+
+static unitem *unitem_hit(unitem *items, int *count, uint16_t id,
+                           int x, int y, int w, int h)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_HIT;
+    it->id = id;
+    it->x = x;
+    it->y = y;
+    it->w = w;
+    it->h = h;
     unitem_commit(it);
     return it;
 }
@@ -1476,6 +1493,12 @@ void UiBuilder::panel(uint16_t id, int x, int y, int w, int h, int r,
     }
 }
 
+void UiBuilder::hit(uint16_t id, int x, int y, int w, int h)
+{
+    unitem *it = unitem_hit((unitem *)items_, count_, id, x, y, w, h);
+    apply_clip(it);
+}
+
 void UiBuilder::button(uint16_t id, int x, int y, int w, int h, const char *label)
 {
     unitem *bg = unitem_rrect((unitem *)items_, count_, x, y, w, h, 10, UI_COL_BAR);
@@ -1567,6 +1590,9 @@ static bool ui_cache_ready[UI_CACHE_MAX];
 static const uint16_t *ui_full_source;
 static bool ui_full_redraw;
 static volatile bool ui_relayout_requested;
+static volatile bool ui_layout_pending;
+static bool ui_in_layout;
+static uint32_t ui_idle_layout_ms;
 static bool ui_snapshot_mode;
 static uint32_t ui_anim_us;
 static uint32_t ui_last_show_us;
@@ -1614,6 +1640,7 @@ static bool ui_app_touch_capture;
 static uint16_t ui_app_touch_id;
 static int ui_app_touch_start_x;
 static int ui_app_touch_start_y;
+static uint32_t ui_app_touch_start_us;
 static volatile uint32_t ui_touch_irq_us;
 static volatile uint32_t ui_touch_irq_count;
 static uint32_t ui_touch_last_report_ms;
@@ -1730,6 +1757,9 @@ static void ui_display_damage_cb(int y0, int y1)
 #endif
 static void ui_mark_damage(int x0, int y0, int x1, int y1)
 {
+    if (!ui_in_layout) {
+        ui_layout_pending = true;
+    }
     if (x0 < 0) {
         x0 = 0;
     }
@@ -1800,6 +1830,7 @@ static void ui_item_diff(const unitem *items, int count)
 
 static void ui_mark_all(void)
 {
+    ui_layout_pending = true;
     for (int b = 0; b < UI_NBANDS; b++) {
         ui_dmg_x0[b] = 0;
         ui_dmg_x1[b] = UI_W - 1;
@@ -1808,6 +1839,7 @@ static void ui_mark_all(void)
 
 void uni_app_request_redraw(void)
 {
+    ui_layout_pending = true;
     ui_relayout_requested = true;
 }
 
@@ -1884,6 +1916,7 @@ static void ui_scroll_tick(void)
         ui_scroll_last_us = ui_now_us();
         return;
     }
+    ui_layout_pending = true;
     const uint32_t now = ui_now_us();
     float dt = (float)(now - ui_scroll_last_us) / 1000000.0f;
     ui_scroll_last_us = now;
@@ -1921,6 +1954,13 @@ static void ui_set_screen(int screen, int app)
 {
     if (screen == ui_screen && app == ui_app_index) {
         return;
+    }
+    if (ui_app_touch_capture && ui_screen == UI_SCREEN_APP) {
+        const ui_app_t *current = ui_app_at(ui_app_index);
+        if (current && current->on_touch) {
+            current->on_touch(&ui_app_ctx, UI_TOUCH_CANCEL, ui_app_touch_id,
+                              ui_app_touch_start_x, ui_app_touch_start_y, 0, 0);
+        }
     }
     if (ui_screen == UI_SCREEN_APP && (screen != UI_SCREEN_APP || app != ui_app_index)) {
         ui_app_exit(ui_app_index);
@@ -2597,6 +2637,43 @@ static bool ui_touch_take(uni_touch_sample_t *out)
     return ok;
 }
 
+static bool ui_app_back_swipe(const ui_app_t *app, int x, int y)
+{
+    if (!app || !ui_app_touch_capture || ui_screen == UI_SCREEN_WATCH ||
+        ui_app_touch_id != 0 || !ui_back_snap || !ui_back_prev) {
+        return false;
+    }
+    const int dx = x - ui_app_touch_start_x;
+    const int dy = y - ui_app_touch_start_y;
+    if (dx <= 40 || dx <= abs(dy)) {
+        return false;
+    }
+
+    app->on_touch(&ui_app_ctx, UI_TOUCH_CANCEL, ui_app_touch_id,
+                  ui_app_touch_start_x, ui_app_touch_start_y, 0, 0);
+    ui_app_touch_capture = false;
+
+    ui_touch_start_x = ui_app_touch_start_x;
+    ui_touch_start_y = ui_app_touch_start_y;
+    ui_touch_start_us = ui_app_touch_start_us;
+    ui_touch_last_x = ui_app_touch_start_x;
+    ui_touch_last_y = ui_app_touch_start_y;
+    ui_touch_last_us = ui_app_touch_start_us;
+    ui_touch_vx = 0;
+    ui_touch_vy = 0;
+    ui_touch_active = true;
+    ui_touch_prev = true;
+    ui_touch_ignore = false;
+    ui_scroll_owned = false;
+    ui_scroll_dragging = false;
+    ui_gesture_dragging = true;
+    ui_gesture_axis = 1;
+    ui_edge_zone = UI_EDGE_NONE;
+    ui_back_start(false);
+    ui_back_dx = dx;
+    return true;
+}
+
 static void ui_touch_task(void *arg)
 {
     (void)arg;
@@ -2653,6 +2730,7 @@ static void ui_touch_poll(void)
 {
     uni_touch_sample_t s;
     while (ui_touch_take(&s)) {
+        ui_layout_pending = true;
         const ui_app_t *app = ui_screen == UI_SCREEN_APP
                                   ? ui_app_at(ui_app_index) : NULL;
         if (app && app->on_touch) {
@@ -2665,11 +2743,16 @@ static void ui_touch_poll(void)
                     ui_app_touch_id = id;
                     ui_app_touch_start_x = s.x;
                     ui_app_touch_start_y = s.y;
+                    ui_app_touch_start_us = s.t_us;
                     ui_touch_prev = true;
                     ui_last_interaction_ms = ui_now_ms();
                     continue;
                 }
             } else if (ui_app_touch_capture && s.down) {
+                if (ui_app_back_swipe(app, s.x, s.y)) {
+                    ui_last_interaction_ms = ui_now_ms();
+                    continue;
+                }
                 app->on_touch(&ui_app_ctx, UI_TOUCH_MOVE, ui_app_touch_id,
                               s.x, s.y,
                               s.x - ui_app_touch_start_x,
@@ -2750,9 +2833,8 @@ static void ui_touch_poll(void)
                             if (ui_face_offset < 0) ui_face_offset = 0;
                             if (ui_face_offset > UI_H) ui_face_offset = UI_H;
                         }
-                    } else if (!ui_touch_ignore && ui_edge_zone == UI_EDGE_LEFT &&
-                        ui_gesture_axis == 1 && tdx > 0 &&
-                        ui_screen != UI_SCREEN_WATCH) {
+                    } else if (!ui_touch_ignore && ui_gesture_axis == 1 &&
+                        tdx > 0 && ui_screen != UI_SCREEN_WATCH) {
                         ui_back_start(false);
                         ui_back_dx = tdx;
                     } else if (ui_gesture_axis == 2 &&
@@ -2869,8 +2951,7 @@ static void ui_touch_poll(void)
                             }
                         }
                         if (!swipe_handled) {
-                            if (ui_gesture_axis == 1 && ui_edge_zone == UI_EDGE_LEFT &&
-                                dx > 36) {
+                            if (ui_gesture_axis == 1 && dx > 36) {
                                 ui_go_back();
                             } else if (ui_gesture_axis == 2 &&
                                        ui_edge_zone == UI_EDGE_TOP && dy > 60) {
@@ -4457,8 +4538,21 @@ static void ui_frame_task(void *arg)
         }
 
         const bool relayout_requested = ui_relayout_requested;
-        ui_layout_current();
         ui_relayout_requested = false;
+        const uint32_t layout_now_ms = ui_now_ms();
+        bool layout_needed = relayout_requested || ui_layout_pending ||
+                             (ui_screen == UI_SCREEN_WATCH && !ui_aod) ||
+                             (int32_t)(layout_now_ms - ui_idle_layout_ms) >= 250;
+        if (!layout_needed && ui_any_dirty()) {
+            layout_needed = true;
+        }
+        if (layout_needed) {
+            ui_layout_pending = false;
+            ui_in_layout = true;
+            ui_layout_current();
+            ui_in_layout = false;
+            ui_idle_layout_ms = layout_now_ms;
+        }
         if (ui_screen == UI_SCREEN_WATCH &&
             ui_watch_face == UI_WATCH_FACE_DIGITS && !ui_face_active) {
             ui_mark_all();

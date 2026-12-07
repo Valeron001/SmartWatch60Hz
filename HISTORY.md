@@ -110,6 +110,70 @@
 - Добавлен `UI_RULES.md` — обязательные правила размещения UI-элементов.
 - Параметры колёс вынесены в API `ui_wheel_style_t`.
 
+## 2026-12-06 — 2026-12-07: SET, audio, IMU и Scene
+
+- SET доведён до пяти страниц:
+  - дата и время на scene Wheel с записью в RTC;
+  - timezone Dropdown, TZ + NVS и локальное время;
+  - Display & Sound: яркость (минимум 20%), громкость и тестовый тон 2 с;
+  - Power: заряд, напряжение, зарядка, USB-питание и температура PMU;
+  - Gyro calibration: описание, кнопка, результат, PSRAM-scene, 3000 сэмплов,
+    2σ-отсев и сохранение смещений в NVS.
+- Добавлен `Pager` с внутренним вертикальным scroll; страница калибровки
+  сдвинута на 32 px.
+- Добавлен `components/uni_audio`:
+  - ES8311, I2S0 16 kHz mono, PA GPIO46;
+  - lazy init/release, громкость, chunked tone.
+- Добавлен `components/uni_imu`:
+  - QMI8658, lazy acquire/release;
+  - фоновая калибровка и NVS;
+  - `uni_imu_read_gyro()` применяет сохранённые offsets.
+- Scene:
+  - `Style`, multiline/wrap, `TEXT_SIZE=256`;
+  - `MainAlign`, `grow`, `wrap`;
+  - `Pager`;
+  - `Switch`, `Bar`, `Arc`, `Image`;
+  - `Overlay` с полупрозрачными backdrop/panel;
+  - `EventCode` API;
+  - PSRAM-allocator сцен; статические сцены больше не держим в DIRAM.
+- Добавлены тестовые приложения WIDGETS/LAYOUT, ARC и IMAGE; в реестре
+  12 приложений.
+- Исправлены артефакты страниц Power и калибровки после перехода на Scene.
+- Коммиты: `bcbb846`, `7fbc8fe`.
+
+## 2026-12-07: explicit damage, display benchmark и back gesture
+
+- Scene damage:
+  - добавлен `uni_app_request_damage(x0, y0, x1, y1)`;
+  - old/new rect, effective visibility и очистка скрытых/удалённых веток;
+  - локальные setter'ы помечают damage;
+  - `uni_app_request_redraw()` теперь делает relayout, а не full;
+  - смена экрана и старт остаются full.
+  - Коммит `76353c2`.
+- Display:
+  - добавлены Kconfig `UNI_DISPLAY_BAND_ROWS` и `UNI_DISPLAY_DMA_BUFFERS`;
+  - добавлен fallback при нехватке внутренней DMA-памяти;
+  - benchmark 45 с: 32 строки / 3 буфера — лучший результат;
+  - 16 строк дают вдвое больше band-транзакций и хуже среднее/max время;
+  - 32/4 не помещается в DMA, 16/4 работает, но медленнее;
+  - финальная конфигурация: 32 строки / 3 буфера.
+  - Коммит `09eb316`.
+- Back gesture (не закоммичен):
+  - свайп слева-направо по всей площади экрана;
+  - приложение → launcher, launcher → часы;
+  - добавлен `UI_TOUCH_CANCEL`, Scene и Pager корректно сбрасывают capture;
+  - Scene-контролы получили hit-id, поэтому свайп не забирает touch у
+    кнопок, Switch, Slider и Wheel;
+  - убран старый bypass `x < 36` в SET; приложение получает отмену без
+    клика/переключения.
+- UI workflow:
+  - layout теперь выполняется по `ui_layout_pending`, touch/redraw и
+    таймеру 250 мс, а не каждый цикл;
+  - приложение/Scene могут запросить layout через
+    `uni_app_request_redraw()`;
+  - idle-экран не перестраивает unitem без необходимости;
+  - SET больше не emit'ит и не обновляет полностью offscreen-страницы.
+
 ## Исправленные проблемы
 
 ### Срез углов белой панели
@@ -167,26 +231,36 @@ PONG прошёл путь от проверки вложенных скругл
 ## Текущее состояние
 
 - Кастомный raw QSPI SH8601 backend и frame engine работают.
-- Canvas-фикс `y0`/`buf` применён глобально в `ui_wheel_draw()`.
-- Scene graph: clipping, row/column layout, события, ScrollView, Wheel, Dropdown.
-- PONG — полноэкранный ScrollView тест.
-- `SCENE WHEEL` — тест scene-колеса.
-- `SCENE DROPDOWN` — тест dropdown/list.
-- SET: вертикальные колёса, RTC-синхронизация и страница часового пояса.
-- SET timezone: scene Dropdown, TZ + NVS, локальное время.
+- Дисплей: 32-строчные band'ы, 3 DMA-буфера, TE GPIO13, X offset 22.
+- Partial redraw: Scene damage с old/new rect, effective visibility и очисткой
+  скрытых/удалённых веток; смена экрана остаётся full.
+- Layout on demand: unitem/Scene перестраиваются по pending/redraw/touch,
+  idle-таймер 250 мс.
+- SET culling: offscreen-страницы не эмитятся и не опрашивают PMU/калибровку.
+- Scene graph: clipping, row/column layout, события, ScrollView, Wheel,
+  Dropdown, Switch, Bar, Arc, Image, Overlay и Pager.
+- SET: пять страниц — дата/время, timezone, Display & Sound, Power,
+  Gyro calibration.
+- Аудио: ES8311, I2S0 16 kHz mono, PA GPIO46, громкость и тестовый тон.
+- IMU: QMI8658, фоновая калибровка, 2σ-отсев, NVS offsets.
 - Добавлены все шрифты Brookesia: Maison Neue Book 8–48, Montserrat 8–44,
   игровые 80/100/140; всего 45 наборов, 43 новых.
 - OTA-схема как в Brookesia: `otadata` + `ota_0`/`ota_1` по `0x7F0000`.
-- NVS 24 КБ, образ ~1.9 МБ помещается в каждый OTA-слот.
-- Сборка и прошивка через COM7 работают.
+- NVS 24 КБ, образ ~2.0 МБ помещается в каждый OTA-слот.
+- Сборка и прошивка через COM14 работают; при смене порта обновлять команду.
 - Созданы `AGENT.md`, `FONTS.md`, `UI_RULES.md`, `HISTORY.md`.
-- Последний коммит: `b268058` — scene graph и SET timezone.
+- Последний коммит: `09eb316` — настраиваемые band'ы и DMA-буферы.
+- В рабочем дереве: полностраничный back-свайп слева-направо и
+  `UI_TOUCH_CANCEL`/control hit-id (ещё не закоммичены).
 
 ## Открытые задачи
 
-- Перевести колёса даты/времени SET на scene Wheel.
-- Доделать настройки: яркость, громкость, gyro calibration, PMU-напряжение/заряд.
-- Добавить механизм OTA-обновления, не только разделы.
+- Проверить и закоммитить полностраничный back-свайп и touch-cancel.
+- BLE-уведомления: GATT-сервис, парсер сообщений, badge/overlay на watch face.
+- Wi-Fi OTA: подключение к сети и установка прошивки поверх OTA-разделов.
+- Light sleep/AOD: энергопотребление и пробуждение по таймеру/POWER/IMU.
+- Аудио/микрофон: ES7210, уровень сигнала и звуковая обратная связь.
+- IMU-приложение: уровень/наклон на акселерометре и гироскопе.
 - Почистить тестовые приложения и названия.
 - Проверить колесо на границах band и при разных `WHEEL_H`.
 - Добавить scrollbar/inertia polish для остальных списков.

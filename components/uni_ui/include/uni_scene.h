@@ -54,6 +54,7 @@ enum class TouchPhase : uint8_t {
     Down = 0,
     Move,
     Up,
+    Cancel,
 };
 
 struct Rect {

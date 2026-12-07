@@ -178,6 +178,8 @@ bool ui_layout_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
         handled = scene->dispatch_touch(uni_scene::TouchPhase::Move, x, y, dx, dy);
     } else if (phase == UI_TOUCH_UP) {
         handled = scene->dispatch_touch(uni_scene::TouchPhase::Up, x, y, dx, dy);
+    } else if (phase == UI_TOUCH_CANCEL) {
+        handled = scene->dispatch_touch(uni_scene::TouchPhase::Cancel, x, y, dx, dy);
     }
     if (scene->consume_redraw()) {
         uni_app_request_redraw();

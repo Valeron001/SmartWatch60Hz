@@ -53,6 +53,7 @@ typedef enum {
     UI_TOUCH_DOWN = 0,
     UI_TOUCH_MOVE,
     UI_TOUCH_UP,
+    UI_TOUCH_CANCEL,
 } ui_touch_phase_t;
 
 typedef struct {
@@ -138,6 +139,7 @@ public:
     int font_width(const uni_font_t *font, const char *text) const;
     void button(uint16_t id, int x, int y, int w, int h, const char *label);
     void panel(uint16_t id, int x, int y, int w, int h, int r, uint16_t color, uint32_t tag);
+    void hit(uint16_t id, int x, int y, int w, int h);
     void wheel_field(uint16_t id, const ui_wheel_field_t *field, uint32_t tag);
     int text_width(const char *text, int scale) const;
 

@@ -811,6 +811,26 @@ bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
     (void)id;
     bool handled = false;
 
+    if (phase == UI_TOUCH_CANCEL) {
+        if (settings_pager_active) {
+            pager.dispatch_touch(uni_scene::TouchPhase::Cancel, x, y, dx, dy);
+        }
+        if (tz_scene_built && tz_scene) {
+            tz_scene->dispatch_touch(uni_scene::TouchPhase::Cancel, x, y, dx, dy);
+        }
+        if (calib_scene_built && calib_scene) {
+            calib_scene->dispatch_touch(uni_scene::TouchPhase::Cancel, x, y, dx, dy);
+        }
+        if (display_scene_built && display_scene) {
+            display_scene->dispatch_touch(uni_scene::TouchPhase::Cancel, x, y, dx, dy);
+        }
+        if (page_scene_built && page_scene) {
+            page_scene->dispatch_touch(uni_scene::TouchPhase::Cancel, x, y, dx, dy);
+        }
+        settings_pager_active = false;
+        return true;
+    }
+
     if (settings_pager_active) {
         handled = pager.dispatch_touch(
             phase == UI_TOUCH_DOWN ? uni_scene::TouchPhase::Down
@@ -894,9 +914,6 @@ bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
     }
 
     if (phase == UI_TOUCH_DOWN) {
-        if (x < 36) {
-            return false;
-        }
         if (tz_scene && tz_dropdown.field_node() &&
             tz_scene->hit_test(x, y) == tz_dropdown.field_node()) {
             return false;
@@ -951,6 +968,11 @@ bool ui_settings_app_tap(ui_app_ctx_t *ctx, uint16_t id, int x, int y)
     return display_scene && display_scene->dispatch_tap(x, y);
 }
 
+static bool settings_page_visible(int y, int height)
+{
+    return y < height && y + height > 0;
+}
+
 void ui_settings_app_layout(ui_app_ctx_t *ctx)
 {
     if (!settings.ready) {
@@ -974,9 +996,15 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
     const int page3_y = height * 2 - scroll;
     const int page4_y = height * 3 - scroll;
     const int page5_y = height * 4 - scroll;
+    const bool page1_visible = settings_page_visible(page1_y, height);
+    const bool page2_visible = settings_page_visible(page2_y, height);
+    const bool page3_visible = settings_page_visible(page3_y, height);
+    const bool page4_visible = settings_page_visible(page4_y, height);
+    const bool page5_visible =
+        settings_page_visible(page5_y + CALIB_PAGE_SHIFT, height);
 
     page_scene_build();
-    if (page_scene) {
+    if (page_scene && page1_visible) {
         page_scene->set_rect(page_scene->root(), {0, page1_y, width, height});
         if (!ctx->snapshot) {
             page_scene->update(ctx->now_us);
@@ -988,7 +1016,7 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
     }
 
     tz_scene_build();
-    if (tz_scene) {
+    if (tz_scene && page2_visible) {
         tz_scene->set_rect(tz_scene->root(), {0, page2_y, width, height});
         if (!ctx->snapshot) {
             tz_scene->update(ctx->now_us);
@@ -999,7 +1027,7 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
     }
 
     display_scene_build();
-    if (display_scene) {
+    if (display_scene && page3_visible) {
         display_scene->set_rect(display_scene->root(), {0, page3_y, width, height});
         if (!ctx->snapshot) {
             display_scene->update(ctx->now_us);
@@ -1010,7 +1038,7 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
     }
 
     power_scene_build();
-    if (power_scene) {
+    if (power_scene && page4_visible) {
         power_scene->set_rect(power_scene->root(), {0, page4_y, width, height});
         if (!ctx->snapshot) {
             power_scene_update();
@@ -1022,11 +1050,11 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
     }
 
     calib_scene_build();
-    if (calib_scene) {
-    calib_scene->set_rect(calib_scene->root(),
-                          {0, page5_y + CALIB_PAGE_SHIFT, width, height});
+    if (calib_scene && page5_visible) {
+        calib_scene->set_rect(calib_scene->root(),
+                              {0, page5_y + CALIB_PAGE_SHIFT, width, height});
     }
-    if (calib_scene && !ctx->snapshot) {
+    if (calib_scene && page5_visible && !ctx->snapshot) {
         calib_ui_poll();
         calib_scene->update(ctx->now_us);
         if (calib_scene->consume_redraw()) {
@@ -1037,7 +1065,7 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
     ui.begin();
     ui.screen(t->bg);
 
-    if (page_scene) {
+    if (page_scene && page1_visible) {
         page_scene->emit(ui);
     }
 
@@ -1074,16 +1102,16 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
     ui.font(&uni_font_cyr36, (width - tz_time_w) / 2, page2_y + 170,
             t->fg, tz_time);
 
-    if (tz_scene) {
+    if (tz_scene && page2_visible) {
         tz_scene->emit(ui);
     }
-    if (display_scene) {
+    if (display_scene && page3_visible) {
         display_scene->emit(ui);
     }
-    if (power_scene) {
+    if (power_scene && page4_visible) {
         power_scene->emit(ui);
     }
-    if (calib_scene) {
+    if (calib_scene && page5_visible) {
         calib_scene->emit(ui);
     }
 }

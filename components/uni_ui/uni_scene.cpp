@@ -129,6 +129,9 @@ Node Scene::create(Node parent, Kind kind)
         n.font = &uni_font_cyr24;
         n.hit_enabled = (kind == Kind::Button) || (kind == Kind::Wheel) ||
                         (kind == Kind::Slider) || (kind == Kind::Switch);
+        if (n.hit_enabled) {
+            n.id = make_handle(i);
+        }
         n.clip_children = (kind == Kind::ScrollView);
         if (kind == Kind::Switch) {
             n.color = UI_COLOR_BAR;
@@ -921,6 +924,26 @@ bool Scene::consume_redraw()
 
 bool Scene::dispatch_touch(TouchPhase phase, int x, int y, int dx, int dy)
 {
+    if (phase == TouchPhase::Cancel) {
+        const bool handled = touch_capture_ || scroll_capture_ || wheel_capture_ ||
+                             slider_capture_ || switch_capture_ || event_capture_;
+        if (touch_capture_) {
+            bubble_touch(index_of(touch_capture_), phase, x, y, dx, dy);
+        }
+        touch_capture_ = 0;
+        scroll_capture_ = 0;
+        scroll_inertia_ = 0;
+        scroll_target_ = 0;
+        wheel_capture_ = 0;
+        wheel_inertia_ = 0;
+        slider_capture_ = 0;
+        switch_capture_ = 0;
+        event_capture_ = 0;
+        event_moved_ = false;
+        scroll_moved = false;
+        scroll_velocity = 0.0f;
+        return handled;
+    }
     if (phase == TouchPhase::Down) {
         touch_capture_ = 0;
         wheel_capture_ = 0;
@@ -1609,6 +1632,10 @@ void Scene::emit_node(int index, UiBuilder &ui)
     }
     }
 
+    if (n.hit_enabled && n.id) {
+        ui.hit(n.id, x, y, w, h);
+    }
+
     if (n.clip_children) {
         ui.push_clip(x + bw, y + bw, x + w - bw - 1, y + h - bw - 1);
     }
@@ -1830,6 +1857,13 @@ bool Pager::dispatch_touch(TouchPhase phase, int x, int y, int dx, int dy)
 {
     (void)x;
     (void)dx;
+    if (phase == TouchPhase::Cancel) {
+        active_ = false;
+        dragging_ = false;
+        velocity_ = 0.0f;
+        target_ = offset_;
+        return true;
+    }
     if (phase == TouchPhase::Down) {
         active_ = true;
         dragging_ = false;
