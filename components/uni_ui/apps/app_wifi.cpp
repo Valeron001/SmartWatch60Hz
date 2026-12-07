@@ -677,10 +677,14 @@ void update_ota(void)
     if (message) {
         char current_text[64];
         char server_text[64];
+        const char *display_server = remote_version[0] ? remote_version : "—";
+        if (ota_boot_success && remote_version[0] == '\0') {
+            display_server = current_version;
+        }
         snprintf(current_text, sizeof(current_text), "Текущая прошивка: %s",
                  current_version[0] ? current_version : "—");
         snprintf(server_text, sizeof(server_text), "Прошивка сервера: %s",
-                 remote_version[0] ? remote_version : "—");
+                 display_server);
         set_text_if_changed(ota_current, shown_ota_current,
                             sizeof(shown_ota_current), current_text);
         set_text_if_changed(ota_server, shown_ota_server,
