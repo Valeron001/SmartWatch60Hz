@@ -35,6 +35,9 @@ typedef struct {
 esp_err_t uni_wifi_init(void);
 
 bool uni_wifi_has_credentials(void);
+bool uni_wifi_get_saved_ssid(int slot, char *out, size_t len);
+int uni_wifi_get_selected_slot(void);
+void uni_wifi_select_slot(int slot);
 void uni_wifi_get_ssid(char *out, size_t len);
 void uni_wifi_get_status(uni_wifi_state_t *state, char *ssid, size_t ssid_len,
                          char *ip, size_t ip_len);

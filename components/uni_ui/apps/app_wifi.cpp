@@ -2,6 +2,7 @@
 #include "uni_scene.h"
 #include "uni_wifi.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -13,6 +14,7 @@ constexpr int SCREEN_W = 410;
 constexpr int SCREEN_H = 502;
 constexpr int SCAN_ROWS = 4;
 constexpr int KEY_MAX = 33;
+constexpr int NETWORK_SLOTS = 2;
 constexpr int KEY_W = 52;
 constexpr int KEY_H = 68;
 constexpr int KEY_GAP = 6;
@@ -56,10 +58,12 @@ char password[65];
 char scan_ssid[SCAN_ROWS][33];
 int8_t scan_rssi[SCAN_ROWS];
 int scan_count;
-char shown_main_ssid[48];
+char shown_main_net[NETWORK_SLOTS][48];
 char shown_main_state[48];
 char shown_main_ip[24];
-uni_scene::Node main_ssid;
+uni_scene::Node main_net[NETWORK_SLOTS];
+int shown_main_saved_mask = -1;
+int shown_main_selected = -1;
 uni_scene::Node main_state;
 uni_scene::Node main_ip;
 uni_scene::Node main_connect;
@@ -270,20 +274,40 @@ void set_mode(Mode next)
         scene->set_text_color(title, UI_COLOR_GREEN);
         scene->set_text_align(title, uni_scene::TextAlign::Center);
 
-        main_ssid = scene->create(root, uni_scene::Kind::Label);
-        scene->set_rect(main_ssid, {18, 84, 374, 34});
-        scene->set_font(main_ssid, &uni_font_cyr24);
-        scene->set_text_color(main_ssid, UI_COLOR_FG);
-        scene->set_text_align(main_ssid, uni_scene::TextAlign::Center);
+        for (int i = 0; i < NETWORK_SLOTS; i++) {
+            main_net[i] = scene->create(root, uni_scene::Kind::Button);
+            scene->set_rect(main_net[i], {18, 78 + i * 62, 374, 54});
+            const uni_scene::Style style = {UI_COLOR_BAR, UI_COLOR_DIM,
+                                            UI_COLOR_FG, 10, 1};
+            scene->set_style(main_net[i], style);
+            scene->set_font(main_net[i], &uni_font_cyr24);
+            scene->set_text_align(main_net[i], uni_scene::TextAlign::Center);
+            scene->set_on_event(main_net[i],
+                                [](void *user, uni_scene::Node,
+                                   uni_scene::EventCode code, int, int,
+                                   int) {
+                if (code != uni_scene::EventCode::Pressed) {
+                    return false;
+                }
+                const int slot = (int)(uintptr_t)user;
+                char ssid[33] = {};
+                if (!uni_wifi_get_saved_ssid(slot, ssid, sizeof(ssid))) {
+                    return true;
+                }
+                uni_wifi_select_slot(slot);
+                uni_app_request_redraw();
+                return true;
+            }, (void *)(uintptr_t)i);
+        }
 
         main_state = scene->create(root, uni_scene::Kind::Label);
-        scene->set_rect(main_state, {18, 128, 374, 34});
+        scene->set_rect(main_state, {18, 204, 374, 30});
         scene->set_font(main_state, &uni_font_cyr24);
         scene->set_text_color(main_state, UI_COLOR_BLUE);
         scene->set_text_align(main_state, uni_scene::TextAlign::Center);
 
         main_ip = scene->create(root, uni_scene::Kind::Label);
-        scene->set_rect(main_ip, {18, 170, 374, 30});
+        scene->set_rect(main_ip, {18, 236, 374, 28});
         scene->set_font(main_ip, &uni_font_cyr24);
         scene->set_text_color(main_ip, UI_COLOR_DIM);
         scene->set_text_align(main_ip, uni_scene::TextAlign::Center);
@@ -372,7 +396,11 @@ void set_mode(Mode next)
         scene->set_visible(main_disconnect, connected);
         scene->set_visible(main_ota, connected);
 
-        shown_main_ssid[0] = '\0';
+        for (int i = 0; i < NETWORK_SLOTS; i++) {
+            shown_main_net[i][0] = '\0';
+        }
+        shown_main_saved_mask = -1;
+        shown_main_selected = -1;
         shown_main_state[0] = '\0';
         shown_main_ip[0] = '\0';
     } else if (mode == Mode::SCAN) {
@@ -609,13 +637,9 @@ void update_main(void)
     if (!scene || mode != Mode::MAIN || !creds_present) {
         return;
     }
-    char ssid[33] = {};
     char ip[16] = {};
     uni_wifi_state_t state = UNI_WIFI_IDLE;
-    uni_wifi_get_status(&state, ssid, sizeof(ssid), ip, sizeof(ip));
-    if (state == UNI_WIFI_CONNECTED) {
-        creds_present = true;
-    }
+    uni_wifi_get_status(&state, nullptr, 0, ip, sizeof(ip));
     const bool connected = state == UNI_WIFI_CONNECTED ||
                            state == UNI_WIFI_OTA_NO_UPDATE;
     const int connected_value = connected ? 1 : 0;
@@ -626,14 +650,43 @@ void update_main(void)
         scene->set_visible(main_disconnect, connected);
         scene->set_visible(main_ota, connected);
     }
+
+    const int selected = uni_wifi_get_selected_slot();
+    int saved_mask = 0;
     char text[64];
-    if (ssid[0]) {
-        snprintf(text, sizeof(text), "SSID: %s", ssid);
-    } else {
-        snprintf(text, sizeof(text), "SSID: НЕ ЗАДАН");
+    for (int i = 0; i < NETWORK_SLOTS; i++) {
+        char ssid[33] = {};
+        const bool saved = uni_wifi_get_saved_ssid(i, ssid, sizeof(ssid));
+        if (saved) {
+            saved_mask |= 1 << i;
+            snprintf(text, sizeof(text), "%d. %s", i + 1, ssid);
+        } else {
+            snprintf(text, sizeof(text), "%d. НЕТ СЕТИ", i + 1);
+        }
+        set_text_if_changed(main_net[i], shown_main_net[i],
+                            sizeof(shown_main_net[i]), text);
     }
-    set_text_if_changed(main_ssid, shown_main_ssid, sizeof(shown_main_ssid),
-                        text);
+
+    if (shown_main_saved_mask != saved_mask ||
+        shown_main_selected != selected) {
+        shown_main_saved_mask = saved_mask;
+        shown_main_selected = selected;
+        const uni_scene::Style normal = {UI_COLOR_BAR, UI_COLOR_DIM,
+                                         UI_COLOR_FG, 10, 1};
+        const uni_scene::Style selected_style = {
+            ui_color_be(21, 101, 192), ui_color_be(21, 101, 192),
+            ui_color_be(255, 255, 255), 10, 0};
+        const uni_scene::Style empty = {UI_COLOR_BG, UI_COLOR_DIM,
+                                        UI_COLOR_DIM, 10, 1};
+        for (int i = 0; i < NETWORK_SLOTS; i++) {
+            const bool saved = (saved_mask & (1 << i)) != 0;
+            const bool is_selected = saved && i == selected;
+            scene->set_style(main_net[i],
+                             !saved ? empty
+                                    : (is_selected ? selected_style : normal));
+        }
+    }
+
     set_text_if_changed(main_state, shown_main_state, sizeof(shown_main_state),
                         uni_wifi_state_text(state));
     if (ip[0]) {

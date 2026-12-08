@@ -26,8 +26,13 @@ namespace {
 
 constexpr const char *TAG = "UNI_WIFI";
 constexpr const char *NVS_NAMESPACE = "settings";
+constexpr int WIFI_SLOT_COUNT = 2;
 constexpr const char *KEY_SSID = "wifi_ssid";
 constexpr const char *KEY_PASSWORD = "wifi_pass";
+constexpr const char *KEY_SSID_SLOTS[WIFI_SLOT_COUNT] = {
+    "wifi_ssid_1", "wifi_ssid_2"};
+constexpr const char *KEY_PASSWORD_SLOTS[WIFI_SLOT_COUNT] = {
+    "wifi_pass_1", "wifi_pass_2"};
 constexpr const char *KEY_OTA_URL = "ota_url";
 constexpr const char *KEY_OTA_SUCCESS = "ota_success";
 constexpr const char *KEY_OTA_SERVER_VERSION = "ota_server_version";
@@ -50,6 +55,7 @@ bool s_wifi_started;
 bool s_deiniting;
 bool s_busy;
 int s_retry;
+int s_selected_slot;
 uni_wifi_state_t s_state = UNI_WIFI_IDLE;
 char s_ssid[33];
 char s_ip[16];
@@ -117,24 +123,101 @@ void read_nvs_string(const char *key, char *out, size_t len)
     nvs_close(handle);
 }
 
-bool load_credentials(char *ssid, size_t ssid_len, char *password,
-                      size_t password_len)
+bool load_credentials_slot(int slot, char *ssid, size_t ssid_len,
+                           char *password, size_t password_len)
+{
+    if (slot < 0 || slot >= WIFI_SLOT_COUNT) {
+        if (ssid && ssid_len) ssid[0] = '\0';
+        if (password && password_len) password[0] = '\0';
+        return false;
+    }
+    read_nvs_string(KEY_SSID_SLOTS[slot], ssid, ssid_len);
+    read_nvs_string(KEY_PASSWORD_SLOTS[slot], password, password_len);
+    return ssid && ssid[0] != '\0';
+}
+
+bool load_legacy_credentials(char *ssid, size_t ssid_len, char *password,
+                             size_t password_len)
 {
     read_nvs_string(KEY_SSID, ssid, ssid_len);
     read_nvs_string(KEY_PASSWORD, password, password_len);
-    return ssid[0] != '\0';
+    return ssid && ssid[0] != '\0';
 }
 
-void save_credentials(const char *ssid, const char *password)
+void save_credentials_slot(int slot, const char *ssid, const char *password)
 {
+    if (slot < 0 || slot >= WIFI_SLOT_COUNT) {
+        return;
+    }
     nvs_handle_t handle;
     if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) {
         return;
     }
-    nvs_set_str(handle, KEY_SSID, ssid ? ssid : "");
-    nvs_set_str(handle, KEY_PASSWORD, password ? password : "");
+    nvs_set_str(handle, KEY_SSID_SLOTS[slot], ssid ? ssid : "");
+    nvs_set_str(handle, KEY_PASSWORD_SLOTS[slot], password ? password : "");
     nvs_commit(handle);
     nvs_close(handle);
+}
+
+void migrate_legacy_credentials(void)
+{
+    char ssid[33] = {};
+    char password[65] = {};
+    if (!load_legacy_credentials(ssid, sizeof(ssid), password,
+                                 sizeof(password))) {
+        return;
+    }
+    char slot_ssid[33] = {};
+    char slot_password[65] = {};
+    if (!load_credentials_slot(0, slot_ssid, sizeof(slot_ssid), slot_password,
+                               sizeof(slot_password))) {
+        save_credentials_slot(0, ssid, password);
+    }
+}
+
+int find_saved_slot(const char *ssid)
+{
+    if (!ssid || !ssid[0]) {
+        return -1;
+    }
+    for (int i = 0; i < WIFI_SLOT_COUNT; i++) {
+        char slot_ssid[33] = {};
+        char slot_password[65] = {};
+        if (load_credentials_slot(i, slot_ssid, sizeof(slot_ssid),
+                                  slot_password, sizeof(slot_password)) &&
+            strcmp(slot_ssid, ssid) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int choose_save_slot(const char *ssid)
+{
+    const int existing = find_saved_slot(ssid);
+    if (existing >= 0) {
+        return existing;
+    }
+    lock();
+    const int selected = s_selected_slot;
+    unlock();
+    if (selected >= 0 && selected < WIFI_SLOT_COUNT) {
+        char slot_ssid[33] = {};
+        char slot_password[65] = {};
+        if (!load_credentials_slot(selected, slot_ssid, sizeof(slot_ssid),
+                                   slot_password, sizeof(slot_password))) {
+            return selected;
+        }
+    }
+    for (int i = 0; i < WIFI_SLOT_COUNT; i++) {
+        char slot_ssid[33] = {};
+        char slot_password[65] = {};
+        if (!load_credentials_slot(i, slot_ssid, sizeof(slot_ssid),
+                                   slot_password, sizeof(slot_password))) {
+            return i;
+        }
+    }
+    return selected >= 0 && selected < WIFI_SLOT_COUNT ? selected : 0;
 }
 
 void clear_ota_success(void)
@@ -440,10 +523,11 @@ esp_err_t wifi_scan_impl(void)
 
 void connect_task(void *arg)
 {
-    (void)arg;
+    const int slot = (int)(intptr_t)arg;
     char ssid[33] = {};
     char password[65] = {};
-    if (!load_credentials(ssid, sizeof(ssid), password, sizeof(password))) {
+    if (!load_credentials_slot(slot, ssid, sizeof(ssid), password,
+                               sizeof(password))) {
         set_state(UNI_WIFI_ERROR);
         lock();
         s_busy = false;
@@ -496,7 +580,11 @@ void connect_ap_task(void *arg)
     set_state(UNI_WIFI_CONNECTING);
     const esp_err_t err = wifi_connect_impl(job->ssid, job->password);
     if (err == ESP_OK) {
-        save_credentials(job->ssid, job->password);
+        const int slot = choose_save_slot(job->ssid);
+        save_credentials_slot(slot, job->ssid, job->password);
+        lock();
+        s_selected_slot = slot;
+        unlock();
     }
     set_state(err == ESP_OK ? UNI_WIFI_CONNECTED : UNI_WIFI_ERROR);
     lock();
@@ -722,21 +810,66 @@ esp_err_t uni_wifi_init(void)
             return ESP_ERR_NO_MEM;
         }
     }
-    char ssid[33];
-    char password[65];
-    if (load_credentials(ssid, sizeof(ssid), password, sizeof(password))) {
-        lock();
-        snprintf(s_ssid, sizeof(s_ssid), "%s", ssid);
-        unlock();
+    migrate_legacy_credentials();
+
+    char ssid[33] = {};
+    char password[65] = {};
+    int default_slot = 0;
+    if (!load_credentials_slot(0, ssid, sizeof(ssid), password,
+                               sizeof(password))) {
+        char second_ssid[33] = {};
+        char second_password[65] = {};
+        if (load_credentials_slot(1, second_ssid, sizeof(second_ssid),
+                                  second_password, sizeof(second_password))) {
+            snprintf(ssid, sizeof(ssid), "%s", second_ssid);
+            default_slot = 1;
+        }
     }
+    lock();
+    s_selected_slot = default_slot;
+    snprintf(s_ssid, sizeof(s_ssid), "%s", ssid);
+    unlock();
     return ESP_OK;
 }
 
 bool uni_wifi_has_credentials(void)
 {
-    char ssid[33];
-    char password[65];
-    return load_credentials(ssid, sizeof(ssid), password, sizeof(password));
+    for (int i = 0; i < WIFI_SLOT_COUNT; i++) {
+        char ssid[33] = {};
+        char password[65] = {};
+        if (load_credentials_slot(i, ssid, sizeof(ssid), password,
+                                  sizeof(password))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool uni_wifi_get_saved_ssid(int slot, char *out, size_t len)
+{
+    if (!out || len == 0) {
+        return false;
+    }
+    char password[65] = {};
+    return load_credentials_slot(slot, out, len, password, sizeof(password));
+}
+
+int uni_wifi_get_selected_slot(void)
+{
+    lock();
+    const int slot = s_selected_slot;
+    unlock();
+    return slot;
+}
+
+void uni_wifi_select_slot(int slot)
+{
+    if (slot < 0 || slot >= WIFI_SLOT_COUNT) {
+        return;
+    }
+    lock();
+    s_selected_slot = slot;
+    unlock();
 }
 
 void uni_wifi_get_ssid(char *out, size_t len)
@@ -788,7 +921,11 @@ esp_err_t uni_wifi_connect(void)
     if (uni_wifi_get_state() == UNI_WIFI_CONNECTED) {
         return ESP_OK;
     }
-    return start_task(connect_task, "UNI_WIFI_CONN");
+    lock();
+    const int slot = s_selected_slot;
+    unlock();
+    return start_task_arg(connect_task, "UNI_WIFI_CONN",
+                          (void *)(intptr_t)slot);
 }
 
 esp_err_t uni_wifi_disconnect(void)
