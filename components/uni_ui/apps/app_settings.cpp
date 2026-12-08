@@ -4,6 +4,7 @@
 #include "uni_imu.h"
 #include "settings_timezones.h"
 #include "uni_scene.h"
+#include "uni_ui.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -85,6 +86,17 @@ static uni_scene::Node page_hour;
 static uni_scene::Node page_minute;
 static uni_scene::Node page_sync_button;
 static bool page_scene_built;
+
+enum {
+    WHEEL_FOCUS_DAY = 0,
+    WHEEL_FOCUS_MONTH,
+    WHEEL_FOCUS_YEAR,
+    WHEEL_FOCUS_HOUR,
+    WHEEL_FOCUS_MINUTE,
+    WHEEL_FOCUS_COUNT,
+};
+
+static int wheel_focus = WHEEL_FOCUS_HOUR;
 
 static bool settings_commit_datetime(void);
 static void page_scene_sync_from_settings(void);
@@ -769,6 +781,78 @@ static void settings_scene_commit_if_idle(void)
     }
 }
 
+static uni_scene::Node wheel_focus_node(int focus)
+{
+    switch (focus) {
+    case WHEEL_FOCUS_DAY:
+        return page_day;
+    case WHEEL_FOCUS_MONTH:
+        return page_month;
+    case WHEEL_FOCUS_YEAR:
+        return page_year;
+    case WHEEL_FOCUS_HOUR:
+        return page_hour;
+    case WHEEL_FOCUS_MINUTE:
+        return page_minute;
+    default:
+        return 0;
+    }
+}
+
+static void wheel_focus_apply(void)
+{
+    if (!page_scene_built || !page_scene) {
+        return;
+    }
+    for (int i = 0; i < WHEEL_FOCUS_COUNT; i++) {
+        const uni_scene::Node node = wheel_focus_node(i);
+        if (i == wheel_focus) {
+            page_scene->set_border(node, 3, UI_COLOR_PINK);
+        } else {
+            page_scene->set_border(node, 0, 0);
+        }
+    }
+}
+
+static void wheel_focus_set(int focus)
+{
+    if (focus < 0 || focus >= WHEEL_FOCUS_COUNT || focus == wheel_focus) {
+        return;
+    }
+    wheel_focus = focus;
+    wheel_focus_apply();
+    uni_app_request_redraw();
+}
+
+static void wheel_focus_at(int x, int y)
+{
+    if (!page_scene_built || !page_scene) {
+        return;
+    }
+    const uni_scene::Node hit = page_scene->hit_test(x, y);
+    for (int i = 0; i < WHEEL_FOCUS_COUNT; i++) {
+        if (hit == wheel_focus_node(i)) {
+            wheel_focus_set(i);
+            return;
+        }
+    }
+}
+
+static void settings_adjust_focused(int delta)
+{
+    if (!page_scene_built || !page_scene) {
+        return;
+    }
+    const uni_scene::Node node = wheel_focus_node(wheel_focus);
+    if (!node) {
+        return;
+    }
+    page_scene->set_wheel_selected(node,
+                                   page_scene->wheel_selected(node) + delta);
+    settings_scene_commit_if_idle();
+    uni_app_request_redraw();
+}
+
 static void settings_state_refresh(void)
 {
     time_t now = time(NULL);
@@ -796,12 +880,16 @@ void ui_settings_app_enter(ui_app_ctx_t *ctx)
     settings_state_refresh();
     page_scene_build();
     page_scene_sync_from_settings();
+    wheel_focus = WHEEL_FOCUS_HOUR;
+    wheel_focus_apply();
     display_scene_build();
     display_scene_sync_values();
     power_scene_build();
     power_scene_update();
     calib_scene_build();
     settings_dirty = false;
+    (void)uni_ui_boot_event();
+    (void)uni_ui_pwr_event();
 }
 
 bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
@@ -908,6 +996,9 @@ bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
             uni_app_request_redraw();
         }
         if (page_handled) {
+            if (phase == UI_TOUCH_UP && abs(dx) < 10 && abs(dy) < 10) {
+                wheel_focus_at(x, y);
+            }
             settings_scene_commit_if_idle();
             return true;
         }
@@ -1032,6 +1123,19 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
         }
     }
 
+    if (!ctx->snapshot) {
+        const uint8_t boot_events = uni_ui_boot_event();
+        const uint8_t pwr_events = uni_ui_pwr_event();
+        if (page1_visible && pager.offset() < 1.0f) {
+            if (boot_events & UNI_BOOT_CLICK) {
+                settings_adjust_focused(1);
+            }
+            if (pwr_events & UNI_PWR_CLICK) {
+                settings_adjust_focused(-1);
+            }
+        }
+    }
+
     tz_scene_build();
     if (tz_scene && page2_visible) {
         tz_scene->set_rect(tz_scene->root(), {0, page2_y, width, height});
@@ -1095,6 +1199,13 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
     const int bottom_cy = BOTTOM_Y + 5 + WHEEL_H / 2 + page1_y;
     ui.circle(205, bottom_cy - 8, 3, t->fg);
     ui.circle(205, bottom_cy + 8, 3, t->fg);
+
+    if (page1_visible) {
+        const int key_x = 344;
+        const int key_y = BOTTOM_Y + 6 + page1_y;
+        ui.font(&uni_font_cyr36, key_x, key_y, UI_COLOR_BLUE, "+");
+        ui.font(&uni_font_cyr36, key_x, key_y + 48, UI_COLOR_BLUE, "-");
+    }
 
     /* Page 2: timezone, copied from Brookesia Settings. */
     const int tz_title_y = page2_y + 20;

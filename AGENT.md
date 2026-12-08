@@ -37,13 +37,15 @@ const float screen_ay =  ax;
 
 ### Быстрый старт
 
+Всегда после изменений сразу собирать и прошивать устройство.
+
 ```powershell
 & "C:\esp\v5.4.4\esp-idf\export.ps1"
 idf.py build
-idf.py -p COM7 flash
+idf.py -p COM14 flash
 ```
 
-Перед прошивкой закрыть/убить VSCode-мониторы, иначе COM7 занят:
+Перед прошивкой закрыть/убить VSCode-мониторы, иначе COM14 занят:
 
 ```powershell
 Get-CimInstance Win32_Process |

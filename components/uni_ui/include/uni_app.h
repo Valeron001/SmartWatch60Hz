@@ -85,6 +85,8 @@ typedef struct {
     int box_h;
     int box_dy;
     uint16_t box_color;
+    int frame_w;
+    uint16_t frame_color;
     const uni_font_t *font;
     bool vertical;
     const char *label;
@@ -137,6 +139,8 @@ public:
     void circle(int x, int y, int r, uint16_t color);
     void arc(int x, int y, int w, int h, int thickness, uint16_t track,
              uint16_t fill, int percent);
+    void slider(int x, int y, int w, int h, int min_value, int max_value,
+                int value, uint16_t track, uint16_t fill, uint16_t knob);
     void image(int x, int y, int w, int h, const uint8_t *data, int stride,
                uint8_t format);
     void text(int x, int y, int scale, uint16_t color, const char *text);
@@ -164,6 +168,8 @@ extern const int UI_APP_COUNT;
 
 void uni_app_request_redraw(void);
 void uni_app_request_damage(int x0, int y0, int x1, int y1);
+int ui_slider_value_at(int x, int x0, int w, int min_value, int max_value,
+                       int step);
 bool uni_ui_snapshot_scene(uni_scene::Scene *scene, uint16_t *dst, int stride);
 
 void ui_scroll_app_enter(ui_app_ctx_t *ctx);

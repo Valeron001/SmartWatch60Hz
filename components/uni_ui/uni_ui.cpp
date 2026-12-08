@@ -757,6 +757,12 @@ static void ui_wheel_field_draw(ui_canvas_t *c, const ui_wheel_field_t *field)
         ui_draw_font(c, &uni_font_cyr24, x + 26, y + h / 2 - 12,
                      UI_COL_FG, field->label);
     }
+    if (field->frame_w > 0 && field->frame_color) {
+        const int fw = field->frame_w;
+        ui_fill_rrect(c, wheel_x - fw, wheel_y - fw,
+                      field->wheel_w + fw * 2, field->wheel_h + fw * 2,
+                      10 + fw, field->frame_color);
+    }
     ui_fill_rrect(c, wheel_x, wheel_y, field->wheel_w,
                   field->wheel_h, 10, UI_COL_FG);
     ui_wheel_draw(c, wheel_x, wheel_y, field->wheel_w, field->wheel_h,
@@ -1150,10 +1156,10 @@ static unitem *unitem_galaxy(unitem *items, int *count, int x, int y, int w, int
     unitem *it = unitem_alloc(items, count);
     if (!it) return NULL;
     it->kind = UNITEM_WHEEL_FIELD;
-    it->x = x;
-    it->y = y;
-    it->w = w;
-    it->h = h;
+    it->x = x - 4;
+    it->y = y - 4;
+    it->w = w + 8;
+    it->h = h + 8;
     it->widget = field;
     it->tag = tag;
     unitem_commit(it);
@@ -1450,6 +1456,34 @@ void UiBuilder::arc(int x, int y, int w, int h, int thickness,
     unitem *it = unitem_arc((unitem *)items_, count_, x, y, w, h, thickness,
                             track, fill, percent);
     apply_clip(it);
+}
+
+void UiBuilder::slider(int x, int y, int w, int h, int min_value,
+                       int max_value, int value, uint16_t track,
+                       uint16_t fill, uint16_t knob)
+{
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    const int track_h = 8;
+    const int track_y = y + (h - track_h) / 2;
+    const int range = max_value - min_value;
+    int fill_w = range > 0 ? (value - min_value) * w / range : 0;
+    if (fill_w < 0) fill_w = 0;
+    if (fill_w > w) fill_w = w;
+
+    rrect(x, track_y, w, track_h, track_h / 2, track);
+    if (fill_w > 0) {
+        rrect(x, track_y, fill_w, track_h, track_h / 2, fill);
+    }
+
+    int knob_r = h / 2 - 5;
+    if (knob_r < 8) knob_r = 8;
+    if (knob_r > 14) knob_r = 14;
+    int knob_x = x + fill_w;
+    if (knob_x < x + knob_r) knob_x = x + knob_r;
+    if (knob_x > x + w - knob_r) knob_x = x + w - knob_r;
+    circle(knob_x, y + h / 2, knob_r, knob);
 }
 
 void UiBuilder::image(int x, int y, int w, int h, const uint8_t *data,
@@ -1873,6 +1907,28 @@ void uni_app_request_damage(int x0, int y0, int x1, int y1)
         return;
     }
     ui_mark_damage(x0, y0, x1, y1);
+}
+
+int ui_slider_value_at(int x, int x0, int w, int min_value, int max_value,
+                       int step)
+{
+    if (max_value < min_value) {
+        const int swap = min_value;
+        min_value = max_value;
+        max_value = swap;
+    }
+    int value = min_value;
+    if (w > 1) {
+        value = min_value + (x - x0) * (max_value - min_value) / (w - 1);
+    }
+    if (value < min_value) value = min_value;
+    if (value > max_value) value = max_value;
+    if (step > 1) {
+        value = min_value +
+                ((value - min_value + step / 2) / step) * step;
+        if (value > max_value) value = max_value;
+    }
+    return value;
 }
 
 static bool ui_any_dirty(void)
@@ -2334,7 +2390,9 @@ void uni_settings_set_volume_percent(int percent)
 
 static bool ui_boot_prev;
 static bool ui_boot_off;
+static bool ui_boot_reported;
 static uint32_t ui_boot_press_ms;
+static volatile uint8_t ui_boot_events;
 
 static void ui_state_init(void)
 {
@@ -2451,6 +2509,8 @@ static void ui_boot_init(void)
     gpio_config(&cfg);
     ui_boot_prev = gpio_get_level(UI_BOOT_GPIO) == 0;
     ui_boot_off = false;
+    ui_boot_reported = ui_boot_prev;
+    ui_boot_events = 0;
     ui_boot_press_ms = ui_now_ms();
 }
 
@@ -2463,14 +2523,26 @@ static void ui_boot_poll(void)
     const uint32_t now = ui_now_ms();
     if (pressed && !ui_boot_prev) {
         ui_boot_press_ms = now;
+        ui_boot_reported = false;
     }
     ui_boot_prev = pressed;
     if (!pressed || (uint32_t)(now - ui_boot_press_ms) < UI_BOOT_DEBOUNCE_MS) {
         return;
     }
+    if (ui_boot_reported) {
+        return;
+    }
+    ui_boot_reported = true;
     if (ui_screen == UI_SCREEN_WATCH || ui_screen == UI_SCREEN_LAUNCHER) {
         ui_power_off();
+    } else if (ui_screen == UI_SCREEN_APP) {
+        __atomic_fetch_or(&ui_boot_events, UNI_BOOT_CLICK, __ATOMIC_RELAXED);
     }
+}
+
+uint8_t uni_ui_boot_event(void)
+{
+    return __atomic_exchange_n(&ui_boot_events, 0, __ATOMIC_RELAXED);
 }
 
 static void ui_set_demo_time(void)

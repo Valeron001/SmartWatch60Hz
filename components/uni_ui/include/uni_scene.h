@@ -133,6 +133,7 @@ public:
     int wheel_selected(Node node) const;
     bool wheel_busy(Node node) const;
     void set_slider(Node node, int min_value, int max_value, int value);
+    void set_slider_step(Node node, int step);
     void set_slider_colors(Node node, uint16_t track, uint16_t fill,
                            uint16_t knob);
     void set_on_value(Node node, ValueCallback callback, void *user);
@@ -202,6 +203,7 @@ private:
         int value_min;
         int value_max;
         int value;
+        int value_step;
         int arc_thickness;
         bool switch_on;
         const uint8_t *image;

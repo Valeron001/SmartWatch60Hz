@@ -18,6 +18,21 @@ static int wrap_index(int value, int count)
     return v < 0 ? v + count : v;
 }
 
+static int slider_snap(int value, int min_value, int max_value, int step)
+{
+    if (max_value < min_value) {
+        max_value = min_value;
+    }
+    if (value < min_value) value = min_value;
+    if (value > max_value) value = max_value;
+    if (step > 1) {
+        value = min_value +
+                ((value - min_value + step / 2) / step) * step;
+        if (value > max_value) value = max_value;
+    }
+    return value;
+}
+
 Scene::Scene() : wrap_count_(0), root_(0), layout_dirty_(true), redraw_requested_(false), touch_capture_(0), scroll_capture_(0), scroll_inertia_(0), scroll_target_(0), wheel_capture_(0), wheel_inertia_(0), slider_capture_(0), switch_capture_(0), event_capture_(0), event_moved_(false), wheel_start_y(0), wheel_start_offset(0.0f), scroll_start_y(0), scroll_start_offset(0), scroll_last_y(0), scroll_last_us(0), scroll_velocity(0.0f), scroll_moved(false)
 {
     memset(nodes_, 0, sizeof(nodes_));
@@ -564,11 +579,25 @@ void Scene::set_slider(Node node, int min_value, int max_value, int value)
     }
     n->value_min = min_value;
     n->value_max = max_value;
-    if (value < min_value) value = min_value;
-    if (value > max_value) value = max_value;
-    n->value = value;
+    n->value = slider_snap(value, min_value, max_value, n->value_step);
     n->damage_dirty = true;
     mark_dirty();
+}
+
+void Scene::set_slider_step(Node node, int step)
+{
+    NodeData *n = resolve(node);
+    if (!n) {
+        return;
+    }
+    n->value_step = step > 0 ? step : 0;
+    const int value = slider_snap(n->value, n->value_min, n->value_max,
+                                  n->value_step);
+    if (value != n->value) {
+        n->value = value;
+        n->damage_dirty = true;
+        mark_dirty();
+    }
 }
 
 void Scene::set_slider_colors(Node node, uint16_t track, uint16_t fill,
@@ -750,8 +779,7 @@ void Scene::update_slider(int index, int x)
     }
     int next = n.value_min +
                (x - left) * (n.value_max - n.value_min) / width;
-    if (next < n.value_min) next = n.value_min;
-    if (next > n.value_max) next = n.value_max;
+    next = slider_snap(next, n.value_min, n.value_max, n.value_step);
     if (next == n.value) {
         return;
     }
@@ -1513,6 +1541,8 @@ void Scene::emit_node(int index, UiBuilder &ui)
         }
         n.wheel_field.label = nullptr;
         n.wheel_field.wheel = &n.wheel;
+        n.wheel_field.frame_w = n.border;
+        n.wheel_field.frame_color = n.border_color;
         if (n.wheel_field.box_w <= 0) n.wheel_field.box_w = w - 20;
         if (n.wheel_field.box_h <= 0) n.wheel_field.box_h = h / 3;
         ui.wheel_field(n.id, &n.wheel_field, n.wheel_tag);
@@ -1713,6 +1743,7 @@ void Scene::emit(UiBuilder &ui)
         }
         const bool text_node = (Kind)n.kind == Kind::Label ||
                                (Kind)n.kind == Kind::Button;
+        const int dmargin = (Kind)n.kind == Kind::Wheel ? 4 : 0;
         const bool now_visible = is_effectively_visible(i);
         const bool bounds_changed =
             !n.prev_valid || n.prev_x != n.global_x || n.prev_y != n.global_y ||
@@ -1723,9 +1754,9 @@ void Scene::emit(UiBuilder &ui)
                 uni_app_request_damage(0, n.prev_y, scene_w - 1,
                                        n.prev_y + n.prev_h - 1);
             } else {
-                uni_app_request_damage(n.prev_x, n.prev_y,
-                                       n.prev_x + n.prev_w - 1,
-                                       n.prev_y + n.prev_h - 1);
+                uni_app_request_damage(n.prev_x - dmargin, n.prev_y - dmargin,
+                                       n.prev_x + n.prev_w - 1 + dmargin,
+                                       n.prev_y + n.prev_h - 1 + dmargin);
             }
         }
         if (now_visible &&
@@ -1735,9 +1766,9 @@ void Scene::emit(UiBuilder &ui)
                 uni_app_request_damage(0, n.global_y, scene_w - 1,
                                        n.global_y + n.global_h - 1);
             } else {
-                uni_app_request_damage(n.global_x, n.global_y,
-                                       n.global_x + n.global_w - 1,
-                                       n.global_y + n.global_h - 1);
+                uni_app_request_damage(n.global_x - dmargin, n.global_y - dmargin,
+                                       n.global_x + n.global_w - 1 + dmargin,
+                                       n.global_y + n.global_h - 1 + dmargin);
             }
         }
         n.prev_x = n.global_x;
