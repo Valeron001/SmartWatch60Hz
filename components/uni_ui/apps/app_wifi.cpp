@@ -62,6 +62,11 @@ char shown_main_ip[24];
 uni_scene::Node main_ssid;
 uni_scene::Node main_state;
 uni_scene::Node main_ip;
+uni_scene::Node main_connect;
+uni_scene::Node main_scan;
+uni_scene::Node main_disconnect;
+uni_scene::Node main_ota;
+int shown_main_connected = -1;
 uni_scene::Node scan_status;
 uni_scene::Node scan_rows[SCAN_ROWS];
 uni_scene::Node kbd_pwd;
@@ -242,8 +247,8 @@ void set_mode(Mode next)
             const uni_scene::Style style = {UI_COLOR_BLUE, UI_COLOR_BG,
                                             UI_COLOR_BG, 12, 0};
             scene->set_style(scan, style);
-            scene->set_text(scan, "СКАНИРОВАТЬ");
-            scene->set_font(scan, &uni_font_cyr24);
+            scene->set_text(scan, "SCAN");
+            scene->set_font(scan, &uni_font_cyr36);
             scene->set_on_event(scan, [](void *, uni_scene::Node,
                                           uni_scene::EventCode code, int,
                                           int, int) {
@@ -283,16 +288,16 @@ void set_mode(Mode next)
         scene->set_text_color(main_ip, UI_COLOR_DIM);
         scene->set_text_align(main_ip, uni_scene::TextAlign::Center);
 
-        uni_scene::Node connect = scene->create(root, uni_scene::Kind::Button);
-        scene->set_rect(connect, {18, 280, 374, 64});
+        main_connect = scene->create(root, uni_scene::Kind::Button);
+        scene->set_rect(main_connect, {18, 280, 374, 64});
         const uni_scene::Style cstyle = {UI_COLOR_GREEN, UI_COLOR_BG,
                                          UI_COLOR_BG, 12, 0};
-        scene->set_style(connect, cstyle);
-        scene->set_text(connect, "CONNECT");
-        scene->set_font(connect, &uni_font_cyr36);
-        scene->set_on_event(connect, [](void *, uni_scene::Node,
-                                         uni_scene::EventCode code, int,
-                                         int, int) {
+        scene->set_style(main_connect, cstyle);
+        scene->set_text(main_connect, "CONNECT");
+        scene->set_font(main_connect, &uni_font_cyr36);
+        scene->set_on_event(main_connect, [](void *, uni_scene::Node,
+                                             uni_scene::EventCode code, int,
+                                             int, int) {
             if (code == uni_scene::EventCode::Pressed) {
                 uni_wifi_connect();
                 uni_app_request_redraw();
@@ -301,16 +306,53 @@ void set_mode(Mode next)
             return false;
         }, nullptr);
 
-        uni_scene::Node ota = scene->create(root, uni_scene::Kind::Button);
-        scene->set_rect(ota, {18, 366, 374, 64});
+        main_scan = scene->create(root, uni_scene::Kind::Button);
+        scene->set_rect(main_scan, {18, 366, 374, 64});
+        const uni_scene::Style sstyle = {UI_COLOR_BLUE, UI_COLOR_BG,
+                                         UI_COLOR_BG, 12, 0};
+        scene->set_style(main_scan, sstyle);
+        scene->set_text(main_scan, "SCAN");
+        scene->set_font(main_scan, &uni_font_cyr36);
+        scene->set_on_event(main_scan, [](void *, uni_scene::Node,
+                                          uni_scene::EventCode code, int,
+                                          int, int) {
+            if (code == uni_scene::EventCode::Pressed) {
+                uni_wifi_scan_start();
+                pending_target = Mode::SCAN;
+                pending_mode = true;
+                return true;
+            }
+            return false;
+        }, nullptr);
+
+        main_disconnect = scene->create(root, uni_scene::Kind::Button);
+        scene->set_rect(main_disconnect, {18, 280, 374, 64});
+        const uni_scene::Style dstyle = {ui_color_be(183, 28, 28),
+                                         UI_COLOR_BG, UI_COLOR_BG, 12, 0};
+        scene->set_style(main_disconnect, dstyle);
+        scene->set_text(main_disconnect, "DISCONNECT");
+        scene->set_font(main_disconnect, &uni_font_cyr36);
+        scene->set_on_event(main_disconnect, [](void *, uni_scene::Node,
+                                                uni_scene::EventCode code,
+                                                int, int, int) {
+            if (code == uni_scene::EventCode::Pressed) {
+                uni_wifi_disconnect();
+                uni_app_request_redraw();
+                return true;
+            }
+            return false;
+        }, nullptr);
+
+        main_ota = scene->create(root, uni_scene::Kind::Button);
+        scene->set_rect(main_ota, {18, 366, 374, 64});
         const uni_scene::Style ostyle = {UI_COLOR_BLUE, UI_COLOR_BG,
                                          UI_COLOR_BG, 12, 0};
-        scene->set_style(ota, ostyle);
-        scene->set_text(ota, "ОБНОВИТЬ ПРОШИВКУ");
-        scene->set_font(ota, &uni_font_cyr24);
-        scene->set_on_event(ota, [](void *, uni_scene::Node,
-                                     uni_scene::EventCode code, int,
-                                     int, int) {
+        scene->set_style(main_ota, ostyle);
+        scene->set_text(main_ota, "ОБНОВИТЬ ПРОШИВКУ");
+        scene->set_font(main_ota, &uni_font_cyr24);
+        scene->set_on_event(main_ota, [](void *, uni_scene::Node,
+                                         uni_scene::EventCode code, int,
+                                         int, int) {
             if (code == uni_scene::EventCode::Pressed) {
                 capture_ota_underlay_from_current();
                 uni_wifi_start_ota();
@@ -320,6 +362,15 @@ void set_mode(Mode next)
             }
             return false;
         }, nullptr);
+
+        const uni_wifi_state_t initial_state = uni_wifi_get_state();
+        const bool connected = initial_state == UNI_WIFI_CONNECTED ||
+                               initial_state == UNI_WIFI_OTA_NO_UPDATE;
+        shown_main_connected = connected ? 1 : 0;
+        scene->set_visible(main_connect, !connected);
+        scene->set_visible(main_scan, !connected);
+        scene->set_visible(main_disconnect, connected);
+        scene->set_visible(main_ota, connected);
 
         shown_main_ssid[0] = '\0';
         shown_main_state[0] = '\0';
@@ -370,7 +421,7 @@ void set_mode(Mode next)
         }
 
         uni_scene::Node scan = scene->create(root, uni_scene::Kind::Button);
-        scene->set_rect(scan, {18, 420, 374, 64});
+        scene->set_rect(scan, {18, 366, 374, 58});
         const uni_scene::Style style = {UI_COLOR_BLUE, UI_COLOR_BG,
                                         UI_COLOR_BG, 12, 0};
         scene->set_style(scan, style);
@@ -382,6 +433,24 @@ void set_mode(Mode next)
             if (code == uni_scene::EventCode::Pressed) {
                 uni_wifi_scan_start();
                 uni_app_request_redraw();
+                return true;
+            }
+            return false;
+        }, nullptr);
+
+        uni_scene::Node back = scene->create(root, uni_scene::Kind::Button);
+        scene->set_rect(back, {18, 432, 374, 58});
+        const uni_scene::Style back_style = {UI_COLOR_BAR, UI_COLOR_DIM,
+                                             UI_COLOR_FG, 12, 1};
+        scene->set_style(back, back_style);
+        scene->set_text(back, "НАЗАД");
+        scene->set_font(back, &uni_font_cyr24);
+        scene->set_on_event(back, [](void *, uni_scene::Node,
+                                     uni_scene::EventCode code, int, int,
+                                     int) {
+            if (code == uni_scene::EventCode::Pressed) {
+                pending_target = Mode::MAIN;
+                pending_mode = true;
                 return true;
             }
             return false;
@@ -546,6 +615,16 @@ void update_main(void)
     uni_wifi_get_status(&state, ssid, sizeof(ssid), ip, sizeof(ip));
     if (state == UNI_WIFI_CONNECTED) {
         creds_present = true;
+    }
+    const bool connected = state == UNI_WIFI_CONNECTED ||
+                           state == UNI_WIFI_OTA_NO_UPDATE;
+    const int connected_value = connected ? 1 : 0;
+    if (shown_main_connected != connected_value) {
+        shown_main_connected = connected_value;
+        scene->set_visible(main_connect, !connected);
+        scene->set_visible(main_scan, !connected);
+        scene->set_visible(main_disconnect, connected);
+        scene->set_visible(main_ota, connected);
     }
     char text[64];
     if (ssid[0]) {
@@ -744,6 +823,16 @@ void ui_wifi_app_enter(ui_app_ctx_t *ctx)
     uni_wifi_init();
     creds_present = uni_wifi_has_credentials();
     ota_boot_success = uni_wifi_consume_ota_success();
+    if (ota_boot_success) {
+        char current_version[32] = {};
+        char server_version[32] = {};
+        uni_wifi_get_ota_versions(current_version, sizeof(current_version),
+                                  server_version, sizeof(server_version));
+        if (server_version[0] != '\0' &&
+            strcmp(current_version, server_version) != 0) {
+            ota_boot_success = false;
+        }
+    }
     kbd_mode = KbdMode::LOWER;
     pending_mode = false;
     password[0] = '\0';

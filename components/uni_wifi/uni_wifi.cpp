@@ -656,7 +656,6 @@ void ota_task(void *arg)
     ESP_LOGI(TAG, "OTA URL: %s", url);
     const OtaOutcome outcome = perform_ota(url);
     if (outcome == OtaOutcome::Success) {
-        esp_ota_mark_app_valid_cancel_rollback();
         save_ota_success();
         set_state(UNI_WIFI_OTA_SUCCESS);
         lock();
@@ -790,6 +789,30 @@ esp_err_t uni_wifi_connect(void)
         return ESP_OK;
     }
     return start_task(connect_task, "UNI_WIFI_CONN");
+}
+
+esp_err_t uni_wifi_disconnect(void)
+{
+    if (!s_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    lock();
+    const uni_wifi_state_t state = s_state;
+    if (s_busy ||
+        (state != UNI_WIFI_CONNECTED && state != UNI_WIFI_OTA_NO_UPDATE)) {
+        unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_busy = true;
+    unlock();
+
+    wifi_deinit_impl();
+    set_state(UNI_WIFI_IDLE);
+
+    lock();
+    s_busy = false;
+    unlock();
+    return ESP_OK;
 }
 
 esp_err_t uni_wifi_scan_start(void)
