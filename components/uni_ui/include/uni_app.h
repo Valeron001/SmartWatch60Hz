@@ -10,6 +10,7 @@
 #define UI_APP_FLAG_CACHE 0x04u
 #define UI_APP_FLAG_SCENE_ONLY 0x08u
 #define UI_APP_FLAG_BACK_ANIM 0x10u
+#define UI_APP_FLAG_BACK_EASY 0x20u
 
 constexpr uint16_t ui_color_be(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -171,5 +172,6 @@ void uni_app_request_damage(int x0, int y0, int x1, int y1);
 int ui_slider_value_at(int x, int x0, int w, int min_value, int max_value,
                        int step);
 bool uni_ui_snapshot_scene(uni_scene::Scene *scene, uint16_t *dst, int stride);
+bool uni_ui_copy_current_frame(uint16_t *dst, int stride);
 
 void ui_scroll_app_enter(ui_app_ctx_t *ctx);

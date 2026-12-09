@@ -20,6 +20,7 @@ bool ui_ttcounter_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
                             int x, int y, int dx, int dy);
 bool ui_ttcounter_app_back(ui_app_ctx_t *ctx);
 bool ui_ttcounter_app_back_priority(ui_app_ctx_t *ctx);
+const uint16_t *ui_ttcounter_app_back_underlay(ui_app_ctx_t *ctx);
 void ui_wheel_app_enter(ui_app_ctx_t *ctx);
 void ui_wheel_app_layout(ui_app_ctx_t *ctx);
 bool ui_wheel_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
@@ -77,10 +78,12 @@ const ui_app_t UI_APPS[] = {
       ui_pong_app_enter, ui_pong_app_exit, ui_pong_app_layout, ui_pong_app_tap,
       nullptr, nullptr, ui_pong_app_touch, ui_pong_app_back,
       ui_pong_app_back_priority, ui_pong_app_back_underlay},
-    {"ttcounter", "TTC", "TT COUNTER", UI_COLOR_YELLOW, UI_APP_FLAG_SCROLL,
+    {"ttcounter", "TTC", "TT COUNTER", UI_COLOR_YELLOW,
+     UI_APP_FLAG_SCROLL | UI_APP_FLAG_BACK_ANIM | UI_APP_FLAG_BACK_EASY,
      ui_ttcounter_app_enter, ui_ttcounter_app_exit, ui_ttcounter_app_layout,
      nullptr, nullptr, ui_ttcounter_app_max, ui_ttcounter_app_touch,
-     ui_ttcounter_app_back, ui_ttcounter_app_back_priority},
+     ui_ttcounter_app_back, ui_ttcounter_app_back_priority,
+     ui_ttcounter_app_back_underlay},
     {"wheel", "WHL", "SCENE WHEEL", UI_COLOR_PURPLE,
      UI_APP_FLAG_SCENE_ONLY,
      ui_wheel_app_enter, nullptr, ui_wheel_app_layout, nullptr,

@@ -1,13 +1,27 @@
 #include "uni_app.h"
 #include "uni_font.h"
 #include "brookesia_fonts.h"
+#include "uni_ui.h"
+#include "uni_settings.h"
+#include "uni_wifi.h"
+#include "uni_ttcounter_ble.h"
 
 #include <stdio.h>
 #include <string.h>
 
 #include <nvs.h>
 
+#include "driver/gpio.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+extern "C" const uint8_t tt_serve1_bin_start[]
+    asm("_binary_tt_serve1_bin_start");
+extern "C" const uint8_t tt_serve2_bin_start[]
+    asm("_binary_tt_serve2_bin_start");
 
 namespace {
 
@@ -30,9 +44,9 @@ constexpr int GAME_H = 70;
 constexpr int GAME_W = 250;
 
 constexpr int MODAL_X = 24;
-constexpr int MODAL_Y = 50;
+constexpr int MODAL_Y = 36;
 constexpr int MODAL_W = 362;
-constexpr int MODAL_H = 402;
+constexpr int MODAL_H = 430;
 constexpr int MODAL_SLIDER_X = MODAL_X + 24;
 constexpr int MODAL_SLIDER_Y = MODAL_Y + 100;
 constexpr int MODAL_SLIDER_W = MODAL_W - 48;
@@ -42,7 +56,8 @@ constexpr int MODAL_BTN_W = MODAL_W - 40;
 constexpr int MODAL_BTN_H = 50;
 constexpr int MODAL_BAL_Y = MODAL_Y + 158;
 constexpr int MODAL_VIB_Y = MODAL_Y + 222;
-constexpr int MODAL_BACK_Y = MODAL_Y + 308;
+constexpr int MODAL_SIDE_Y = MODAL_Y + 286;
+constexpr int MODAL_BACK_Y = MODAL_Y + 350;
 constexpr int MODAL_BACK_W = 180;
 constexpr int MODAL_BACK_H = 56;
 
@@ -57,6 +72,32 @@ constexpr int INSTR_PAD_BOTTOM = 28;
 constexpr int WINS_MIN = 1;
 constexpr int WINS_MAX = 21;
 
+constexpr int GAME_HALF_W = SCREEN_W / 2;
+constexpr int GAME_SETS_Y = 74;
+constexpr int GAME_SCORE_Y = 200;
+constexpr int GAME_NAME_Y = 411;
+constexpr int SERVE_W = 58;
+constexpr int SERVE_H = 66;
+constexpr int SERVE_Y = 313;
+constexpr int SERVE_X_LEFT = 46;
+constexpr int SERVE_X_RIGHT = 306;
+constexpr int GAME_SET_WIN_MS = 7000;
+constexpr int GAME_EXIT_MS = 10000;
+constexpr int GAME_SIDE_ALERT_MS = 25000;
+constexpr int GAME_HISTORY_SIZE = 64;
+constexpr int VIBRO_GPIO = 18;
+constexpr uint32_t PHONE_BUTTON_GATE_US = 2000000;
+constexpr uint32_t BATTERY_NOTIFY_US = 60000000;
+constexpr uint32_t UNDO_MSG_US = 2000000;
+constexpr int UNDO_MSG_W = 300;
+constexpr int UNDO_MSG_H = 64;
+
+const uint16_t COL_GAME_BLUE = ui_color_be(11, 26, 46);
+const uint16_t COL_GAME_RED = ui_color_be(46, 11, 11);
+const uint16_t COL_SCORE = ui_color_be(224, 255, 224);
+const uint16_t COL_SETS = ui_color_be(255, 255, 255);
+const uint16_t COL_NAME = ui_color_be(176, 196, 222);
+const uint16_t COL_WINNER = ui_color_be(255, 215, 0);
 const uint16_t COL_PANEL = UI_COLOR_BAR;
 const uint16_t COL_PANEL_PRESSED = ui_color_be(36, 46, 58);
 const uint16_t COL_ROW_ACCENT = ui_color_be(34, 78, 122);
@@ -80,6 +121,7 @@ enum class Press : uint8_t {
     ModalBack,
     ModalBalance,
     ModalVibration,
+    ModalSide,
     GameMenu,
 };
 
@@ -91,9 +133,11 @@ enum : uint16_t {
     HIT_SLIDER,
     HIT_BALANCE,
     HIT_VIBRATION,
+    HIT_SIDE,
     HIT_MODAL_BACK,
     HIT_GAME_MENU,
     HIT_MODAL_BLOCK,
+    HIT_GAME_BLOCK,
 };
 
 struct RectI {
@@ -104,10 +148,11 @@ struct RectI {
 };
 
 struct State {
-    bool intuitive = true;
+    bool intuitive = false;
     bool display_device = false;
     bool balance = true;
     bool vibration = true;
+    bool side_switch = true;
     int max_wins = 5;
     bool modal = false;
     bool game = false;
@@ -117,7 +162,52 @@ struct State {
     Press press = Press::None;
 };
 
+struct GameHistory {
+    uint8_t score_p1;
+    uint8_t score_p2;
+    uint8_t sets_p1;
+    uint8_t sets_p2;
+    uint8_t serving;
+    uint8_t initial_server;
+    bool match_over;
+};
+
+struct GameState {
+    uint8_t score_p1;
+    uint8_t score_p2;
+    uint8_t sets_p1;
+    uint8_t sets_p2;
+    uint8_t serving;
+    uint8_t initial_server;
+    uint8_t total_points;
+    bool match_over;
+    uint8_t pending_winner;
+    uint32_t pending_us;
+    uint32_t match_over_us;
+    uint32_t side_alert_us;
+    bool side_alert_active;
+    uint8_t history_idx;
+    uint8_t history_count;
+    GameHistory history[GAME_HISTORY_SIZE];
+};
+
 State state;
+GameState game;
+uint32_t game_now_us;
+esp_timer_handle_t vibro_timer;
+bool vibro_configured;
+uint16_t *game_back_underlay;
+
+uint32_t phone_last_us;
+bool ble_was_connected;
+uint32_t battery_last_us;
+uint32_t undo_msg_us;
+bool ble_vibro_enabled = true;
+
+const char *const TTC_TAG = "TTC";
+
+void settings_save();
+void game_exit_to_menu();
 
 char *instr_lines;
 int instr_count;
@@ -126,8 +216,7 @@ char wins_title[48];
 char wins_value[8];
 char balance_text[48];
 char vibration_text[48];
-char mode_line[64];
-char rules_line[64];
+char side_text[48];
 
 const char *const INSTR_PARAGRAPHS[] = {
     "Это приложение для ведения счета в настольном теннисе. Нажмите на левую часть экрана (синяя) или кнопку 1 (Boot), очко зачисляется пользователю приложения. Нажмите на правую часть экрана (красная) или кнопку 2 (Power), очко зачисляется противнику.",
@@ -298,11 +387,23 @@ const char *wins_suffix()
     return state.max_wins == 1 ? "победы" : "побед";
 }
 
+void refresh_side_text()
+{
+    if (state.side_switch && state.max_wins > 1) {
+        const int half = state.max_wins / 2;
+        snprintf(side_text, sizeof(side_text), "Смена сторон %d:%d", half,
+                 half);
+    } else {
+        snprintf(side_text, sizeof(side_text), "Без смены сторон");
+    }
+}
+
 void refresh_wins_text()
 {
     snprintf(wins_title, sizeof(wins_title), "Игра до %d %s", state.max_wins,
              wins_suffix());
     snprintf(wins_value, sizeof(wins_value), "%d", state.max_wins);
+    refresh_side_text();
 }
 
 void settings_load()
@@ -315,6 +416,10 @@ void settings_load()
     if (nvs_open("uni_ui", NVS_READONLY, &handle) != ESP_OK) {
         return;
     }
+    uint8_t mode_ver = 0;
+    const bool has_mode_ver =
+        nvs_get_u8(handle, "ttc_cfg", &mode_ver) == ESP_OK;
+
     uint8_t value = 0;
     if (nvs_get_u8(handle, "ttc_int", &value) == ESP_OK) {
         state.intuitive = value != 0;
@@ -331,7 +436,16 @@ void settings_load()
     if (nvs_get_u8(handle, "ttc_vib", &value) == ESP_OK) {
         state.vibration = value != 0;
     }
+    if (nvs_get_u8(handle, "ttc_side", &value) == ESP_OK) {
+        state.side_switch = value != 0;
+    }
     nvs_close(handle);
+
+    if (!has_mode_ver) {
+        state.intuitive = false;
+        state.display_device = false;
+        settings_save();
+    }
 }
 
 void settings_save()
@@ -340,13 +454,471 @@ void settings_save()
     if (nvs_open("uni_ui", NVS_READWRITE, &handle) != ESP_OK) {
         return;
     }
+    nvs_set_u8(handle, "ttc_cfg", 1);
     nvs_set_u8(handle, "ttc_int", state.intuitive ? 1 : 0);
     nvs_set_u8(handle, "ttc_disp", state.display_device ? 1 : 0);
     nvs_set_u8(handle, "ttc_n", (uint8_t)state.max_wins);
     nvs_set_u8(handle, "ttc_bal", state.balance ? 1 : 0);
     nvs_set_u8(handle, "ttc_vib", state.vibration ? 1 : 0);
+    nvs_set_u8(handle, "ttc_side", state.side_switch ? 1 : 0);
     nvs_commit(handle);
     nvs_close(handle);
+}
+
+void game_full_redraw()
+{
+    uni_app_request_damage(0, 0, SCREEN_W - 1, SCREEN_H - 1);
+    uni_app_request_redraw();
+}
+
+void vibro_timer_cb(void *)
+{
+    gpio_set_level((gpio_num_t)VIBRO_GPIO, 0);
+}
+
+void vibro_init()
+{
+    if (vibro_timer) {
+        return;
+    }
+    gpio_config_t cfg = {};
+    cfg.pin_bit_mask = 1ULL << VIBRO_GPIO;
+    cfg.mode = GPIO_MODE_OUTPUT;
+    cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    cfg.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&cfg);
+    gpio_set_level((gpio_num_t)VIBRO_GPIO, 0);
+    vibro_configured = true;
+
+    esp_timer_create_args_t args = {};
+    args.callback = vibro_timer_cb;
+    args.name = "ttc_vibro";
+    if (esp_timer_create(&args, &vibro_timer) != ESP_OK) {
+        vibro_timer = nullptr;
+    }
+}
+
+void vibro_pulse_force(uint32_t duration_ms)
+{
+    vibro_init();
+    if (!vibro_timer) {
+        return;
+    }
+    gpio_set_level((gpio_num_t)VIBRO_GPIO, 1);
+    esp_timer_stop(vibro_timer);
+    esp_timer_start_once(vibro_timer, (uint64_t)duration_ms * 1000);
+}
+
+void vibro_pulse(uint32_t duration_ms)
+{
+    if (!state.vibration) {
+        return;
+    }
+    vibro_pulse_force(duration_ms);
+}
+
+void vibro_off()
+{
+    if (vibro_timer) {
+        esp_timer_stop(vibro_timer);
+    }
+    if (vibro_configured) {
+        gpio_set_level((gpio_num_t)VIBRO_GPIO, 0);
+    }
+}
+
+uint16_t ble_battery_mv_cb()
+{
+    uni_power_info_t power = {};
+    uni_settings_get_power(&power);
+    if (power.battery_mv > 0) {
+        return (uint16_t)power.battery_mv;
+    }
+    if (power.battery_pct >= 0) {
+        return (uint16_t)(3000 + power.battery_pct * 1200 / 100);
+    }
+    return 3700;
+}
+
+void ble_vibro_cb(uint8_t value)
+{
+    switch (value) {
+    case 0:
+        ble_vibro_enabled = false;
+        vibro_off();
+        break;
+    case 1:
+        ble_vibro_enabled = true;
+        break;
+    case 2:
+        if (ble_vibro_enabled) {
+            vibro_pulse_force(200);
+        }
+        break;
+    case 3:
+        if (ble_vibro_enabled) {
+            vibro_pulse_force(500);
+        }
+        break;
+    case 4:
+        if (ble_vibro_enabled) {
+            vibro_pulse_force(300);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+void wifi_off_task(void *)
+{
+    for (int i = 0; i < 50 && uni_wifi_is_busy(); i++) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    uni_wifi_stop();
+    vTaskDelete(nullptr);
+}
+
+void wifi_shutdown_for_ttcounter()
+{
+    if (uni_wifi_is_busy()) {
+        BaseType_t ret =
+            xTaskCreate(wifi_off_task, "ttc_wifi_off", 3072, nullptr, 3, nullptr);
+        if (ret != pdPASS) {
+            ESP_LOGW(TTC_TAG, "wifi off task create failed");
+        }
+    } else {
+        uni_wifi_stop();
+    }
+}
+
+uint8_t game_other(uint8_t player)
+{
+    return player == 1 ? 2 : 1;
+}
+
+void game_save_history()
+{
+    GameHistory &h = game.history[game.history_idx];
+    h.score_p1 = game.score_p1;
+    h.score_p2 = game.score_p2;
+    h.sets_p1 = game.sets_p1;
+    h.sets_p2 = game.sets_p2;
+    h.serving = game.serving;
+    h.initial_server = game.initial_server;
+    h.match_over = game.match_over;
+    game.history_idx = (uint8_t)((game.history_idx + 1) % GAME_HISTORY_SIZE);
+    if (game.history_count < GAME_HISTORY_SIZE) {
+        game.history_count++;
+    }
+}
+
+bool game_restore_history()
+{
+    if (game.history_count == 0) {
+        return false;
+    }
+    game.history_idx =
+        (uint8_t)((game.history_idx + GAME_HISTORY_SIZE - 1) % GAME_HISTORY_SIZE);
+    game.history_count--;
+    const GameHistory &h = game.history[game.history_idx];
+    game.score_p1 = h.score_p1;
+    game.score_p2 = h.score_p2;
+    game.sets_p1 = h.sets_p1;
+    game.sets_p2 = h.sets_p2;
+    game.serving = h.serving;
+    game.initial_server = h.initial_server;
+    game.match_over = h.match_over;
+    game.total_points = (uint8_t)(game.score_p1 + game.score_p2);
+    return true;
+}
+
+void game_update_serving()
+{
+    if (game.serving == 0) {
+        return;
+    }
+    if (game.score_p1 >= 10 && game.score_p2 >= 10) {
+        const uint8_t total = (uint8_t)(game.score_p1 + game.score_p2);
+        game.serving = (total % 2 == 0) ? game.initial_server
+                                        : game_other(game.initial_server);
+    } else {
+        const uint8_t pair = (uint8_t)((game.score_p1 + game.score_p2) / 2);
+        game.serving = (pair % 2 == 0) ? game.initial_server
+                                       : game_other(game.initial_server);
+    }
+}
+
+bool game_set_won(uint8_t score, uint8_t opponent)
+{
+    if (score < 11) {
+        return false;
+    }
+    if (!state.balance) {
+        return true;
+    }
+    if (opponent < 10) {
+        return true;
+    }
+    return (uint8_t)(score - opponent) >= 2;
+}
+
+bool game_side_switch_due()
+{
+    if (state.max_wins <= 1) {
+        return false;
+    }
+    if (!state.side_switch || !state.display_device) {
+        return false;
+    }
+    const uint8_t half = (uint8_t)(state.max_wins / 2);
+    if (game.sets_p1 != half || game.sets_p2 != half) {
+        return false;
+    }
+    return (game.score_p1 == 5 && game.score_p2 <= 4) ||
+           (game.score_p2 == 5 && game.score_p1 <= 4);
+}
+
+void game_start_new_set()
+{
+    game.score_p1 = 0;
+    game.score_p2 = 0;
+    game.total_points = 0;
+    game.match_over = false;
+    if (game.initial_server != 0) {
+        game.initial_server = game_other(game.initial_server);
+    }
+    game.serving = game.initial_server;
+}
+
+void game_handle_set_win(uint8_t winner)
+{
+    if (winner == 1) {
+        game.sets_p1++;
+    } else {
+        game.sets_p2++;
+    }
+    const uint8_t wins_needed = (uint8_t)((state.max_wins + 1) / 2);
+    if (game.sets_p1 >= wins_needed || game.sets_p2 >= wins_needed) {
+        game.match_over = true;
+        game.match_over_us = game_now_us;
+    } else {
+        game_start_new_set();
+    }
+}
+
+void game_finalize_pending_set()
+{
+    const uint8_t winner = game.pending_winner;
+    if (winner == 0) {
+        return;
+    }
+    game.pending_winner = 0;
+    game.pending_us = 0;
+    game_handle_set_win(winner);
+    game.history_idx = 0;
+    game.history_count = 0;
+    game_full_redraw();
+}
+
+void game_add_point(uint8_t player)
+{
+    if (game.match_over || game.serving == 0 || game.pending_winner != 0) {
+        return;
+    }
+    game_save_history();
+    if (player == 1) {
+        game.score_p1++;
+    } else {
+        game.score_p2++;
+    }
+    game.total_points++;
+    game_update_serving();
+
+    if (game_set_won(game.score_p1, game.score_p2)) {
+        game.pending_winner = 1;
+    } else if (game_set_won(game.score_p2, game.score_p1)) {
+        game.pending_winner = 2;
+    }
+    if (game.pending_winner != 0) {
+        game.pending_us = game_now_us;
+    }
+    game_full_redraw();
+}
+
+void game_select_serve(uint8_t player)
+{
+    if (game.serving != 0 || (player != 1 && player != 2)) {
+        return;
+    }
+    game_save_history();
+    game.serving = player;
+    game.initial_server = player;
+    vibro_pulse(100);
+    game_full_redraw();
+}
+
+void game_input(uint8_t player, bool feedback)
+{
+    if (game.serving == 0) {
+        game_select_serve(player);
+    } else if (!game.match_over && game.pending_winner == 0) {
+        game_add_point(player);
+        if (feedback) {
+            vibro_pulse(player == 1 ? 300 : 100);
+        }
+    }
+}
+
+void game_input_phone(uint8_t player)
+{
+    if (!uni_ttc_ble_is_connected()) {
+        return;
+    }
+    if (game.match_over || game.pending_winner != 0) {
+        return;
+    }
+    if (phone_last_us != 0 &&
+        (uint32_t)(game_now_us - phone_last_us) < PHONE_BUTTON_GATE_US) {
+        return;
+    }
+    const uint8_t ble_player = player == 1 ? 2 : 1;
+    if (!uni_ttc_ble_notify_button(ble_player)) {
+        return;
+    }
+    const bool select_serve = game.serving == 0;
+    phone_last_us = game_now_us;
+    game_input(player, false);
+    if (select_serve) {
+        ESP_LOGI(TTC_TAG, "phone serve selected: p%u (BLE button%u)",
+                 player, ble_player);
+    } else {
+        ESP_LOGI(TTC_TAG, "phone point p%u (BLE button%u): %u:%u sets %u:%u",
+                 player, ble_player, game.score_p1, game.score_p2,
+                 game.sets_p1, game.sets_p2);
+    }
+}
+
+void game_undo()
+{
+    bool undone = false;
+    if (game.pending_winner != 0) {
+        game.pending_winner = 0;
+        game.pending_us = 0;
+        if (game_restore_history()) {
+            vibro_pulse(100);
+            undone = true;
+        }
+    } else if (game_restore_history()) {
+        vibro_pulse(100);
+        undone = true;
+    }
+    if (undone) {
+        undo_msg_us = game_now_us ? game_now_us : 1;
+        game_full_redraw();
+    }
+}
+
+void game_undo_phone()
+{
+    phone_last_us = 0;
+    if (uni_ttc_ble_is_connected()) {
+        uni_ttc_ble_notify_both();
+    }
+    game_undo();
+}
+
+void game_reset()
+{
+    memset(&game, 0, sizeof(game));
+}
+
+void game_update_timers(uint32_t now_us)
+{
+    game_now_us = now_us;
+    if (!state.game) {
+        return;
+    }
+    if (undo_msg_us != 0 &&
+        (uint32_t)(now_us - undo_msg_us) >= UNDO_MSG_US) {
+        undo_msg_us = 0;
+        game_full_redraw();
+    }
+    const bool side_due = game_side_switch_due();
+    if (side_due && game.side_alert_us == 0) {
+        game.side_alert_us = now_us;
+        vibro_pulse(500);
+    } else if (!side_due) {
+        game.side_alert_us = 0;
+    }
+    const bool side_active =
+        game.side_alert_us != 0 &&
+        (uint32_t)(now_us - game.side_alert_us) <
+            (uint32_t)GAME_SIDE_ALERT_MS * 1000u;
+    if (side_active != game.side_alert_active) {
+        game.side_alert_active = side_active;
+        game_full_redraw();
+    }
+
+    if (game.pending_winner != 0 &&
+        (uint32_t)(now_us - game.pending_us) >=
+            (uint32_t)GAME_SET_WIN_MS * 1000u) {
+        game_finalize_pending_set();
+    }
+    if (game.match_over && game.match_over_us != 0 &&
+        (uint32_t)(now_us - game.match_over_us) >=
+            (uint32_t)GAME_EXIT_MS * 1000u) {
+        game.match_over_us = 0;
+        game_exit_to_menu();
+    }
+}
+
+void game_start()
+{
+    if (!game_back_underlay) {
+        game_back_underlay = (uint16_t *)heap_caps_malloc(
+            (size_t)SCREEN_W * SCREEN_H * 2, MALLOC_CAP_SPIRAM);
+    }
+    if (game_back_underlay) {
+        (void)uni_ui_copy_current_frame(game_back_underlay, SCREEN_W);
+    }
+    vibro_init();
+    game_reset();
+    phone_last_us = 0;
+    ble_was_connected = false;
+    battery_last_us = 0;
+    undo_msg_us = 0;
+    ble_vibro_enabled = state.vibration;
+
+    if (!state.display_device) {
+        if (!uni_wifi_is_busy()) {
+            uni_wifi_stop();
+        }
+        uni_ttc_ble_set_vibro_cb(ble_vibro_cb);
+        uni_ttc_ble_set_battery_cb(ble_battery_mv_cb);
+        if (!uni_ttc_ble_acquire()) {
+            ESP_LOGW(TTC_TAG, "BLE acquire failed");
+        }
+    }
+
+    (void)uni_ui_boot_event();
+    (void)uni_ui_pwr_event();
+    state.game = true;
+    state.press = Press::None;
+    state.modal = false;
+    game_full_redraw();
+}
+
+void game_exit_to_menu()
+{
+    uni_ttc_ble_release();
+    ble_was_connected = false;
+    undo_msg_us = 0;
+    vibro_off();
+    state.game = false;
+    state.press = Press::None;
+    game_full_redraw();
 }
 
 RectI switch_rect(int row_y)
@@ -378,6 +950,11 @@ RectI modal_balance_rect()
 RectI modal_vibration_rect()
 {
     return {MODAL_BTN_X, MODAL_VIB_Y, MODAL_BTN_W, MODAL_BTN_H};
+}
+
+RectI modal_side_rect()
+{
+    return {MODAL_BTN_X, MODAL_SIDE_Y, MODAL_BTN_W, MODAL_BTN_H};
 }
 
 RectI modal_back_rect()
@@ -433,6 +1010,13 @@ void draw_centered(UiBuilder &ui, const uni_font_t *font, int y,
 {
     const int width = ui.font_width(font, text);
     ui.font(font, (SCREEN_W - width) / 2, y, color, text);
+}
+
+void draw_at_center_x(UiBuilder &ui, const uni_font_t *font, int cx, int y,
+                      uint16_t color, const char *text)
+{
+    const int width = ui.font_width(font, text);
+    ui.font(font, cx - width / 2, y, color, text);
 }
 
 void draw_page1(UiBuilder &ui, int scroll)
@@ -564,6 +1148,12 @@ void draw_modal(UiBuilder &ui)
     ui.hit(HIT_VIBRATION, vibration.x, vibration.y, vibration.w,
            vibration.h);
 
+    const RectI side = modal_side_rect();
+    draw_toggle_button(ui, side, state.side_switch && state.max_wins > 1,
+                       state.max_wins > 1 && state.press == Press::ModalSide,
+                       side_text);
+    ui.hit(HIT_SIDE, side.x, side.y, side.w, side.h);
+
     const RectI back = modal_back_rect();
     ui.rrect(back.x, back.y, back.w, back.h, 14,
              state.press == Press::ModalBack ? COL_BACK_PRESSED : COL_BACK);
@@ -575,26 +1165,64 @@ void draw_modal(UiBuilder &ui)
 
 void draw_game(UiBuilder &ui)
 {
-    draw_centered(ui, &uni_font_cyr36, 40, UI_COLOR_GREEN, "ИГРА");
-    draw_centered(ui, &uni_font_cyr36, 140, UI_COLOR_FG, "0 : 0");
+    ui.hit(HIT_GAME_BLOCK, 0, 0, SCREEN_W, SCREEN_H);
+    ui.rect(0, 0, GAME_HALF_W, SCREEN_H, COL_GAME_BLUE);
+    ui.rect(GAME_HALF_W, 0, SCREEN_W - GAME_HALF_W, SCREEN_H, COL_GAME_RED);
 
-    snprintf(mode_line, sizeof(mode_line), "%s, до %d",
-             state.intuitive ? "Интуитивный" : "Кнопочный", state.max_wins);
-    snprintf(rules_line, sizeof(rules_line), "%s, %s",
-             state.balance ? "С балансом" : "Без баланса",
-             state.vibration ? "Вибрация вкл." : "Вибрация выкл.");
-    draw_centered(ui, &uni_font_cyr24, 250, UI_COLOR_DIM, mode_line);
-    draw_centered(ui, &uni_font_cyr24, 286, UI_COLOR_DIM, rules_line);
+    static char score1[4];
+    static char score2[4];
+    static char set1[4];
+    static char set2[4];
+    snprintf(score1, sizeof(score1), "%u", game.score_p1);
+    snprintf(score2, sizeof(score2), "%u", game.score_p2);
+    snprintf(set1, sizeof(set1), "%u", game.sets_p1);
+    snprintf(set2, sizeof(set2), "%u", game.sets_p2);
 
-    const int w = 200;
-    const int x = (SCREEN_W - w) / 2;
-    const int y = 400;
-    ui.rrect(x, y, w, 60, 14,
-             state.press == Press::GameMenu ? COL_BACK_PRESSED : COL_BACK);
-    const int text_w = ui.font_width(&uni_font_cyr24, "МЕНЮ");
-    ui.font(&uni_font_cyr24, x + (w - text_w) / 2, y + (60 - 31) / 2,
-            UI_COLOR_FG, "МЕНЮ");
-    ui.hit(HIT_GAME_MENU, x, y, w, 60);
+    draw_at_center_x(ui, &uni_font_tt_score_100, 135, GAME_SETS_Y,
+                     COL_SETS, set1);
+    draw_at_center_x(ui, &uni_font_tt_score_100, 275, GAME_SETS_Y,
+                     COL_SETS, set2);
+    draw_at_center_x(ui, &uni_font_cyr24, 75, GAME_NAME_Y, COL_NAME,
+                     "ИГРОК 1");
+    draw_at_center_x(ui, &uni_font_cyr24, 335, GAME_NAME_Y, COL_NAME,
+                     "ИГРОК 2");
+    draw_at_center_x(ui, &uni_font_tt_score_140, 75, GAME_SCORE_Y,
+                     COL_SCORE, score1);
+    draw_at_center_x(ui, &uni_font_tt_score_140, 335, GAME_SCORE_Y,
+                     COL_SCORE, score2);
+
+    if (game.serving == 1) {
+        ui.image(SERVE_X_LEFT, SERVE_Y, SERVE_W, SERVE_H,
+                 tt_serve2_bin_start, SERVE_W * 2, 1);
+    } else if (game.serving == 2) {
+        ui.image(SERVE_X_RIGHT, SERVE_Y, SERVE_W, SERVE_H,
+                 tt_serve1_bin_start, SERVE_W * 2, 1);
+    }
+
+    draw_at_center_x(ui, &uni_font_cyr24, 335, 444, UI_COLOR_DIM, "Выход");
+    draw_at_center_x(ui, &uni_font_cyr24, 335, 468, UI_COLOR_DIM, "СВАЙП");
+
+    if (game.side_alert_active) {
+        ui.rrect(40, 316, 330, 70, 16, ui_color_be(204, 0, 0));
+        draw_centered(ui, &uni_font_cyr24, 336, UI_COLOR_FG,
+                      "Смена сторон игроков");
+    }
+
+    if (game.match_over) {
+        ui.rrect_alpha(30, 196, 350, 110, 16, ui_color_be(0, 0, 0), 180);
+        const char *winner = game.sets_p1 > game.sets_p2
+                                 ? "Игрок 1 выиграл!"
+                                 : "Игрок 2 выиграл!";
+        draw_centered(ui, &uni_font_cyr24, 234, COL_WINNER, winner);
+    }
+
+    if (undo_msg_us != 0) {
+        const int x = (SCREEN_W - UNDO_MSG_W) / 2;
+        const int y = (SCREEN_H - UNDO_MSG_H) / 2;
+        ui.rrect(x, y, UNDO_MSG_W, UNDO_MSG_H, 16, ui_color_be(204, 0, 0));
+        draw_centered(ui, &uni_font_cyr24, y + (UNDO_MSG_H - 31) / 2,
+                      UI_COLOR_FG, "Отмена ввода");
+    }
 }
 
 int wins_from_x(int x)
@@ -605,33 +1233,11 @@ int wins_from_x(int x)
 
 bool game_touch(int phase, int x, int y, int dx, int dy)
 {
+    (void)phase;
+    (void)x;
+    (void)y;
     (void)dx;
     (void)dy;
-    const RectI menu = {(SCREEN_W - 200) / 2, 400, 200, 60};
-    if (phase == UI_TOUCH_DOWN) {
-        state.press = inside(x, y, menu) ? Press::GameMenu : Press::None;
-        if (state.press != Press::None) {
-            uni_app_request_redraw();
-        }
-        return true;
-    }
-    if (phase == UI_TOUCH_MOVE) {
-        if (state.press == Press::GameMenu && !inside(x, y, menu)) {
-            state.press = Press::None;
-            uni_app_request_redraw();
-        }
-        return true;
-    }
-    if (phase == UI_TOUCH_UP) {
-        if (state.press == Press::GameMenu && inside(x, y, menu)) {
-            state.game = false;
-        }
-        state.press = Press::None;
-        uni_app_request_redraw();
-        return true;
-    }
-    state.press = Press::None;
-    state.slider_drag = false;
     return true;
 }
 
@@ -640,6 +1246,7 @@ bool modal_touch(int phase, int x, int y, int dx, int dy)
     const RectI slider = modal_slider_rect();
     const RectI balance = modal_balance_rect();
     const RectI vibration = modal_vibration_rect();
+    const RectI side = modal_side_rect();
     const RectI back = modal_back_rect();
 
     if (phase == UI_TOUCH_DOWN) {
@@ -667,6 +1274,16 @@ bool modal_touch(int phase, int x, int y, int dx, int dy)
                                      : "Вибрация выключена");
             settings_save();
             uni_app_request_redraw();
+            return true;
+        }
+        if (inside(x, y, side)) {
+            if (state.max_wins > 1) {
+                state.side_switch = !state.side_switch;
+                state.press = Press::ModalSide;
+                refresh_side_text();
+                settings_save();
+                uni_app_request_redraw();
+            }
             return true;
         }
         if (inside(x, y, back)) {
@@ -770,7 +1387,7 @@ bool menu_touch(ui_app_ctx_t *ctx, int phase, int x, int y, int dx, int dy)
                                      : "Вибрация выключена");
             settings_save();
         } else if (state.press == Press::GameStart && inside(x, y, game)) {
-            state.game = true;
+            game_start();
         }
         state.press = Press::None;
         uni_app_request_redraw();
@@ -787,6 +1404,8 @@ bool menu_touch(ui_app_ctx_t *ctx, int phase, int x, int y, int dx, int dy)
 void ui_ttcounter_app_enter(ui_app_ctx_t *ctx)
 {
     (void)ctx;
+    wifi_shutdown_for_ttcounter();
+    uni_ttc_ble_release();
     settings_load();
     instruction_build();
     state.modal = false;
@@ -794,6 +1413,14 @@ void ui_ttcounter_app_enter(ui_app_ctx_t *ctx)
     state.press = Press::None;
     state.slider_drag = false;
     state.last_scroll = -1;
+    phone_last_us = 0;
+    ble_was_connected = false;
+    battery_last_us = 0;
+    undo_msg_us = 0;
+    game_reset();
+    vibro_off();
+    (void)uni_ui_boot_event();
+    (void)uni_ui_pwr_event();
     refresh_wins_text();
     snprintf(balance_text, sizeof(balance_text), "%s",
              state.balance ? "Игра с балансом" : "Игра без баланса");
@@ -804,10 +1431,17 @@ void ui_ttcounter_app_enter(ui_app_ctx_t *ctx)
 void ui_ttcounter_app_exit(ui_app_ctx_t *ctx)
 {
     (void)ctx;
+    uni_ttc_ble_release();
     state.modal = false;
     state.game = false;
     state.press = Press::None;
     state.slider_drag = false;
+    vibro_off();
+    game_reset();
+    if (game_back_underlay) {
+        heap_caps_free(game_back_underlay);
+        game_back_underlay = nullptr;
+    }
     if (instr_lines) {
         heap_caps_free(instr_lines);
         instr_lines = nullptr;
@@ -821,7 +1455,67 @@ void ui_ttcounter_app_layout(ui_app_ctx_t *ctx)
     const ui_theme_t *t = ctx->theme;
     const int scroll = (int)(ctx->scroll_y + 0.5f);
 
-    if (!ctx->snapshot && state.last_scroll != scroll) {
+    if (!ctx->snapshot && state.game) {
+        game_update_timers(ctx->now_us);
+        if (state.game) {
+            if (!state.display_device) {
+                const bool ble_conn = uni_ttc_ble_is_connected();
+                if (ble_conn && (!ble_was_connected || battery_last_us == 0 ||
+                                 (uint32_t)(ctx->now_us - battery_last_us) >=
+                                     BATTERY_NOTIFY_US)) {
+                    uni_ttc_ble_notify_battery();
+                    battery_last_us = ctx->now_us;
+                }
+                if (!ble_conn) {
+                    battery_last_us = 0;
+                }
+                ble_was_connected = ble_conn;
+            }
+
+            const uint8_t boot = uni_ui_boot_event();
+            const uint8_t pwr = uni_ui_pwr_event();
+            if (pwr & UNI_PWR_LONG) {
+                game_exit_to_menu();
+            } else if (state.game) {
+                const bool phone = !state.display_device;
+                const bool both_clicks =
+                    phone && (boot & UNI_BOOT_CLICK) && (pwr & UNI_PWR_CLICK);
+                if (boot & UNI_BOOT_BOTH) {
+                    if (phone) {
+                        game_undo_phone();
+                    } else {
+                        game_undo();
+                    }
+                } else if (both_clicks) {
+                    game_undo_phone();
+                } else if (boot & UNI_BOOT_LONG) {
+                    if (phone) {
+                        game_undo_phone();
+                    } else {
+                        game_undo();
+                    }
+                } else if (boot & UNI_BOOT_CLICK) {
+                    if (phone) {
+                        game_input_phone(1);
+                    } else {
+                        game_input(1, true);
+                    }
+                }
+                if (!both_clicks && (pwr & UNI_PWR_CLICK)) {
+                    if (phone) {
+                        game_input_phone(2);
+                    } else {
+                        game_input(2, true);
+                    }
+                }
+            }
+        }
+    } else if (!ctx->snapshot) {
+        (void)uni_ui_boot_event();
+        (void)uni_ui_pwr_event();
+    }
+
+    if (!ctx->snapshot && !state.game && state.last_scroll != scroll) {
         state.last_scroll = scroll;
         uni_app_request_damage(0, 0, SCREEN_W - 1, SCREEN_H - 1);
         uni_app_request_redraw();
@@ -871,9 +1565,7 @@ bool ui_ttcounter_app_back(ui_app_ctx_t *ctx)
 {
     (void)ctx;
     if (state.game) {
-        state.game = false;
-        state.press = Press::None;
-        uni_app_request_redraw();
+        game_exit_to_menu();
         return true;
     }
     if (state.modal) {
@@ -888,4 +1580,10 @@ bool ui_ttcounter_app_back_priority(ui_app_ctx_t *ctx)
 {
     (void)ctx;
     return state.game;
+}
+
+const uint16_t *ui_ttcounter_app_back_underlay(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    return state.game ? game_back_underlay : nullptr;
 }

@@ -1666,6 +1666,7 @@ static i2c_master_dev_handle_t ui_touch_dev;
 static i2c_master_dev_handle_t ui_rtc_dev;
 static i2c_master_dev_handle_t ui_pmu_dev;
 static SemaphoreHandle_t ui_i2c_mutex;
+static bool ui_combo_suppress(void);
 static int ui_battery_pct = -1;
 static int ui_battery_mv;
 static bool ui_battery_charging;
@@ -2324,9 +2325,13 @@ static void ui_pmu_poll(void)
     if (!ok || !(st & 0x0C)) {
         return;
     }
+    if (ui_combo_suppress()) {
+        return;
+    }
     const uint8_t ev = (st & 0x08 ? UNI_PWR_CLICK : 0) |
                        (st & 0x04 ? UNI_PWR_LONG : 0);
     __atomic_fetch_or(&ui_pwr_events, ev, __ATOMIC_RELAXED);
+    ui_layout_pending = true;
     ESP_LOGI(UNI_UI_TAG, "PMU: pwr%s%s", (ev & UNI_PWR_CLICK) ? " click" : "",
              (ev & UNI_PWR_LONG) ? " long" : "");
 }
@@ -2386,13 +2391,28 @@ void uni_settings_set_volume_percent(int percent)
 }
 
 #define UI_BOOT_GPIO GPIO_NUM_0
+#define UI_POWER_GPIO GPIO_NUM_10
 #define UI_BOOT_DEBOUNCE_MS 80
+#define UI_BOOT_LONG_MS 1500
+#define UI_BUTTON_STABLE_COUNT 4
+#define UI_BOTH_PRESS_WINDOW_MS 250
+#define UI_COMBO_SUPPRESS_MS 500
 
 static bool ui_boot_prev;
 static bool ui_boot_off;
 static bool ui_boot_reported;
+static bool ui_boot_long_reported;
 static uint32_t ui_boot_press_ms;
 static volatile uint8_t ui_boot_events;
+
+static uint8_t ui_boot_stable;
+static uint8_t ui_power_stable;
+static bool ui_boot_stable_prev;
+static bool ui_power_stable_prev;
+static uint32_t ui_boot_stable_ms;
+static uint32_t ui_power_stable_ms;
+static bool ui_combo_reported;
+static uint32_t ui_combo_suppress_until;
 
 static void ui_state_init(void)
 {
@@ -2501,7 +2521,7 @@ static void ui_power_off(void)
 static void ui_boot_init(void)
 {
     gpio_config_t cfg = {};
-    cfg.pin_bit_mask = 1ULL << UI_BOOT_GPIO;
+    cfg.pin_bit_mask = (1ULL << UI_BOOT_GPIO) | (1ULL << UI_POWER_GPIO);
     cfg.mode = GPIO_MODE_INPUT;
     cfg.pull_up_en = GPIO_PULLUP_ENABLE;
     cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
@@ -2510,8 +2530,17 @@ static void ui_boot_init(void)
     ui_boot_prev = gpio_get_level(UI_BOOT_GPIO) == 0;
     ui_boot_off = false;
     ui_boot_reported = ui_boot_prev;
+    ui_boot_long_reported = false;
     ui_boot_events = 0;
     ui_boot_press_ms = ui_now_ms();
+    ui_boot_stable = 0;
+    ui_power_stable = 0;
+    ui_boot_stable_prev = false;
+    ui_power_stable_prev = false;
+    ui_boot_stable_ms = 0;
+    ui_power_stable_ms = 0;
+    ui_combo_reported = false;
+    ui_combo_suppress_until = 0;
 }
 
 static void ui_boot_poll(void)
@@ -2520,24 +2549,109 @@ static void ui_boot_poll(void)
         return;
     }
     const bool pressed = gpio_get_level(UI_BOOT_GPIO) == 0;
+    const bool released = !pressed && ui_boot_prev;
     const uint32_t now = ui_now_ms();
     if (pressed && !ui_boot_prev) {
         ui_boot_press_ms = now;
         ui_boot_reported = false;
+        ui_boot_long_reported = false;
     }
     ui_boot_prev = pressed;
-    if (!pressed || (uint32_t)(now - ui_boot_press_ms) < UI_BOOT_DEBOUNCE_MS) {
+    const uint32_t held = (uint32_t)(now - ui_boot_press_ms);
+
+    if (ui_screen == UI_SCREEN_APP) {
+        if (pressed && !ui_boot_long_reported && !ui_combo_suppress() &&
+            held >= UI_BOOT_LONG_MS) {
+            ui_boot_long_reported = true;
+            __atomic_fetch_or(&ui_boot_events, UNI_BOOT_LONG, __ATOMIC_RELAXED);
+            ui_layout_pending = true;
+        } else if (released && !ui_boot_long_reported &&
+                   !ui_combo_suppress() && held >= UI_BOOT_DEBOUNCE_MS) {
+            __atomic_fetch_or(&ui_boot_events, UNI_BOOT_CLICK, __ATOMIC_RELAXED);
+            ui_layout_pending = true;
+        }
+        return;
+    }
+
+    if (!pressed || held < UI_BOOT_DEBOUNCE_MS) {
         return;
     }
     if (ui_boot_reported) {
         return;
     }
     ui_boot_reported = true;
-    if (ui_screen == UI_SCREEN_WATCH || ui_screen == UI_SCREEN_LAUNCHER) {
-        ui_power_off();
-    } else if (ui_screen == UI_SCREEN_APP) {
-        __atomic_fetch_or(&ui_boot_events, UNI_BOOT_CLICK, __ATOMIC_RELAXED);
+    ui_power_off();
+}
+
+static bool ui_combo_suppress(void)
+{
+    if (ui_combo_reported) {
+        return true;
     }
+    return (int32_t)(ui_combo_suppress_until - ui_now_ms()) > 0;
+}
+
+static void ui_combo_poll(void)
+{
+    if (ui_boot_off) {
+        return;
+    }
+    const bool boot_pressed = gpio_get_level(UI_BOOT_GPIO) == 0;
+    const bool power_pressed = gpio_get_level(UI_POWER_GPIO) != 0;
+
+    if (boot_pressed) {
+        if (ui_boot_stable < UI_BUTTON_STABLE_COUNT) {
+            ui_boot_stable++;
+        }
+    } else if (ui_boot_stable > 0) {
+        ui_boot_stable--;
+    }
+    if (power_pressed) {
+        if (ui_power_stable < UI_BUTTON_STABLE_COUNT) {
+            ui_power_stable++;
+        }
+    } else if (ui_power_stable > 0) {
+        ui_power_stable--;
+    }
+
+    const uint32_t now = ui_now_ms();
+    const bool boot_ok = ui_boot_stable >= UI_BUTTON_STABLE_COUNT;
+    const bool power_ok = ui_power_stable >= UI_BUTTON_STABLE_COUNT;
+    if (boot_ok && !ui_boot_stable_prev) {
+        ui_boot_stable_ms = now;
+    }
+    if (power_ok && !ui_power_stable_prev) {
+        ui_power_stable_ms = now;
+    }
+    if (!boot_ok) {
+        ui_boot_stable_ms = 0;
+    }
+    if (!power_ok) {
+        ui_power_stable_ms = 0;
+    }
+
+    if (ui_screen == UI_SCREEN_APP && boot_ok && power_ok &&
+        !ui_combo_reported) {
+        int32_t delta =
+            (int32_t)ui_boot_stable_ms - (int32_t)ui_power_stable_ms;
+        if (delta < 0) {
+            delta = -delta;
+        }
+        if (delta <= UI_BOTH_PRESS_WINDOW_MS) {
+            ui_combo_reported = true;
+            __atomic_fetch_or(&ui_boot_events, UNI_BOOT_BOTH,
+                              __ATOMIC_RELAXED);
+            ui_layout_pending = true;
+            ESP_LOGI(UNI_UI_TAG, "buttons: BOOT+POWER combo");
+        }
+    }
+    if (ui_combo_reported && !boot_ok && !power_ok) {
+        ui_combo_reported = false;
+        ui_combo_suppress_until = now + UI_COMBO_SUPPRESS_MS;
+    }
+
+    ui_boot_stable_prev = boot_ok;
+    ui_power_stable_prev = power_ok;
 }
 
 uint8_t uni_ui_boot_event(void)
@@ -3047,10 +3161,20 @@ static void ui_touch_poll(void)
                             }
                             ui_back_dy = 0;
                             ui_back_vertical = false;
-                        } else if (dx > UI_W / 3 || ui_touch_vx > 600) {
-                            ui_go_back();
                         } else {
-                            ui_mark_all();
+                            const ui_app_t *back_app =
+                                ui_screen == UI_SCREEN_APP
+                                    ? ui_app_at(ui_app_index)
+                                    : nullptr;
+                            const bool easy_back =
+                                back_app &&
+                                (back_app->flags & UI_APP_FLAG_BACK_EASY);
+                            const int back_px = easy_back ? 60 : UI_W / 3;
+                            if (dx > back_px || ui_touch_vx > 600) {
+                                ui_go_back();
+                            } else {
+                                ui_mark_all();
+                            }
                         }
                     } else if (ui_gesture_dragging) {
                         bool swipe_handled = false;
@@ -4593,6 +4717,7 @@ static void ui_frame_task(void *arg)
     ui_stats_t st = {};
     st.last_ms = ui_now_ms();
     for (;;) {
+        ui_combo_poll();
         ui_boot_poll();
         ui_update_time();
         ui_touch_poll();

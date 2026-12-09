@@ -1,0 +1,795 @@
+#include "uni_ttcounter_ble.h"
+
+#include <string.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+
+#include "esp_bt.h"
+#include "esp_bt_main.h"
+#include "esp_heap_caps.h"
+#include "esp_gap_ble_api.h"
+#include "esp_gatts_api.h"
+#include "esp_gatt_common_api.h"
+#include "esp_log.h"
+#include "nvs_flash.h"
+
+namespace {
+
+constexpr const char *TAG = "TTC_BLE";
+
+constexpr uint8_t ESP_APP_ID = 0x55;
+constexpr uint8_t PROFILE_APP_IDX = 0;
+constexpr uint8_t PROFILE_NUM = 1;
+constexpr uint8_t SVC_INST_ID = 0;
+constexpr const char *SAMPLE_DEVICE_NAME = "TT Counter8";
+
+constexpr uint16_t LONG_CHAR_VAL_LEN = 500;
+constexpr uint16_t SHORT_CHAR_VAL_LEN = 10;
+constexpr uint8_t CHAR_DECLARATION_SIZE = sizeof(uint8_t);
+
+constexpr uint8_t ADV_CONFIG_FLAG = (1 << 0);
+constexpr uint8_t SCAN_RSP_CONFIG_FLAG = (1 << 1);
+
+uint8_t service_uuid[ESP_UUID_LEN_128] = {
+    0x25, 0xcf, 0xa6, 0xcc, 0x9e, 0xeb, 0x21, 0x85,
+    0xee, 0x11, 0x66, 0xf0, 0xff, 0x00, 0x00, 0x00
+};
+
+uint8_t service_uuid_gatt[ESP_UUID_LEN_128] = {
+    0x25, 0xcf, 0xa6, 0xcc, 0x9e, 0xeb, 0x21, 0x85,
+    0xee, 0x11, 0x66, 0xf0, 0xff, 0x00, 0x00, 0x00
+};
+
+uint8_t char_button1_uuid[ESP_UUID_LEN_128] = {
+    0x25, 0xcf, 0xa6, 0xcc, 0x9e, 0xeb, 0x21, 0x85,
+    0xee, 0x11, 0x66, 0xf0, 0x01, 0xff, 0x00, 0x00
+};
+
+uint8_t char_button2_uuid[ESP_UUID_LEN_128] = {
+    0x25, 0xcf, 0xa6, 0xcc, 0x9e, 0xeb, 0x21, 0x85,
+    0xee, 0x11, 0x66, 0xf0, 0x02, 0xff, 0x00, 0x00
+};
+
+uint8_t char_battery_uuid[ESP_UUID_LEN_128] = {
+    0x25, 0xcf, 0xa6, 0xcc, 0x9e, 0xeb, 0x21, 0x85,
+    0xee, 0x11, 0x66, 0xf0, 0x03, 0xff, 0x00, 0x00
+};
+
+uint8_t char_vibration_uuid[ESP_UUID_LEN_128] = {
+    0x25, 0xcf, 0xa6, 0xcc, 0x9e, 0xeb, 0x21, 0x85,
+    0xee, 0x11, 0x66, 0xf0, 0x04, 0xff, 0x00, 0x00
+};
+
+uint8_t char_mpu_uuid[ESP_UUID_LEN_128] = {
+    0x25, 0xcf, 0xa6, 0xcc, 0x9e, 0xeb, 0x21, 0x85,
+    0xee, 0x11, 0x66, 0xf0, 0x05, 0xff, 0x00, 0x00
+};
+
+uint8_t char_mpu_accel_uuid[ESP_UUID_LEN_128] = {
+    0x25, 0xcf, 0xa6, 0xcc, 0x9e, 0xeb, 0x21, 0x85,
+    0xee, 0x11, 0x66, 0xf0, 0x06, 0xff, 0x00, 0x00
+};
+
+uint8_t char_mpu_auto_uuid[ESP_UUID_LEN_128] = {
+    0x25, 0xcf, 0xa6, 0xcc, 0x9e, 0xeb, 0x21, 0x85,
+    0xee, 0x11, 0x66, 0xf0, 0x07, 0xff, 0x00, 0x00
+};
+
+uint8_t char_payment_uuid[ESP_UUID_LEN_128] = {
+    0x25, 0xcf, 0xa6, 0xcc, 0x9e, 0xeb, 0x21, 0x85,
+    0xee, 0x11, 0x66, 0xf0, 0x08, 0xff, 0x00, 0x00
+};
+
+esp_ble_adv_data_t adv_data = {
+    .set_scan_rsp = false,
+    .include_name = false,
+    .include_txpower = false,
+    .min_interval = 0,
+    .max_interval = 0,
+    .appearance = 0x00,
+    .service_uuid_len = sizeof(service_uuid),
+    .p_service_uuid = service_uuid,
+    .flag = (ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT),
+};
+
+esp_ble_adv_data_t scan_rsp_data = {
+    .set_scan_rsp = true,
+    .include_name = true,
+    .include_txpower = true,
+    .min_interval = 0x20,
+    .max_interval = 0x40,
+    .appearance = 0x00,
+    .service_uuid_len = 0,
+    .p_service_uuid = nullptr,
+    .flag = (ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT),
+};
+
+esp_ble_adv_params_t adv_params = {
+    .adv_int_min = 0x40,
+    .adv_int_max = 0x40,
+    .adv_type = ADV_TYPE_IND,
+    .own_addr_type = BLE_ADDR_TYPE_PUBLIC,
+    .channel_map = ADV_CHNL_ALL,
+    .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
+};
+
+const uint16_t primary_service_uuid = ESP_GATT_UUID_PRI_SERVICE;
+const uint16_t character_declaration_uuid = ESP_GATT_UUID_CHAR_DECLARE;
+const uint16_t character_client_config_uuid = ESP_GATT_UUID_CHAR_CLIENT_CONFIG;
+const uint16_t character_user_description = ESP_GATT_UUID_CHAR_DESCRIPTION;
+
+const uint8_t char_prop_rw_notify =
+    ESP_GATT_CHAR_PROP_BIT_NOTIFY | ESP_GATT_CHAR_PROP_BIT_WRITE |
+    ESP_GATT_CHAR_PROP_BIT_READ;
+const uint8_t char_prop_read_notify =
+    ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
+const uint8_t char_prop_write_notify =
+    ESP_GATT_CHAR_PROP_BIT_NOTIFY | ESP_GATT_CHAR_PROP_BIT_WRITE;
+
+const uint8_t char1_name[] = "Characteristic_button1";
+const uint8_t char2_name[] = "Characteristic_button2";
+const uint8_t char3_name[] = "Characteristic_battery";
+const uint8_t char_ccc[2] = {0x00, 0x00};
+const uint8_t char_value[4] = {0x11, 0x22, 0x33, 0x44};
+const uint8_t button_notify[2] = {0x03, 0x04};
+const uint8_t battery_notify[2] = {0x07, 0x08};
+const uint8_t vibro_value[1] = {0x01};
+const uint8_t char_value_mpu[1] = {0x00};
+const uint8_t char_value_mpu_accel[5] = {0x11, 0x22, 0x33, 0x44, 0x55};
+const uint8_t char_value_mpu_auto[2] = {0x01, 0x02};
+const uint8_t payment_ticket[6] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
+
+enum {
+    IDX_SVC,
+    IDX_CHAR_A, IDX_CHAR_VAL_A, IDX_CHAR_CFG_A, IDX_CHAR_CFG_A_2,
+    IDX_CHAR_B, IDX_CHAR_VAL_B, IDX_CHAR_CFG_B, IDX_CHAR_CFG_B_2,
+    IDX_CHAR_C, IDX_CHAR_VAL_C, IDX_CHAR_CFG_C, IDX_CHAR_CFG_C_2,
+    IDX_CHAR_D, IDX_CHAR_VAL_D,
+    IDX_CHAR_E, IDX_CHAR_VAL_E, IDX_CHAR_CFG_E_2,
+    IDX_CHAR_F, IDX_CHAR_VAL_F, IDX_CHAR_CFG_F_2,
+    IDX_CHAR_J, IDX_CHAR_VAL_J,
+    IDX_CHAR_I, IDX_CHAR_VAL_I, IDX_CHAR_CFG_I_2,
+    HRS_IDX_NB,
+};
+
+struct GattsProfileInst {
+    esp_gatts_cb_t gatts_cb;
+    esp_gatt_if_t gatts_if;
+};
+
+GattsProfileInst profile_tab[PROFILE_NUM] = {};
+
+uint16_t gatt_db_handle_table[HRS_IDX_NB] = {};
+uint16_t conn_id = 0;
+esp_bd_addr_t remote_bda = {};
+bool adv_config_done = 0;
+bool connected = false;
+bool stack_on = false;
+
+SemaphoreHandle_t api_lock = nullptr;
+SemaphoreHandle_t done_sem = nullptr;
+TaskHandle_t task_handle = nullptr;
+volatile bool stop_requested = false;
+int acquire_count = 0;
+
+uint16_t seq_button1 = 1;
+uint16_t seq_button2 = 1;
+
+uni_ttc_ble_vibro_cb_t vibro_cb = nullptr;
+uni_ttc_ble_battery_cb_t battery_cb = nullptr;
+
+void gatts_profile_event_handler(esp_gatts_cb_event_t event,
+                                 esp_gatt_if_t gatts_if,
+                                 esp_ble_gatts_cb_param_t *param);
+
+const esp_gatts_attr_db_t gatt_db[HRS_IDX_NB] = {
+    [IDX_SVC] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&primary_service_uuid,
+          ESP_GATT_PERM_READ, sizeof(uint16_t),
+          sizeof(service_uuid_gatt), (uint8_t *)service_uuid_gatt}},
+
+    [IDX_CHAR_A] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid,
+          ESP_GATT_PERM_READ, CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE,
+          (uint8_t *)&char_prop_rw_notify}},
+
+    [IDX_CHAR_VAL_A] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_128, (uint8_t *)char_button1_uuid, ESP_GATT_PERM_READ,
+          SHORT_CHAR_VAL_LEN, sizeof(char_value), (uint8_t *)char_value}},
+
+    [IDX_CHAR_CFG_A] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_user_description,
+          ESP_GATT_PERM_READ, sizeof(char1_name), sizeof(char1_name),
+          (uint8_t *)char1_name}},
+
+    [IDX_CHAR_CFG_A_2] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid,
+          ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE, sizeof(uint16_t),
+          sizeof(char_ccc), (uint8_t *)char_ccc}},
+
+    [IDX_CHAR_B] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid,
+          ESP_GATT_PERM_READ, CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE,
+          (uint8_t *)&char_prop_rw_notify}},
+
+    [IDX_CHAR_VAL_B] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_128, (uint8_t *)char_button2_uuid, ESP_GATT_PERM_READ,
+          SHORT_CHAR_VAL_LEN, sizeof(button_notify), (uint8_t *)button_notify}},
+
+    [IDX_CHAR_CFG_B] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_user_description,
+          ESP_GATT_PERM_READ, sizeof(char2_name), sizeof(char2_name),
+          (uint8_t *)char2_name}},
+
+    [IDX_CHAR_CFG_B_2] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid,
+          ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE, sizeof(uint16_t),
+          sizeof(char_ccc), (uint8_t *)char_ccc}},
+
+    [IDX_CHAR_C] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid,
+          ESP_GATT_PERM_READ, CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE,
+          (uint8_t *)&char_prop_read_notify}},
+
+    [IDX_CHAR_VAL_C] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_128, (uint8_t *)char_battery_uuid,
+          ESP_GATT_PERM_READ_ENCRYPTED, LONG_CHAR_VAL_LEN,
+          sizeof(battery_notify), (uint8_t *)battery_notify}},
+
+    [IDX_CHAR_CFG_C] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_user_description,
+          ESP_GATT_PERM_READ, sizeof(char3_name), sizeof(char3_name),
+          (uint8_t *)char3_name}},
+
+    [IDX_CHAR_CFG_C_2] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid,
+          ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE, sizeof(uint16_t),
+          sizeof(char_ccc), (uint8_t *)char_ccc}},
+
+    [IDX_CHAR_D] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid,
+          ESP_GATT_PERM_WRITE, CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE,
+          (uint8_t *)&char_prop_write_notify}},
+
+    [IDX_CHAR_VAL_D] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_128, (uint8_t *)char_vibration_uuid,
+          ESP_GATT_PERM_WRITE, SHORT_CHAR_VAL_LEN, sizeof(vibro_value),
+          (uint8_t *)vibro_value}},
+
+    [IDX_CHAR_E] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid,
+          ESP_GATT_PERM_READ, CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE,
+          (uint8_t *)&char_prop_read_notify}},
+
+    [IDX_CHAR_VAL_E] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_128, (uint8_t *)char_mpu_uuid, ESP_GATT_PERM_READ,
+          LONG_CHAR_VAL_LEN, sizeof(char_value_mpu),
+          (uint8_t *)char_value_mpu}},
+
+    [IDX_CHAR_CFG_E_2] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid,
+          ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE, sizeof(uint16_t),
+          sizeof(char_ccc), (uint8_t *)char_ccc}},
+
+    [IDX_CHAR_F] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid,
+          ESP_GATT_PERM_READ, CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE,
+          (uint8_t *)&char_prop_read_notify}},
+
+    [IDX_CHAR_VAL_F] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_128, (uint8_t *)char_mpu_accel_uuid,
+          ESP_GATT_PERM_READ, LONG_CHAR_VAL_LEN,
+          sizeof(char_value_mpu_accel), (uint8_t *)char_value_mpu_accel}},
+
+    [IDX_CHAR_CFG_F_2] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid,
+          ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE, sizeof(uint16_t),
+          sizeof(char_ccc), (uint8_t *)char_ccc}},
+
+    [IDX_CHAR_J] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid,
+          ESP_GATT_PERM_WRITE, CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE,
+          (uint8_t *)&char_prop_write_notify}},
+
+    [IDX_CHAR_VAL_J] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_128, (uint8_t *)char_mpu_auto_uuid,
+          ESP_GATT_PERM_WRITE, SHORT_CHAR_VAL_LEN,
+          sizeof(char_value_mpu_auto), (uint8_t *)char_value_mpu_auto}},
+
+    [IDX_CHAR_I] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid,
+          ESP_GATT_PERM_WRITE, CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE,
+          (uint8_t *)&char_prop_rw_notify}},
+
+    [IDX_CHAR_VAL_I] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_128, (uint8_t *)char_payment_uuid,
+          ESP_GATT_PERM_WRITE | ESP_GATT_PERM_READ, LONG_CHAR_VAL_LEN,
+          sizeof(payment_ticket), (uint8_t *)payment_ticket}},
+
+    [IDX_CHAR_CFG_I_2] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid,
+          ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE, sizeof(uint16_t),
+          sizeof(char_ccc), (uint8_t *)char_ccc}},
+};
+
+void send_battery_value(bool indicate)
+{
+    if (!connected || !stack_on || gatt_db_handle_table[IDX_CHAR_VAL_C] == 0) {
+        return;
+    }
+    uint16_t mv = battery_cb ? battery_cb() : 3700;
+    if (mv == 0) {
+        mv = 3700;
+    }
+    const uint8_t value[3] = {
+        (uint8_t)(mv / 1000),
+        (uint8_t)((mv % 1000) / 100),
+        (uint8_t)((mv % 100) / 10),
+    };
+    const esp_err_t err = esp_ble_gatts_send_indicate(
+        profile_tab[PROFILE_APP_IDX].gatts_if, conn_id,
+        gatt_db_handle_table[IDX_CHAR_VAL_C], sizeof(value),
+        (uint8_t *)value, indicate);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "battery notify failed: %s", esp_err_to_name(err));
+    }
+}
+
+void handle_write(esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
+{
+    const uint16_t handle = param->write.handle;
+
+    if (handle == gatt_db_handle_table[IDX_CHAR_CFG_C_2] &&
+        param->write.len == 2) {
+        const uint16_t descr_value =
+            (uint16_t)(param->write.value[1] << 8 | param->write.value[0]);
+        if (descr_value == 0x0001) {
+            send_battery_value(false);
+            ESP_LOGI(TAG, "battery notify enabled");
+        } else if (descr_value == 0x0002) {
+            send_battery_value(true);
+            ESP_LOGI(TAG, "battery indicate enabled");
+        } else if (descr_value == 0x0000) {
+            ESP_LOGI(TAG, "battery notify disabled");
+        }
+    }
+
+    if (handle == gatt_db_handle_table[IDX_CHAR_VAL_D] && connected &&
+        param->write.len == 4) {
+        const uint8_t *value = nullptr;
+        uint16_t length = 0;
+        if (esp_ble_gatts_get_attr_value(handle, &length, &value) == ESP_OK &&
+            value != nullptr && length > 0) {
+            const uint8_t vibro = value[0];
+            ESP_LOGI(TAG, "vibro write: %u", vibro);
+            if (vibro_cb) {
+                vibro_cb(vibro);
+            }
+        }
+    }
+
+    if (handle == gatt_db_handle_table[IDX_CHAR_VAL_J] && connected &&
+        param->write.len == 8) {
+        const uint8_t *value = nullptr;
+        uint16_t length = 0;
+        if (esp_ble_gatts_get_attr_value(handle, &length, &value) == ESP_OK &&
+            value != nullptr && length >= 5) {
+            ESP_LOGI(TAG, "mpu auto write: param=%u value=%u", value[0],
+                     value[4]);
+        }
+    }
+
+    if (param->write.need_rsp) {
+        esp_ble_gatts_send_response(gatts_if, param->write.conn_id,
+                                    param->write.trans_id, ESP_GATT_OK, nullptr);
+    }
+}
+
+void gatts_profile_event_handler(esp_gatts_cb_event_t event,
+                                 esp_gatt_if_t gatts_if,
+                                 esp_ble_gatts_cb_param_t *param)
+{
+    switch (event) {
+    case ESP_GATTS_REG_EVT: {
+        const esp_err_t set_name_err =
+            esp_ble_gap_set_device_name(SAMPLE_DEVICE_NAME);
+        if (set_name_err != ESP_OK) {
+            ESP_LOGE(TAG, "set device name failed: %s",
+                     esp_err_to_name(set_name_err));
+        }
+        adv_config_done = 0;
+        if (esp_ble_gap_config_adv_data(&adv_data) == ESP_OK) {
+            adv_config_done |= ADV_CONFIG_FLAG;
+        } else {
+            ESP_LOGE(TAG, "config adv data failed");
+        }
+        if (esp_ble_gap_config_adv_data(&scan_rsp_data) == ESP_OK) {
+            adv_config_done |= SCAN_RSP_CONFIG_FLAG;
+        } else {
+            ESP_LOGE(TAG, "config scan response failed");
+        }
+        if (esp_ble_gatts_create_attr_tab(gatt_db, gatts_if, HRS_IDX_NB,
+                                          SVC_INST_ID) != ESP_OK) {
+            ESP_LOGE(TAG, "create attr table failed");
+        }
+        break;
+    }
+    case ESP_GATTS_CREAT_ATTR_TAB_EVT:
+        if (param->add_attr_tab.status != ESP_GATT_OK ||
+            param->add_attr_tab.num_handle != HRS_IDX_NB) {
+            ESP_LOGE(TAG, "create attr table abnormal, status=%d handles=%d",
+                     param->add_attr_tab.status,
+                     param->add_attr_tab.num_handle);
+            break;
+        }
+        memcpy(gatt_db_handle_table, param->add_attr_tab.handles,
+               sizeof(gatt_db_handle_table));
+        esp_ble_gatts_start_service(gatt_db_handle_table[IDX_SVC]);
+        ESP_LOGI(TAG, "attribute table created, handles=%d", HRS_IDX_NB);
+        break;
+    case ESP_GATTS_CONNECT_EVT:
+        conn_id = param->connect.conn_id;
+        memcpy(remote_bda, param->connect.remote_bda, sizeof(remote_bda));
+        connected = true;
+        ESP_LOGI(TAG, "connected, conn_id=%u", conn_id);
+        break;
+    case ESP_GATTS_DISCONNECT_EVT:
+        connected = false;
+        conn_id = 0;
+        ESP_LOGI(TAG, "disconnected, restart advertising");
+        esp_ble_gap_start_advertising(&adv_params);
+        break;
+    case ESP_GATTS_WRITE_EVT:
+        if (!param->write.is_prep) {
+            handle_write(gatts_if, param);
+        }
+        break;
+    case ESP_GATTS_MTU_EVT:
+        ESP_LOGI(TAG, "MTU=%u", param->mtu.mtu);
+        break;
+    case ESP_GATTS_CONF_EVT:
+        break;
+    default:
+        break;
+    }
+}
+
+void gap_event_handler(esp_gap_ble_cb_event_t event,
+                       esp_ble_gap_cb_param_t *param)
+{
+    switch (event) {
+    case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
+        adv_config_done &= ~ADV_CONFIG_FLAG;
+        if (adv_config_done == 0) {
+            esp_ble_gap_start_advertising(&adv_params);
+        }
+        break;
+    case ESP_GAP_BLE_SCAN_RSP_DATA_SET_COMPLETE_EVT:
+        adv_config_done &= ~SCAN_RSP_CONFIG_FLAG;
+        if (adv_config_done == 0) {
+            esp_ble_gap_start_advertising(&adv_params);
+        }
+        break;
+    case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
+        if (param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
+            ESP_LOGE(TAG, "advertising start failed");
+        } else {
+            esp_ble_gatt_set_local_mtu(256);
+            ESP_LOGI(TAG, "advertising started");
+        }
+        break;
+    case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
+        ESP_LOGI(TAG, "advertising stopped");
+        break;
+    case ESP_GAP_BLE_SEC_REQ_EVT:
+        esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr, true);
+        break;
+    case ESP_GAP_BLE_AUTH_CMPL_EVT:
+        ESP_LOGI(TAG, "pair status = %s",
+                 param->ble_security.auth_cmpl.success ? "success" : "fail");
+        break;
+    default:
+        break;
+    }
+}
+
+void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
+                         esp_ble_gatts_cb_param_t *param)
+{
+    if (event == ESP_GATTS_REG_EVT) {
+        if (param->reg.status == ESP_GATT_OK) {
+            profile_tab[PROFILE_APP_IDX].gatts_if = gatts_if;
+        } else {
+            ESP_LOGE(TAG, "gatts app register failed, status=%d",
+                     param->reg.status);
+            return;
+        }
+    }
+    for (int i = 0; i < PROFILE_NUM; i++) {
+        if (gatts_if == ESP_GATT_IF_NONE ||
+            gatts_if == profile_tab[i].gatts_if) {
+            if (profile_tab[i].gatts_cb) {
+                profile_tab[i].gatts_cb(event, gatts_if, param);
+            }
+        }
+    }
+}
+
+bool stack_init()
+{
+    ESP_LOGI(TAG, "heap before BT: int free=%u largest=%u", 
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    esp_err_t err = esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "classic BT mem release: %s", esp_err_to_name(err));
+    }
+
+    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+    err = esp_bt_controller_init(&bt_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "controller init failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    err = esp_bt_controller_enable(ESP_BT_MODE_BLE);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "controller enable failed: %s", esp_err_to_name(err));
+        esp_bt_controller_deinit();
+        return false;
+    }
+
+    esp_bluedroid_config_t bluedroid_cfg = BT_BLUEDROID_INIT_CONFIG_DEFAULT();
+    err = esp_bluedroid_init_with_cfg(&bluedroid_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "bluedroid init failed: %s", esp_err_to_name(err));
+        esp_bt_controller_disable();
+        esp_bt_controller_deinit();
+        return false;
+    }
+    err = esp_bluedroid_enable();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "bluedroid enable failed: %s", esp_err_to_name(err));
+        esp_bluedroid_deinit();
+        esp_bt_controller_disable();
+        esp_bt_controller_deinit();
+        return false;
+    }
+
+    profile_tab[PROFILE_APP_IDX].gatts_cb = gatts_profile_event_handler;
+    profile_tab[PROFILE_APP_IDX].gatts_if = ESP_GATT_IF_NONE;
+
+    if (esp_ble_gatts_register_callback(gatts_event_handler) != ESP_OK ||
+        esp_ble_gap_register_callback(gap_event_handler) != ESP_OK) {
+        ESP_LOGE(TAG, "callback register failed");
+        esp_bluedroid_disable();
+        esp_bluedroid_deinit();
+        esp_bt_controller_disable();
+        esp_bt_controller_deinit();
+        return false;
+    }
+
+    if (esp_ble_gatts_app_register(ESP_APP_ID) != ESP_OK) {
+        ESP_LOGE(TAG, "gatts app register failed");
+        esp_bluedroid_disable();
+        esp_bluedroid_deinit();
+        esp_bt_controller_disable();
+        esp_bt_controller_deinit();
+        return false;
+    }
+
+    esp_ble_gatt_set_local_mtu(512);
+
+    esp_ble_auth_req_t auth_req = ESP_LE_AUTH_REQ_SC_BOND;
+    esp_ble_io_cap_t iocap = ESP_IO_CAP_NONE;
+    uint8_t key_size = 16;
+    uint8_t init_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
+    uint8_t rsp_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
+    uint32_t passkey = 123456;
+    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_STATIC_PASSKEY, &passkey,
+                                   sizeof(uint32_t));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_AUTHEN_REQ_MODE, &auth_req,
+                                   sizeof(uint8_t));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_IOCAP_MODE, &iocap,
+                                   sizeof(uint8_t));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_MAX_KEY_SIZE, &key_size,
+                                   sizeof(uint8_t));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_INIT_KEY, &init_key,
+                                   sizeof(uint8_t));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &rsp_key,
+                                   sizeof(uint8_t));
+
+    ESP_LOGI(TAG, "stack ready, advertising %s", SAMPLE_DEVICE_NAME);
+    return true;
+}
+
+void stack_deinit()
+{
+    if (connected) {
+        esp_ble_gap_disconnect(remote_bda);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        connected = false;
+    }
+    esp_ble_gap_stop_advertising();
+    esp_bluedroid_disable();
+    esp_bluedroid_deinit();
+    esp_bt_controller_disable();
+    esp_bt_controller_deinit();
+    memset(gatt_db_handle_table, 0, sizeof(gatt_db_handle_table));
+    memset(&profile_tab, 0, sizeof(profile_tab));
+    conn_id = 0;
+    stack_on = false;
+}
+
+void ble_task(void *arg)
+{
+    (void)arg;
+    const bool ok = stack_init();
+    if (ok) {
+        stack_on = true;
+    } else {
+        stack_on = false;
+    }
+
+    if (ok) {
+        while (!stop_requested) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+        }
+        stack_deinit();
+    }
+
+    if (api_lock) {
+        xSemaphoreTake(api_lock, portMAX_DELAY);
+    }
+    task_handle = nullptr;
+    if (api_lock) {
+        xSemaphoreGive(api_lock);
+    }
+    if (done_sem) {
+        xSemaphoreGive(done_sem);
+    }
+    vTaskDelete(nullptr);
+}
+
+}  // namespace
+
+bool uni_ttc_ble_acquire(void)
+{
+    if (!api_lock) {
+        api_lock = xSemaphoreCreateMutex();
+        if (!api_lock) {
+            return false;
+        }
+        done_sem = xSemaphoreCreateBinary();
+        if (!done_sem) {
+            return false;
+        }
+    }
+
+    xSemaphoreTake(api_lock, portMAX_DELAY);
+    acquire_count++;
+    if (task_handle == nullptr) {
+        stop_requested = false;
+        const BaseType_t ret =
+            xTaskCreatePinnedToCore(ble_task, "ttc_ble", 8192, nullptr, 5,
+                                    &task_handle, 0);
+        if (ret != pdPASS) {
+            task_handle = nullptr;
+            acquire_count--;
+            xSemaphoreGive(api_lock);
+            return false;
+        }
+    }
+    xSemaphoreGive(api_lock);
+    return true;
+}
+
+void uni_ttc_ble_release(void)
+{
+    if (!api_lock) {
+        return;
+    }
+    TaskHandle_t task = nullptr;
+    xSemaphoreTake(api_lock, portMAX_DELAY);
+    if (acquire_count > 0) {
+        acquire_count--;
+    }
+    if (acquire_count == 0 && task_handle != nullptr) {
+        task = task_handle;
+        stop_requested = true;
+    }
+    xSemaphoreGive(api_lock);
+
+    if (task) {
+        xTaskNotifyGive(task);
+        if (done_sem) {
+            xSemaphoreTake(done_sem, pdMS_TO_TICKS(3000));
+        }
+    }
+}
+
+bool uni_ttc_ble_is_active(void)
+{
+    return stack_on;
+}
+
+bool uni_ttc_ble_is_connected(void)
+{
+    return connected;
+}
+
+bool uni_ttc_ble_notify_button(uint8_t player)
+{
+    if (!stack_on || !connected || profile_tab[PROFILE_APP_IDX].gatts_if ==
+                                      ESP_GATT_IF_NONE) {
+        return false;
+    }
+    uint16_t handle = 0;
+    uint16_t seq = 0;
+    if (player == 1) {
+        handle = gatt_db_handle_table[IDX_CHAR_VAL_A];
+        seq = seq_button1++;
+    } else if (player == 2) {
+        handle = gatt_db_handle_table[IDX_CHAR_VAL_B];
+        seq = seq_button2++;
+    } else {
+        return false;
+    }
+    if (handle == 0) {
+        return false;
+    }
+    const uint8_t value[2] = {(uint8_t)(seq & 0xFF), 0};
+    const esp_err_t err = esp_ble_gatts_send_indicate(
+        profile_tab[PROFILE_APP_IDX].gatts_if, conn_id, handle,
+        sizeof(value), (uint8_t *)value, false);
+    return err == ESP_OK;
+}
+
+bool uni_ttc_ble_notify_both(void)
+{
+    const bool b1 = uni_ttc_ble_notify_button(1);
+    const bool b2 = uni_ttc_ble_notify_button(2);
+    return b1 && b2;
+}
+
+void uni_ttc_ble_notify_battery(void)
+{
+    send_battery_value(false);
+}
+
+void uni_ttc_ble_set_vibro_cb(uni_ttc_ble_vibro_cb_t cb)
+{
+    vibro_cb = cb;
+}
+
+void uni_ttc_ble_set_battery_cb(uni_ttc_ble_battery_cb_t cb)
+{
+    battery_cb = cb;
+}

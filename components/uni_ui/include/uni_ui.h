@@ -11,6 +11,8 @@ extern "C" {
 #define UNI_PWR_LONG  0x02
 
 #define UNI_BOOT_CLICK 0x01
+#define UNI_BOOT_LONG 0x02
+#define UNI_BOOT_BOTH 0x04
 
 typedef struct {
     int16_t x;
