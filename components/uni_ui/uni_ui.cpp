@@ -17,6 +17,7 @@
 #include "uni_settings.h"
 #include "uni_audio.h"
 #include "uni_imu.h"
+#include "imu_service_port.h"
 #include "uni_wifi.h"
 #include "uni_font.h"
 #include "brookesia_fonts.h"
@@ -5053,6 +5054,7 @@ bool uni_ui_begin(void)
     if (ui_i2c_bus) {
         uni_audio_bind_i2c(ui_i2c_bus, I2C_NUM_1);
         uni_imu_bind_i2c(ui_i2c_bus);
+        imu_service_port_bind_i2c(ui_i2c_bus);
     }
     ui_touch_init();
     ui_boot_init();

@@ -82,6 +82,16 @@ uint8_t char_payment_uuid[ESP_UUID_LEN_128] = {
     0xee, 0x11, 0x66, 0xf0, 0x08, 0xff, 0x00, 0x00
 };
 
+uint8_t char_game_state_uuid[ESP_UUID_LEN_128] = {
+    0x25, 0xcf, 0xa6, 0xcc, 0x9e, 0xeb, 0x21, 0x85,
+    0xee, 0x11, 0x66, 0xf0, 0x0a, 0xff, 0x00, 0x00
+};
+
+uint8_t char_game_config_uuid[ESP_UUID_LEN_128] = {
+    0x25, 0xcf, 0xa6, 0xcc, 0x9e, 0xeb, 0x21, 0x85,
+    0xee, 0x11, 0x66, 0xf0, 0x0b, 0xff, 0x00, 0x00
+};
+
 esp_ble_adv_data_t adv_data = {
     .set_scan_rsp = false,
     .include_name = false,
@@ -127,6 +137,10 @@ const uint8_t char_prop_read_notify =
     ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
 const uint8_t char_prop_write_notify =
     ESP_GATT_CHAR_PROP_BIT_NOTIFY | ESP_GATT_CHAR_PROP_BIT_WRITE;
+const uint8_t char_prop_write = ESP_GATT_CHAR_PROP_BIT_WRITE;
+
+constexpr uint16_t GAME_STATE_VAL_LEN = 20;
+constexpr uint16_t GAME_CONFIG_VAL_LEN = 8;
 
 const uint8_t char1_name[] = "Characteristic_button1";
 const uint8_t char2_name[] = "Characteristic_button2";
@@ -140,6 +154,8 @@ const uint8_t char_value_mpu[1] = {0x00};
 const uint8_t char_value_mpu_accel[5] = {0x11, 0x22, 0x33, 0x44, 0x55};
 const uint8_t char_value_mpu_auto[2] = {0x01, 0x02};
 const uint8_t payment_ticket[6] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
+const uint8_t game_state_default[GAME_STATE_VAL_LEN] = {};
+const uint8_t game_config_default[GAME_CONFIG_VAL_LEN] = {};
 
 enum {
     IDX_SVC,
@@ -151,6 +167,8 @@ enum {
     IDX_CHAR_F, IDX_CHAR_VAL_F, IDX_CHAR_CFG_F_2,
     IDX_CHAR_J, IDX_CHAR_VAL_J,
     IDX_CHAR_I, IDX_CHAR_VAL_I, IDX_CHAR_CFG_I_2,
+    IDX_CHAR_STATE, IDX_CHAR_VAL_STATE, IDX_CHAR_CFG_STATE,
+    IDX_CHAR_CONFIG, IDX_CHAR_VAL_CONFIG,
     HRS_IDX_NB,
 };
 
@@ -179,6 +197,25 @@ uint16_t seq_button2 = 1;
 
 uni_ttc_ble_vibro_cb_t vibro_cb = nullptr;
 uni_ttc_ble_battery_cb_t battery_cb = nullptr;
+uni_ttc_ble_conn_cb_t conn_cb = nullptr;
+uni_ttc_ble_mpu_auto_cb_t mpu_auto_cb = nullptr;
+uni_ttc_ble_config_cb_t config_cb = nullptr;
+volatile bool state_notify_enabled = false;
+
+uint16_t char_index_for(uint8_t ch)
+{
+    switch (ch) {
+    case 2: return IDX_CHAR_VAL_A;
+    case 6: return IDX_CHAR_VAL_B;
+    case 10: return IDX_CHAR_VAL_C;
+    case 13: return IDX_CHAR_VAL_D;
+    case 16: return IDX_CHAR_VAL_E;
+    case 20: return IDX_CHAR_VAL_F;
+    case 23: return IDX_CHAR_VAL_J;
+    case 26: return IDX_CHAR_VAL_I;
+    default: return 0;
+    }
+}
 
 void gatts_profile_event_handler(esp_gatts_cb_event_t event,
                                  esp_gatt_if_t gatts_if,
@@ -338,6 +375,36 @@ const esp_gatts_attr_db_t gatt_db[HRS_IDX_NB] = {
          {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid,
           ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE, sizeof(uint16_t),
           sizeof(char_ccc), (uint8_t *)char_ccc}},
+
+    [IDX_CHAR_STATE] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid,
+          ESP_GATT_PERM_READ, CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE,
+          (uint8_t *)&char_prop_read_notify}},
+
+    [IDX_CHAR_VAL_STATE] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_128, (uint8_t *)char_game_state_uuid,
+          ESP_GATT_PERM_READ, GAME_STATE_VAL_LEN,
+          sizeof(game_state_default), (uint8_t *)game_state_default}},
+
+    [IDX_CHAR_CFG_STATE] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid,
+          ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE, sizeof(uint16_t),
+          sizeof(char_ccc), (uint8_t *)char_ccc}},
+
+    [IDX_CHAR_CONFIG] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid,
+          ESP_GATT_PERM_READ, CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE,
+          (uint8_t *)&char_prop_write}},
+
+    [IDX_CHAR_VAL_CONFIG] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_128, (uint8_t *)char_game_config_uuid,
+          ESP_GATT_PERM_WRITE, GAME_CONFIG_VAL_LEN,
+          sizeof(game_config_default), (uint8_t *)game_config_default}},
 };
 
 void send_battery_value(bool indicate)
@@ -363,9 +430,32 @@ void send_battery_value(bool indicate)
     }
 }
 
+void send_game_state_value()
+{
+    if (!connected || !stack_on || !state_notify_enabled ||
+        gatt_db_handle_table[IDX_CHAR_VAL_STATE] == 0) {
+        return;
+    }
+    const uint8_t *value = nullptr;
+    uint16_t length = 0;
+    if (esp_ble_gatts_get_attr_value(gatt_db_handle_table[IDX_CHAR_VAL_STATE],
+                                     &length, &value) != ESP_OK ||
+        value == nullptr || length == 0) {
+        return;
+    }
+    const esp_err_t err = esp_ble_gatts_send_indicate(
+        profile_tab[PROFILE_APP_IDX].gatts_if, conn_id,
+        gatt_db_handle_table[IDX_CHAR_VAL_STATE], length, (uint8_t *)value,
+        false);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "game state notify failed: %s", esp_err_to_name(err));
+    }
+}
+
 void handle_write(esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
 {
     const uint16_t handle = param->write.handle;
+    ESP_LOGI(TAG, "write h=%04x len=%u", handle, param->write.len);
 
     if (handle == gatt_db_handle_table[IDX_CHAR_CFG_C_2] &&
         param->write.len == 2) {
@@ -379,6 +469,30 @@ void handle_write(esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
             ESP_LOGI(TAG, "battery indicate enabled");
         } else if (descr_value == 0x0000) {
             ESP_LOGI(TAG, "battery notify disabled");
+        }
+    }
+
+    if (handle == gatt_db_handle_table[IDX_CHAR_CFG_STATE] &&
+        param->write.len == 2) {
+        const uint16_t descr_value =
+            (uint16_t)(param->write.value[1] << 8 | param->write.value[0]);
+        if (descr_value == 0x0001) {
+            state_notify_enabled = true;
+            send_game_state_value();
+            ESP_LOGI(TAG, "game state notify enabled");
+        } else if (descr_value == 0x0000) {
+            state_notify_enabled = false;
+            ESP_LOGI(TAG, "game state notify disabled");
+        }
+    }
+
+    if (handle == gatt_db_handle_table[IDX_CHAR_VAL_CONFIG] && connected &&
+        param->write.len >= 5) {
+        const uint8_t *value = param->write.value;
+        if (value[0] == 1 && config_cb) {
+            ESP_LOGI(TAG, "game config write: point=%u serve=%u wins=%u bal=%u",
+                     value[2], value[3], value[4], value[1] & 0x01);
+            config_cb(value[2], value[3], value[4], (value[1] & 0x01) != 0);
         }
     }
 
@@ -404,6 +518,9 @@ void handle_write(esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
             value != nullptr && length >= 5) {
             ESP_LOGI(TAG, "mpu auto write: param=%u value=%u", value[0],
                      value[4]);
+            if (mpu_auto_cb) {
+                mpu_auto_cb(value[0], value[4]);
+            }
         }
     }
 
@@ -454,17 +571,57 @@ void gatts_profile_event_handler(esp_gatts_cb_event_t event,
                sizeof(gatt_db_handle_table));
         esp_ble_gatts_start_service(gatt_db_handle_table[IDX_SVC]);
         ESP_LOGI(TAG, "attribute table created, handles=%d", HRS_IDX_NB);
+        ESP_LOGI(TAG,
+                 "h svc=%04x state=%04x statecfg=%04x config=%04x cfgval=%04x "
+                 "a=%04x aval=%04x acfg=%04x b=%04x bval=%04x bcfg=%04x "
+                 "c=%04x cval=%04x ccfg=%04x d=%04x dval=%04x "
+                 "e=%04x eval=%04x ecfg=%04x f=%04x fval=%04x fcfg=%04x "
+                 "j=%04x jval=%04x i=%04x ival=%04x icfg=%04x",
+                 gatt_db_handle_table[IDX_SVC],
+                 gatt_db_handle_table[IDX_CHAR_STATE],
+                 gatt_db_handle_table[IDX_CHAR_CFG_STATE],
+                 gatt_db_handle_table[IDX_CHAR_CONFIG],
+                 gatt_db_handle_table[IDX_CHAR_VAL_CONFIG],
+                 gatt_db_handle_table[IDX_CHAR_A],
+                 gatt_db_handle_table[IDX_CHAR_VAL_A],
+                 gatt_db_handle_table[IDX_CHAR_CFG_A_2],
+                 gatt_db_handle_table[IDX_CHAR_B],
+                 gatt_db_handle_table[IDX_CHAR_VAL_B],
+                 gatt_db_handle_table[IDX_CHAR_CFG_B_2],
+                 gatt_db_handle_table[IDX_CHAR_C],
+                 gatt_db_handle_table[IDX_CHAR_VAL_C],
+                 gatt_db_handle_table[IDX_CHAR_CFG_C_2],
+                 gatt_db_handle_table[IDX_CHAR_D],
+                 gatt_db_handle_table[IDX_CHAR_VAL_D],
+                 gatt_db_handle_table[IDX_CHAR_E],
+                 gatt_db_handle_table[IDX_CHAR_VAL_E],
+                 gatt_db_handle_table[IDX_CHAR_CFG_E_2],
+                 gatt_db_handle_table[IDX_CHAR_F],
+                 gatt_db_handle_table[IDX_CHAR_VAL_F],
+                 gatt_db_handle_table[IDX_CHAR_CFG_F_2],
+                 gatt_db_handle_table[IDX_CHAR_J],
+                 gatt_db_handle_table[IDX_CHAR_VAL_J],
+                 gatt_db_handle_table[IDX_CHAR_I],
+                 gatt_db_handle_table[IDX_CHAR_VAL_I],
+                 gatt_db_handle_table[IDX_CHAR_CFG_I_2]);
         break;
     case ESP_GATTS_CONNECT_EVT:
         conn_id = param->connect.conn_id;
         memcpy(remote_bda, param->connect.remote_bda, sizeof(remote_bda));
         connected = true;
         ESP_LOGI(TAG, "connected, conn_id=%u", conn_id);
+        if (conn_cb) {
+            conn_cb(true);
+        }
         break;
     case ESP_GATTS_DISCONNECT_EVT:
         connected = false;
         conn_id = 0;
+        state_notify_enabled = false;
         ESP_LOGI(TAG, "disconnected, restart advertising");
+        if (conn_cb) {
+            conn_cb(false);
+        }
         esp_ble_gap_start_advertising(&adv_params);
         break;
     case ESP_GATTS_WRITE_EVT:
@@ -632,6 +789,8 @@ bool stack_init()
 
 void stack_deinit()
 {
+    stack_on = false;
+    state_notify_enabled = false;
     if (connected) {
         esp_ble_gap_disconnect(remote_bda);
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -645,7 +804,6 @@ void stack_deinit()
     memset(gatt_db_handle_table, 0, sizeof(gatt_db_handle_table));
     memset(&profile_tab, 0, sizeof(profile_tab));
     conn_id = 0;
-    stack_on = false;
 }
 
 void ble_task(void *arg)
@@ -747,6 +905,9 @@ bool uni_ttc_ble_is_connected(void)
 
 bool uni_ttc_ble_notify_button(uint8_t player)
 {
+    if (state_notify_enabled) {
+        return false;
+    }
     if (!stack_on || !connected || profile_tab[PROFILE_APP_IDX].gatts_if ==
                                       ESP_GATT_IF_NONE) {
         return false;
@@ -779,6 +940,61 @@ bool uni_ttc_ble_notify_both(void)
     return b1 && b2;
 }
 
+bool uni_ttc_ble_publish_game_state(const uint8_t *data, uint16_t len)
+{
+    if (!stack_on || data == nullptr || len == 0) {
+        return false;
+    }
+    const uint16_t handle = gatt_db_handle_table[IDX_CHAR_VAL_STATE];
+    if (handle == 0) {
+        return false;
+    }
+    if (len > GAME_STATE_VAL_LEN) {
+        len = GAME_STATE_VAL_LEN;
+    }
+    if (esp_ble_gatts_set_attr_value(handle, len, data) != ESP_OK) {
+        return false;
+    }
+    send_game_state_value();
+    return true;
+}
+
+bool uni_ttc_ble_is_game_state_sync_enabled(void)
+{
+    return state_notify_enabled;
+}
+
+bool uni_ttc_ble_set_char_value(uint8_t ch, const uint8_t *data, uint16_t len)
+{
+    if (ch == 0 || data == nullptr || len == 0) {
+        return false;
+    }
+    const uint16_t idx = char_index_for(ch);
+    if (idx == 0 || gatt_db_handle_table[idx] == 0) {
+        return false;
+    }
+    return esp_ble_gatts_set_attr_value(gatt_db_handle_table[idx], len, data) ==
+           ESP_OK;
+}
+
+bool uni_ttc_ble_send_notification(uint8_t ch, const uint8_t *data,
+                                   uint16_t len)
+{
+    if (!stack_on || !connected || data == nullptr || len == 0) {
+        return false;
+    }
+    if (ch == 0) {
+        return false;
+    }
+    const uint16_t idx = char_index_for(ch);
+    if (idx == 0 || gatt_db_handle_table[idx] == 0) {
+        return false;
+    }
+    return esp_ble_gatts_send_indicate(
+               profile_tab[PROFILE_APP_IDX].gatts_if, conn_id,
+               gatt_db_handle_table[idx], len, (uint8_t *)data, false) == ESP_OK;
+}
+
 void uni_ttc_ble_notify_battery(void)
 {
     send_battery_value(false);
@@ -792,4 +1008,19 @@ void uni_ttc_ble_set_vibro_cb(uni_ttc_ble_vibro_cb_t cb)
 void uni_ttc_ble_set_battery_cb(uni_ttc_ble_battery_cb_t cb)
 {
     battery_cb = cb;
+}
+
+void uni_ttc_ble_set_conn_cb(uni_ttc_ble_conn_cb_t cb)
+{
+    conn_cb = cb;
+}
+
+void uni_ttc_ble_set_mpu_auto_cb(uni_ttc_ble_mpu_auto_cb_t cb)
+{
+    mpu_auto_cb = cb;
+}
+
+void uni_ttc_ble_set_config_cb(uni_ttc_ble_config_cb_t cb)
+{
+    config_cb = cb;
 }

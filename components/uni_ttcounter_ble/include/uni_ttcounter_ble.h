@@ -9,6 +9,10 @@ extern "C" {
 
 typedef void (*uni_ttc_ble_vibro_cb_t)(uint8_t value);
 typedef uint16_t (*uni_ttc_ble_battery_cb_t)(void);
+typedef void (*uni_ttc_ble_conn_cb_t)(bool connected);
+typedef void (*uni_ttc_ble_mpu_auto_cb_t)(uint8_t param, uint8_t value);
+typedef void (*uni_ttc_ble_config_cb_t)(uint8_t max_point, uint8_t max_serve,
+                                        uint8_t max_wins, bool balance);
 
 bool uni_ttc_ble_acquire(void);
 void uni_ttc_ble_release(void);
@@ -19,8 +23,18 @@ bool uni_ttc_ble_notify_button(uint8_t player);
 bool uni_ttc_ble_notify_both(void);
 void uni_ttc_ble_notify_battery(void);
 
+bool uni_ttc_ble_publish_game_state(const uint8_t *data, uint16_t len);
+bool uni_ttc_ble_is_game_state_sync_enabled(void);
+
+bool uni_ttc_ble_set_char_value(uint8_t ch, const uint8_t *data, uint16_t len);
+bool uni_ttc_ble_send_notification(uint8_t ch, const uint8_t *data,
+                                   uint16_t len);
+
 void uni_ttc_ble_set_vibro_cb(uni_ttc_ble_vibro_cb_t cb);
 void uni_ttc_ble_set_battery_cb(uni_ttc_ble_battery_cb_t cb);
+void uni_ttc_ble_set_conn_cb(uni_ttc_ble_conn_cb_t cb);
+void uni_ttc_ble_set_mpu_auto_cb(uni_ttc_ble_mpu_auto_cb_t cb);
+void uni_ttc_ble_set_config_cb(uni_ttc_ble_config_cb_t cb);
 
 #ifdef __cplusplus
 }
