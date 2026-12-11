@@ -23,6 +23,15 @@ typedef struct {
 
 bool uni_ui_begin(void);
 
+/* Turn the display backlight on/off (used by the payment lock idle logic). */
+void uni_ui_display_on(bool on);
+
+/* Reset the inactivity timer from app/backend activity (touch is automatic). */
+void uni_ui_note_activity(void);
+
+/* Power off the device through the PMU (does not return). */
+void uni_ui_shutdown(void);
+
 int uni_ui_touch_history(uni_touch_sample_t *out, int max);
 bool uni_ui_touch_at(uint32_t t_us, int *x, int *y, bool *down);
 uint8_t uni_ui_pwr_event(void);

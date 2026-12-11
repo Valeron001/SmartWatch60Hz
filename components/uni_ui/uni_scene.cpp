@@ -1606,7 +1606,16 @@ void Scene::emit_node(int index, UiBuilder &ui)
         break;
     case Kind::Label: {
         const uni_font_t *font = n.font ? n.font : &uni_font_cyr24;
-        ui.push_clip(x + bw, y + bw, x + w - bw - 1, y + h - bw - 1);
+        int clip_y0 = y + bw;
+        int clip_y1 = y + h - bw - 1;
+        if (!n.text_wrap) {
+            const int text_y = y + (h - font->line_height) / 2;
+            if (text_y < clip_y0) clip_y0 = text_y;
+            if (text_y + font->line_height - 1 > clip_y1) {
+                clip_y1 = text_y + font->line_height - 1;
+            }
+        }
+        ui.push_clip(x + bw, clip_y0, x + w - bw - 1, clip_y1);
         if (n.text_wrap) {
             const int first = wrap_count_;
             const int count = wrap_label_text(n, ui);
@@ -1659,7 +1668,13 @@ void Scene::emit_node(int index, UiBuilder &ui)
         const int tw = ui.font_width(font, n.text);
         const int tx = x + (w - tw) / 2;
         const int ty = y + (h - font->line_height) / 2;
-        ui.push_clip(x + bw, y + bw, x + w - bw - 1, y + h - bw - 1);
+        int clip_y0 = y + bw;
+        int clip_y1 = y + h - bw - 1;
+        if (ty < clip_y0) clip_y0 = ty;
+        if (ty + font->line_height - 1 > clip_y1) {
+            clip_y1 = ty + font->line_height - 1;
+        }
+        ui.push_clip(x + bw, clip_y0, x + w - bw - 1, clip_y1);
         ui.font(font, tx, ty, n.text_color, n.text);
         ui.pop_clip();
         break;
@@ -1751,8 +1766,8 @@ void Scene::emit(UiBuilder &ui)
         if (n.prev_valid && n.prev_effective_visible &&
             (!now_visible || bounds_changed)) {
             if (text_node) {
-                uni_app_request_damage(0, n.prev_y, scene_w - 1,
-                                       n.prev_y + n.prev_h - 1);
+                uni_app_request_damage(0, n.prev_y - 4, scene_w - 1,
+                                       n.prev_y + n.prev_h - 1 + 4);
             } else {
                 uni_app_request_damage(n.prev_x - dmargin, n.prev_y - dmargin,
                                        n.prev_x + n.prev_w - 1 + dmargin,
@@ -1763,8 +1778,8 @@ void Scene::emit(UiBuilder &ui)
             (!n.prev_valid || !n.prev_effective_visible || bounds_changed ||
              n.damage_dirty)) {
             if (text_node) {
-                uni_app_request_damage(0, n.global_y, scene_w - 1,
-                                       n.global_y + n.global_h - 1);
+                uni_app_request_damage(0, n.global_y - 4, scene_w - 1,
+                                       n.global_y + n.global_h - 1 + 4);
             } else {
                 uni_app_request_damage(n.global_x - dmargin, n.global_y - dmargin,
                                        n.global_x + n.global_w - 1 + dmargin,

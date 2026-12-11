@@ -87,6 +87,8 @@ constexpr int SERVE_X_RIGHT = 306;
 constexpr int GAME_SET_WIN_MS = 7000;
 constexpr int GAME_EXIT_MS = 10000;
 constexpr int GAME_SIDE_ALERT_MS = 25000;
+constexpr uint32_t TTC_MENU_IDLE_MS = 45 * 1000;
+constexpr uint32_t TTC_GAME_IDLE_MS = 3 * 60 * 1000;
 constexpr int GAME_HISTORY_SIZE = 64;
 constexpr int VIBRO_GPIO = 18;
 constexpr uint32_t PHONE_BUTTON_GATE_US = 0;
@@ -789,6 +791,7 @@ void ble_config_apply_pending()
         return;
     }
     cfg_pending = false;
+    uni_ui_note_activity();
 
     const uint8_t cfg_point = cfg_max_point;
     const uint8_t cfg_serve = cfg_max_serve;
@@ -999,6 +1002,7 @@ void game_select_serve(uint8_t player)
     if (game.serving != 0 || (player != 1 && player != 2)) {
         return;
     }
+    uni_ui_note_activity();
     game_save_history();
     game.serving = player;
     game.initial_server = player;
@@ -1009,6 +1013,7 @@ void game_select_serve(uint8_t player)
 
 void game_input(uint8_t player, bool feedback)
 {
+    uni_ui_note_activity();
     if (game.serving == 0) {
         game_select_serve(player);
     } else if (!game.match_over && game.pending_winner == 0) {
@@ -1048,6 +1053,7 @@ void game_input_phone(uint8_t player)
 
 void game_undo()
 {
+    uni_ui_note_activity();
     bool undone = false;
     if (game.pending_winner != 0) {
         game.pending_winner = 0;
@@ -1870,6 +1876,9 @@ void ui_ttcounter_app_layout(ui_app_ctx_t *ctx)
 
             const uint8_t boot = uni_ui_boot_event();
             const uint8_t pwr = uni_ui_pwr_event();
+            if (boot || pwr) {
+                uni_ui_note_activity();
+            }
             if (pwr & UNI_PWR_LONG) {
                 game_exit_to_menu();
             } else if (state.game) {
@@ -1915,8 +1924,11 @@ void ui_ttcounter_app_layout(ui_app_ctx_t *ctx)
             }
         }
     } else if (!ctx->snapshot) {
-        (void)uni_ui_boot_event();
-        (void)uni_ui_pwr_event();
+        const uint8_t boot = uni_ui_boot_event();
+        const uint8_t pwr = uni_ui_pwr_event();
+        if (boot || pwr) {
+            uni_ui_note_activity();
+        }
     }
 
     if (!ctx->snapshot && !state.game && state.last_scroll != scroll) {
@@ -2003,4 +2015,20 @@ const uint16_t *ui_ttcounter_app_back_underlay(ui_app_ctx_t *ctx)
 {
     (void)ctx;
     return state.game ? game_back_underlay : nullptr;
+}
+
+uint32_t ui_ttcounter_app_idle_timeout(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    return state.game ? TTC_GAME_IDLE_MS : TTC_MENU_IDLE_MS;
+}
+
+bool ui_ttcounter_app_idle(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    if (!state.game) {
+        return false;
+    }
+    game_exit_to_menu();
+    return true;
 }

@@ -23,6 +23,7 @@
 #include "brookesia_fonts.h"
 #include "segments.h"
 #include "slip_glyphs.h"
+#include "pay_ticket.hpp"
 
 #include <math.h>
 #include <stdio.h>
@@ -33,6 +34,7 @@
 
 extern "C" const uint8_t watch_digits_face_bin_start[] asm("_binary_watch_digits_face_bin_start");
 extern "C" const uint8_t watch_digits_face_bin_end[] asm("_binary_watch_digits_face_bin_end");
+extern "C" const uint8_t ttc_icon_bin_start[] asm("_binary_ttc_icon_bin_start");
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -79,6 +81,13 @@ static const char *UNI_UI_TAG = "UNI_UI";
 #define UI_SEND_ROWS UNI_DISPLAY_V2_BAND_ROWS
 #define UI_BAND UNI_DISPLAY_V2_BAND_ROWS
 #define UI_NBANDS ((UI_H + UI_BAND - 1) / UI_BAND)
+
+/* Inactivity policy */
+static constexpr uint32_t UI_WATCH_DIM_MS = 10 * 1000;
+static constexpr uint32_t UI_WATCH_OFF_MS = 3 * 60 * 1000;
+static constexpr uint32_t UI_LAUNCHER_SLEEP_MS = 45 * 1000;
+static constexpr uint32_t UI_LAUNCHER_OFF_MS = 120 * 1000;
+static constexpr uint32_t UI_APP_IDLE_CLOSE_MS = 45 * 1000;
 
 #define UI_FONT_W 5
 #define UI_FONT_H 7
@@ -828,6 +837,13 @@ static int ui_app_item_count;
 static UiBuilder ui_app_builder(ui_app_items, &ui_app_item_count);
 static const unitem *ui_app_draw_items;
 static int ui_app_draw_count;
+static unitem ui_sys_items[UNITEM_MAX];
+static int ui_sys_item_count;
+static UiBuilder ui_sys_builder(ui_sys_items, &ui_sys_item_count);
+static const unitem *ui_sys_draw_items;
+static int ui_sys_draw_count;
+static bool ui_lock_return_launcher;
+static bool ui_setup_return_launcher;
 static unitem ui_item_prev[UNITEM_MAX];
 static int ui_item_prev_count;
 static int ui_item_prev_screen = -1;
@@ -1580,12 +1596,31 @@ enum {
     UI_SCREEN_WATCH = 0,
     UI_SCREEN_LAUNCHER,
     UI_SCREEN_APP,
+    UI_SCREEN_LOCK,
+    UI_SCREEN_SETUP,
 };
+
+void ui_payticket_begin(bool in_grace_period);
+void ui_payticket_kick(void);
+void ui_payticket_press(uint16_t id);
+void ui_payticket_release(uint16_t id);
+void ui_payticket_layout(ui_app_ctx_t *ctx);
+void ui_payticket_tap(uint16_t id);
+bool ui_payticket_tick(void);
+
+void ui_payticket_setup_begin(void);
+void ui_payticket_setup_press(uint16_t id);
+void ui_payticket_setup_release(uint16_t id);
+void ui_payticket_setup_layout(ui_app_ctx_t *ctx);
+bool ui_payticket_setup_tick(void);
 
 static int ui_screen = UI_SCREEN_WATCH;
 static int ui_app_index;
 static ui_app_ctx_t ui_app_ctx = {};
+static uint8_t ui_saved_screen = UI_SCREEN_WATCH;
+static char ui_saved_app[16] = {0};
 static void ui_scroll_reset(void);
+static void ui_state_save(void);
 
 static const ui_app_t *ui_app_at(int index)
 {
@@ -1656,6 +1691,7 @@ static bool ui_snapshot_mode;
 static uint32_t ui_anim_us;
 static uint32_t ui_last_show_us;
 static bool ui_aod;
+static uint32_t ui_aod_since_ms;
 static volatile int ui_font_count_probe;
 static uint32_t ui_last_interaction_ms;
 
@@ -1787,6 +1823,12 @@ static inline uint32_t ui_now_us(void)
 static inline uint32_t ui_now_ms(void)
 {
     return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+void uni_ui_note_activity(void)
+{
+    ui_last_interaction_ms = ui_now_ms();
+    ui_layout_pending = true;
 }
 
 static void ui_wait_until(uint32_t t)
@@ -2053,6 +2095,7 @@ static void ui_set_screen(int screen, int app)
     ui_app_touch_capture = false;
     ui_clear_damage();
     ui_aod = false;
+    ui_aod_since_ms = 0;
     ui_last_interaction_ms = ui_now_ms();
     if (screen == UI_SCREEN_LAUNCHER) {
         ui_scroll_reset();
@@ -2068,6 +2111,103 @@ static void ui_set_screen(int screen, int app)
     }
     ui_mark_all();
     ESP_LOGI(UNI_UI_TAG, "screen %d app %d", screen, app);
+    ui_state_save();
+}
+
+/* ---------------- payment lock ---------------- */
+
+static void ui_lock_activate(bool in_grace_period)
+{
+    if (ui_screen == UI_SCREEN_APP) {
+        const ui_app_t *current = ui_app_at(ui_app_index);
+        if (ui_app_touch_capture && current && current->on_touch) {
+            current->on_touch(&ui_app_ctx, UI_TOUCH_CANCEL, ui_app_touch_id,
+                              ui_app_touch_start_x, ui_app_touch_start_y, 0, 0);
+        }
+        ui_app_exit(ui_app_index);
+    }
+    ui_lock_return_launcher = (ui_screen == UI_SCREEN_LAUNCHER);
+    ui_payticket_begin(in_grace_period);
+    ui_screen = UI_SCREEN_LOCK;
+    ui_app_index = 0;
+    ui_live_valid = false;
+    ui_app_touch_capture = false;
+    ui_full_source = NULL;
+    ui_full_redraw = false;
+    ui_aod = false;
+    ui_aod_since_ms = 0;
+    ui_touch_prev = false;
+    ui_touch_active = false;
+    ui_last_interaction_ms = ui_now_ms();
+    (void)uni_ui_pwr_event();
+    ui_mark_all();
+    ESP_LOGI(UNI_UI_TAG, "pay_ticket lock screen (grace=%d)",
+             in_grace_period ? 1 : 0);
+}
+
+static void ui_setup_activate(void)
+{
+    if (ui_screen == UI_SCREEN_APP) {
+        const ui_app_t *current = ui_app_at(ui_app_index);
+        if (ui_app_touch_capture && current && current->on_touch) {
+            current->on_touch(&ui_app_ctx, UI_TOUCH_CANCEL, ui_app_touch_id,
+                              ui_app_touch_start_x, ui_app_touch_start_y, 0, 0);
+        }
+        ui_app_exit(ui_app_index);
+    }
+    ui_setup_return_launcher = (ui_screen == UI_SCREEN_LAUNCHER);
+    ui_payticket_setup_begin();
+    ui_screen = UI_SCREEN_SETUP;
+    ui_app_index = 0;
+    ui_live_valid = false;
+    ui_app_touch_capture = false;
+    ui_full_source = NULL;
+    ui_full_redraw = false;
+    ui_aod = false;
+    ui_aod_since_ms = 0;
+    ui_touch_prev = false;
+    ui_touch_active = false;
+    ui_last_interaction_ms = ui_now_ms();
+    (void)uni_ui_pwr_event();
+    ui_mark_all();
+    ESP_LOGI(UNI_UI_TAG, "pay_ticket first-boot setup");
+}
+
+static void ui_lock_boot_check(void)
+{
+    pay_ticket_init();
+
+    bool grace = false;
+    bool should_lock = pay_ticket_should_block(&grace);
+    if (!should_lock) {
+        bool requested_grace = false;
+        if (pay_ticket_take_lock_request(&requested_grace)) {
+            should_lock = true;
+            grace = requested_grace;
+        }
+    }
+    if (!should_lock) {
+        return;
+    }
+
+    if (ui_saved_screen == UI_SCREEN_APP &&
+        strcmp(ui_saved_app, "ttcounter") == 0) {
+        ESP_LOGI(UNI_UI_TAG, "pay_ticket bypass: TT Counter was active");
+        return;
+    }
+
+    ui_lock_activate(grace);
+}
+
+static void ui_lock_poll_request(void)
+{
+    if (ui_screen == UI_SCREEN_LOCK || ui_screen == UI_SCREEN_SETUP) {
+        return;
+    }
+    bool grace = false;
+    if (pay_ticket_take_lock_request(&grace)) {
+        ui_lock_activate(grace);
+    }
 }
 
 /* ---------------- time / RTC ---------------- */
@@ -2433,31 +2573,55 @@ static void ui_state_save(void)
     if (nvs_open("uni_ui", NVS_READWRITE, &h) != ESP_OK) {
         return;
     }
-    uint8_t screen = (uint8_t)ui_screen;
+    const bool persist_screen =
+        (ui_screen != UI_SCREEN_LOCK && ui_screen != UI_SCREEN_SETUP);
+    uint8_t screen = persist_screen ? (uint8_t)ui_screen : ui_saved_screen;
+    const char *app_id = ui_saved_app;
+    if (persist_screen) {
+        app_id = "";
+        if (ui_screen == UI_SCREEN_APP && ui_app_index >= 0 &&
+            ui_app_index < UI_APP_COUNT) {
+            app_id = UI_APPS[ui_app_index].id;
+        }
+    }
     uint8_t face = (uint8_t)ui_watch_face;
     nvs_set_u8(h, "screen", screen);
+    nvs_set_str(h, "app_id", app_id);
     nvs_set_u8(h, "face", face);
     nvs_set_u8(h, "bright", (uint8_t)ui_brightness_percent);
     nvs_set_u8(h, "volume", (uint8_t)ui_volume_percent);
     nvs_commit(h);
     nvs_close(h);
+    if (persist_screen) {
+        ui_saved_screen = screen;
+        strlcpy(ui_saved_app, app_id, sizeof(ui_saved_app));
+    }
 }
 
 static void ui_state_load(void)
 {
     nvs_handle_t h;
     uint8_t screen = (uint8_t)ui_screen;
+    char app_id[16] = {0};
+    size_t app_len = sizeof(app_id);
     uint8_t face = (uint8_t)ui_watch_face;
     uint8_t bright = (uint8_t)ui_brightness_percent;
     uint8_t volume = (uint8_t)ui_volume_percent;
 
     if (nvs_open("uni_ui", NVS_READONLY, &h) == ESP_OK) {
         nvs_get_u8(h, "screen", &screen);
+        nvs_get_str(h, "app_id", app_id, &app_len);
         nvs_get_u8(h, "face", &face);
         nvs_get_u8(h, "bright", &bright);
         nvs_get_u8(h, "volume", &volume);
         nvs_close(h);
     }
+
+    if (screen > UI_SCREEN_APP) {
+        screen = UI_SCREEN_WATCH;
+    }
+    ui_saved_screen = screen;
+    strlcpy(ui_saved_app, app_id, sizeof(ui_saved_app));
 
     if (bright >= 5 && bright <= 100) {
         ui_brightness_percent = bright;
@@ -2498,7 +2662,7 @@ static void ui_state_load(void)
 
 static void ui_power_off(void)
 {
-    ESP_LOGW(UNI_UI_TAG, "BOOT pressed: PMU shutdown");
+    ESP_LOGW(UNI_UI_TAG, "Power off: PMU shutdown");
     ui_boot_off = true;
     ui_state_save();
     uni_display_v2_set_brightness(0);
@@ -2517,6 +2681,21 @@ static void ui_power_off(void)
     while (1) {
         vTaskDelay(portMAX_DELAY);
     }
+}
+
+void uni_ui_display_on(bool on)
+{
+    if (on) {
+        uni_display_v2_set_brightness(ui_brightness_level());
+        ui_mark_all();
+    } else {
+        uni_display_v2_set_brightness(0);
+    }
+}
+
+void uni_ui_shutdown(void)
+{
+    ui_power_off();
 }
 
 static void ui_boot_init(void)
@@ -2682,12 +2861,12 @@ static void ui_update_time(void)
     if (strcmp(tbuf, ui_time_str) != 0) {
         snprintf(ui_time_str, sizeof(ui_time_str), "%s", tbuf);
         if (ui_screen == UI_SCREEN_WATCH) {
-            ui_mark_damage(20, 355, 390, 480);
+            ui_mark_all();
         }
     }
     if (ui_screen == UI_SCREEN_WATCH && strcmp(dbuf, ui_date_str) != 0) {
         snprintf(ui_date_str, sizeof(ui_date_str), "%s", dbuf);
-        ui_mark_damage(20, 440, 390, 480);
+        ui_mark_all();
     }
 }
 
@@ -2986,11 +3165,49 @@ static void ui_touch_task(void *arg)
     }
 }
 
+static void ui_touch_system_screen(const uni_touch_sample_t &s,
+                                   const unitem *items, int count,
+                                   void (*press)(uint16_t),
+                                   void (*release)(uint16_t))
+{
+    if (s.down && !ui_touch_prev) {
+        ui_touch_start_x = s.x;
+        ui_touch_start_y = s.y;
+        ui_touch_start_us = s.t_us;
+        ui_touch_last_x = s.x;
+        ui_touch_last_y = s.y;
+        ui_touch_last_us = s.t_us;
+        const uint16_t id =
+            (items && count > 0) ? ui_hit_test(items, count, s.x, s.y) : 0;
+        press(id);
+        ui_touch_prev = true;
+    } else if (!s.down && ui_touch_prev) {
+        const uint16_t id =
+            (items && count > 0) ? ui_hit_test(items, count, s.x, s.y) : 0;
+        release(id);
+        ui_touch_prev = false;
+    }
+}
+
 static void ui_touch_poll(void)
 {
     uni_touch_sample_t s;
     while (ui_touch_take(&s)) {
         ui_layout_pending = true;
+        if (ui_screen == UI_SCREEN_LOCK) {
+            ui_payticket_kick();
+            ui_touch_system_screen(s, ui_sys_draw_items, ui_sys_draw_count,
+                                   ui_payticket_press, ui_payticket_release);
+            ui_last_interaction_ms = ui_now_ms();
+            continue;
+        }
+        if (ui_screen == UI_SCREEN_SETUP) {
+            ui_touch_system_screen(s, ui_sys_draw_items, ui_sys_draw_count,
+                                   ui_payticket_setup_press,
+                                   ui_payticket_setup_release);
+            ui_last_interaction_ms = ui_now_ms();
+            continue;
+        }
         const ui_app_t *app = ui_screen == UI_SCREEN_APP
                                   ? ui_app_at(ui_app_index) : NULL;
         if (app && app->on_touch) {
@@ -3050,6 +3267,7 @@ static void ui_touch_poll(void)
             if (!ui_touch_prev) {
                 if (ui_aod) {
                     ui_aod = false;
+                    ui_aod_since_ms = 0;
                     ui_touch_ignore = true;
                     uni_display_v2_set_brightness(ui_brightness_level());
                     ui_mark_all();
@@ -4264,12 +4482,20 @@ static void ui_launcher_layout(void)
                     x, y, w, h, UI_COL_BAR);
         unitem_rect(ui_launcher_items, &ui_launcher_item_count,
                     x, y, w, 3, UI_APPS[i].color);
-        unitem_circle(ui_launcher_items, &ui_launcher_item_count,
-                      x + 36, y + h / 2, 24, UI_APPS[i].color);
+        if (strcmp(UI_APPS[i].id, "ttcounter") == 0) {
+            constexpr int ICON_W = 56;
+            constexpr int ICON_H = 56;
+            unitem_image(ui_launcher_items, &ui_launcher_item_count,
+                         x + 8, y + (h - ICON_H) / 2, ICON_W, ICON_H,
+                         ttc_icon_bin_start, ICON_W * 2, 1);
+        } else {
+            unitem_circle(ui_launcher_items, &ui_launcher_item_count,
+                          x + 36, y + h / 2, 24, UI_APPS[i].color);
+        }
         unitem_text(ui_launcher_items, &ui_launcher_item_count,
                     x + 70, y + 44, 4, UI_COL_FG, UI_APPS[i].label);
         unitem_text(ui_launcher_items, &ui_launcher_item_count,
-                    x + 70, y + 112, 2, UI_COL_DIM, "OPEN");
+                    x + 70, y + 112, 2, UI_COL_DIM, UI_APPS[i].title);
     }
 }
 
@@ -4309,6 +4535,48 @@ static void ui_refresh_app_layout(void)
     ui_app_draw_count = ui_app_item_count;
 }
 
+static void ui_refresh_lock_layout(void)
+{
+    static ui_app_ctx_t lock_ctx = {};
+    ui_sys_item_count = 0;
+    lock_ctx.index = 0;
+    lock_ctx.now_us = ui_now_us();
+    lock_ctx.scroll_y = 0;
+    lock_ctx.width = UI_W;
+    lock_ctx.height = UI_H;
+    lock_ctx.font_h = UI_FONT_H;
+    lock_ctx.theme = &UI_THEME;
+    lock_ctx.ui = &ui_sys_builder;
+    lock_ctx.state = NULL;
+    lock_ctx.app = NULL;
+    lock_ctx.snapshot = ui_snapshot_mode;
+    ui_sys_builder.begin();
+    ui_payticket_layout(&lock_ctx);
+    ui_sys_draw_items = ui_sys_items;
+    ui_sys_draw_count = ui_sys_item_count;
+}
+
+static void ui_refresh_setup_layout(void)
+{
+    static ui_app_ctx_t setup_ctx = {};
+    ui_sys_item_count = 0;
+    setup_ctx.index = 0;
+    setup_ctx.now_us = ui_now_us();
+    setup_ctx.scroll_y = 0;
+    setup_ctx.width = UI_W;
+    setup_ctx.height = UI_H;
+    setup_ctx.font_h = UI_FONT_H;
+    setup_ctx.theme = &UI_THEME;
+    setup_ctx.ui = &ui_sys_builder;
+    setup_ctx.state = NULL;
+    setup_ctx.app = NULL;
+    setup_ctx.snapshot = ui_snapshot_mode;
+    ui_sys_builder.begin();
+    ui_payticket_setup_layout(&setup_ctx);
+    ui_sys_draw_items = ui_sys_items;
+    ui_sys_draw_count = ui_sys_item_count;
+}
+
 static const unitem *ui_build_current(int *count_out)
 {
     const unitem *items = NULL;
@@ -4326,6 +4594,14 @@ static const unitem *ui_build_current(int *count_out)
         ui_refresh_app_layout();
         items = ui_app_draw_items;
         count = ui_app_draw_count;
+    } else if (ui_screen == UI_SCREEN_LOCK) {
+        ui_refresh_lock_layout();
+        items = ui_sys_draw_items;
+        count = ui_sys_draw_count;
+    } else if (ui_screen == UI_SCREEN_SETUP) {
+        ui_refresh_setup_layout();
+        items = ui_sys_draw_items;
+        count = ui_sys_draw_count;
     }
 
     ui_galaxy_update_positions();
@@ -4360,6 +4636,12 @@ static void ui_draw_current(ui_canvas_t *c)
         break;
     case UI_SCREEN_APP:
         ui_draw_app(c);
+        break;
+    case UI_SCREEN_LOCK:
+    case UI_SCREEN_SETUP:
+        if (ui_sys_draw_items && ui_sys_draw_count > 0) {
+            unitem_draw_all(ui_sys_draw_items, ui_sys_draw_count, c);
+        }
         break;
     case UI_SCREEN_WATCH:
     default:
@@ -4740,6 +5022,158 @@ static void ui_bench_step(void)
 }
 #endif
 
+static void ui_watch_idle_check(void)
+{
+    if (ui_screen != UI_SCREEN_WATCH) {
+        return;
+    }
+    const uint32_t now = ui_now_ms();
+    if (!ui_aod) {
+        if ((int32_t)(now - ui_last_interaction_ms) >= (int32_t)UI_WATCH_DIM_MS) {
+            ui_aod = true;
+            ui_aod_since_ms = now;
+            uni_display_v2_set_brightness(60);
+            ESP_LOGI(UNI_UI_TAG, "watch idle: AOD dim");
+        }
+        return;
+    }
+    if ((int32_t)(now - ui_aod_since_ms) >= (int32_t)UI_WATCH_OFF_MS) {
+        ESP_LOGI(UNI_UI_TAG, "AOD idle timeout: PMU shutdown");
+        ui_power_off();
+    }
+}
+
+static void ui_app_idle_check(void)
+{
+    if (ui_screen != UI_SCREEN_APP) {
+        return;
+    }
+    if (ui_app_touch_capture || ui_touch_active) {
+        return;
+    }
+    const ui_app_t *app = ui_app_at(ui_app_index);
+    if (!app) {
+        return;
+    }
+    uint32_t timeout_ms = UI_APP_IDLE_CLOSE_MS;
+    if (app->idle_timeout_ms) {
+        timeout_ms = app->idle_timeout_ms(&ui_app_ctx);
+    }
+    if (timeout_ms == 0) {
+        return;
+    }
+    if ((int32_t)(ui_now_ms() - ui_last_interaction_ms) <
+        (int32_t)timeout_ms) {
+        return;
+    }
+    if (app->on_idle && app->on_idle(&ui_app_ctx)) {
+        ui_last_interaction_ms = ui_now_ms();
+        ui_layout_pending = true;
+        ui_mark_all();
+        return;
+    }
+    ESP_LOGI(UNI_UI_TAG, "app idle: close to launcher");
+    ui_set_screen(UI_SCREEN_LAUNCHER, 0);
+}
+
+static void ui_launcher_light_sleep(void)
+{
+    ESP_LOGI(UNI_UI_TAG, "launcher idle: light sleep (%lu ms)",
+             (unsigned long)UI_LAUNCHER_OFF_MS);
+    uni_display_v2_set_brightness(0);
+
+    gpio_config_t io_conf = {};
+    io_conf.pin_bit_mask = (1ULL << UI_BOOT_GPIO) | (1ULL << UI_POWER_GPIO);
+    io_conf.mode = GPIO_MODE_INPUT;
+    io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
+    io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    io_conf.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&io_conf);
+
+    int wait_ms = 0;
+    while ((gpio_get_level(UI_BOOT_GPIO) == 0 ||
+            gpio_get_level(UI_POWER_GPIO) != 0) &&
+           wait_ms < 5000) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        wait_ms += 10;
+    }
+    if (wait_ms > 0 || gpio_get_level(UI_BOOT_GPIO) == 0 ||
+        gpio_get_level(UI_POWER_GPIO) != 0 ||
+        (ui_touch_ok && gpio_get_level(GPIO_NUM_38) == 0)) {
+        ESP_LOGI(UNI_UI_TAG, "launcher sleep: input during entry, abort");
+        uni_display_v2_set_brightness(ui_brightness_level());
+        ui_last_interaction_ms = ui_now_ms();
+        return;
+    }
+
+    if (ui_touch_ok) {
+        gpio_intr_disable(GPIO_NUM_38);
+    }
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    gpio_wakeup_enable(UI_POWER_GPIO, GPIO_INTR_HIGH_LEVEL);
+    gpio_wakeup_enable(UI_BOOT_GPIO, GPIO_INTR_LOW_LEVEL);
+    if (ui_touch_ok) {
+        gpio_wakeup_enable(GPIO_NUM_38, GPIO_INTR_LOW_LEVEL);
+    }
+    esp_sleep_enable_gpio_wakeup();
+    esp_sleep_enable_timer_wakeup((uint64_t)UI_LAUNCHER_OFF_MS * 1000ULL);
+
+    esp_light_sleep_start();
+
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    gpio_wakeup_disable(UI_POWER_GPIO);
+    gpio_wakeup_disable(UI_BOOT_GPIO);
+    if (ui_touch_ok) {
+        gpio_wakeup_disable(GPIO_NUM_38);
+        gpio_set_intr_type(GPIO_NUM_38, GPIO_INTR_NEGEDGE);
+        gpio_intr_enable(GPIO_NUM_38);
+    }
+
+    if (cause == ESP_SLEEP_WAKEUP_TIMER) {
+        ESP_LOGI(UNI_UI_TAG, "launcher light sleep timeout: PMU shutdown");
+        ui_power_off();
+        return;
+    }
+
+    /* The event that woke us must not be treated as a new tap/press. */
+    ui_boot_prev = gpio_get_level(UI_BOOT_GPIO) == 0;
+    ui_boot_reported = ui_boot_prev;
+    ui_boot_long_reported = false;
+    ui_boot_press_ms = ui_now_ms();
+    ui_boot_stable = 0;
+    ui_power_stable = 0;
+    ui_boot_stable_prev = false;
+    ui_power_stable_prev = false;
+    ui_boot_stable_ms = 0;
+    ui_power_stable_ms = 0;
+    ui_combo_reported = false;
+    ui_touch_prev = false;
+    ui_touch_active = false;
+    ui_touch_ignore = (ui_touch_ok && gpio_get_level(GPIO_NUM_38) == 0);
+    (void)uni_ui_pwr_event();
+    ui_last_interaction_ms = ui_now_ms();
+    uni_display_v2_set_brightness(ui_brightness_level());
+    ui_layout_pending = true;
+    ui_mark_all();
+    ESP_LOGI(UNI_UI_TAG, "launcher wake, cause=%d", (int)cause);
+}
+
+static void ui_launcher_idle_check(void)
+{
+    if (ui_screen != UI_SCREEN_LAUNCHER) {
+        return;
+    }
+    if (ui_touch_active || ui_scroll_anim) {
+        return;
+    }
+    if ((int32_t)(ui_now_ms() - ui_last_interaction_ms) <
+        (int32_t)UI_LAUNCHER_SLEEP_MS) {
+        return;
+    }
+    ui_launcher_light_sleep();
+    ui_last_interaction_ms = ui_now_ms();
+}
+
 static void ui_frame_task(void *arg)
 {
     (void)arg;
@@ -4751,7 +5185,26 @@ static void ui_frame_task(void *arg)
         ui_combo_poll();
         ui_boot_poll();
         ui_update_time();
+        ui_lock_poll_request();
         ui_touch_poll();
+        if (ui_screen == UI_SCREEN_LOCK) {
+            (void)uni_ui_pwr_event();
+            if (ui_payticket_tick()) {
+                ui_set_screen(ui_lock_return_launcher ? UI_SCREEN_LAUNCHER
+                                                      : UI_SCREEN_WATCH,
+                              0);
+            }
+        } else if (ui_screen == UI_SCREEN_SETUP) {
+            (void)uni_ui_pwr_event();
+            if (ui_payticket_setup_tick()) {
+                ui_set_screen(ui_setup_return_launcher ? UI_SCREEN_LAUNCHER
+                                                       : UI_SCREEN_WATCH,
+                              0);
+            }
+        }
+        ui_watch_idle_check();
+        ui_app_idle_check();
+        ui_launcher_idle_check();
         if (ui_battery_update(false)) {
             for (int i = 0; i < UI_CACHE_MAX; i++) {
                 if (ui_cache_ready[i]) {
@@ -4922,12 +5375,6 @@ static void ui_frame_task(void *arg)
             continue;
         }
 
-        if (ui_screen == UI_SCREEN_WATCH && !ui_aod &&
-            (int32_t)(ui_now_ms() - ui_last_interaction_ms) >= 10000) {
-            ui_aod = true;
-            uni_display_v2_set_brightness(60);
-            ESP_LOGI(UNI_UI_TAG, "idle: AOD dim");
-        }
         const bool watch_anim = (ui_screen == UI_SCREEN_WATCH && !ui_aod);
 
         if (!ui_any_dirty() && !watch_anim && !relayout_requested) {
@@ -4983,7 +5430,10 @@ static void ui_frame_task(void *arg)
             ui_touch_active ||
             (int32_t)(ui_sticky_ahead_until_ms - ui_now_ms()) > 0 ||
             (int32_t)(ui_now_ms() - ui_last_motion_ms) < 200;
-        const bool behind = te_ok && (!sticky_ahead || watch_anim);
+        const bool system_screen = (ui_screen == UI_SCREEN_LOCK ||
+                                    ui_screen == UI_SCREEN_SETUP);
+        const bool behind =
+            te_ok && (system_screen || !sticky_ahead || watch_anim);
         uint32_t bands = 0;
         uint32_t pixels = 0;
 
@@ -5098,6 +5548,8 @@ bool uni_ui_begin(void)
                                 &ui_touch_task_handle, 0);
     }
     ui_screen = UI_SCREEN_WATCH;
+    ui_aod = false;
+    ui_aod_since_ms = 0;
     ui_last_interaction_ms = ui_now_ms();
     ui_last_show_us = 0;
     ui_anim_us = 0;
@@ -5165,6 +5617,11 @@ bool uni_ui_begin(void)
     ui_screen = UI_SCREEN_WATCH;
     ui_app_index = 0;
     ui_state_load();
+    if (pay_ticket_provisioning_needed()) {
+        ui_setup_activate();
+    } else {
+        ui_lock_boot_check();
+    }
     ui_full_source = NULL;
     ui_mark_all();
 

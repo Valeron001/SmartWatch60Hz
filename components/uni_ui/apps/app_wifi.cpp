@@ -30,7 +30,7 @@ constexpr int SCAN_DOT_SPACING = 16;
 constexpr int SCAN_STATUS_Y = 64;
 constexpr int SCAN_STATUS_H = 28;
 constexpr int MAIN_IP_Y = 236;
-constexpr int MAIN_IP_H = 28;
+constexpr int MAIN_IP_H = 32;
 
 const char *const kbd_lower[] = {
     "q", "w", "e", "r", "t", "y", "u",
@@ -75,8 +75,8 @@ bool scan_anim_active;
 uint32_t main_anim_start_us;
 bool main_anim_active;
 char shown_main_net[NETWORK_SLOTS][48];
-char shown_main_state[48];
-char shown_main_ip[24];
+char shown_main_state[64];
+char shown_main_ip[32];
 uni_scene::Node main_net[NETWORK_SLOTS];
 int shown_main_saved_mask = -1;
 int shown_main_selected = -1;
@@ -99,10 +99,10 @@ uni_scene::Node ota_bytes;
 uni_scene::Node ota_current;
 uni_scene::Node ota_server;
 char shown_ota_percent[8];
-char shown_ota_status[32];
-char shown_ota_bytes[32];
-char shown_ota_current[64];
-char shown_ota_server[64];
+char shown_ota_status[96];
+char shown_ota_bytes[64];
+char shown_ota_current[128];
+char shown_ota_server[128];
 int shown_ota_arc = -1;
 bool ota_boot_success;
 int ota_layout_mode = -1;
@@ -138,8 +138,10 @@ void set_text_if_changed(uni_scene::Node node, char *cache, size_t cache_size,
     if (strcmp(cache, text) == 0) {
         return;
     }
-    strncpy(cache, text, cache_size - 1);
-    cache[cache_size - 1] = '\0';
+    const size_t len = strlen(text);
+    const size_t copy = len < cache_size - 1 ? len : cache_size - 1;
+    memcpy(cache, text, copy);
+    cache[copy] = '\0';
     scene->set_text(node, text);
 }
 
@@ -528,20 +530,20 @@ void set_mode(Mode next)
         scene->set_text(ota_status, "ПОДГОТОВКА...");
 
         ota_bytes = scene->create(root, uni_scene::Kind::Label);
-        scene->set_rect(ota_bytes, {18, 404, 374, 26});
+        scene->set_rect(ota_bytes, {18, 404, 374, 32});
         scene->set_font(ota_bytes, &uni_font_cyr24);
         scene->set_text_color(ota_bytes, UI_COLOR_DIM);
         scene->set_text_align(ota_bytes, uni_scene::TextAlign::Center);
 
         ota_current = scene->create(root, uni_scene::Kind::Label);
-        scene->set_rect(ota_current, {18, 260, 374, 28});
+        scene->set_rect(ota_current, {18, 260, 374, 32});
         scene->set_font(ota_current, &uni_font_cyr24);
         scene->set_text_color(ota_current, UI_COLOR_FG);
         scene->set_text_align(ota_current, uni_scene::TextAlign::Center);
         scene->set_visible(ota_current, false);
 
         ota_server = scene->create(root, uni_scene::Kind::Label);
-        scene->set_rect(ota_server, {18, 292, 374, 28});
+        scene->set_rect(ota_server, {18, 292, 374, 32});
         scene->set_font(ota_server, &uni_font_cyr24);
         scene->set_text_color(ota_server, UI_COLOR_DIM);
         scene->set_text_align(ota_server, uni_scene::TextAlign::Center);
@@ -824,11 +826,11 @@ void update_ota(void)
         scene->set_visible(ota_server, message);
         if (message) {
             scene->set_rect(ota_status, {18, 210, 374, 44});
-            scene->set_rect(ota_current, {18, 260, 374, 28});
-            scene->set_rect(ota_server, {18, 292, 374, 28});
+            scene->set_rect(ota_current, {18, 260, 374, 32});
+            scene->set_rect(ota_server, {18, 292, 374, 32});
         } else {
             scene->set_rect(ota_status, {18, 370, 374, 30});
-            scene->set_rect(ota_bytes, {18, 404, 374, 26});
+            scene->set_rect(ota_bytes, {18, 404, 374, 32});
         }
     }
 
@@ -845,6 +847,7 @@ void update_ota(void)
         snprintf(text, sizeof(text), "%d%%", percent);
         set_text_if_changed(ota_percent, shown_ota_percent,
                             sizeof(shown_ota_percent), text);
+        uni_app_request_damage(0, 0, SCREEN_W - 1, SCREEN_H - 1);
     }
 
     const char *status = "ПОДГОТОВКА...";
@@ -868,6 +871,9 @@ void update_ota(void)
         ota_shown_color = status_color;
         scene->set_text_color(ota_status, status_color);
     }
+    if (strcmp(shown_ota_status, status) != 0) {
+        uni_app_request_damage(0, 0, SCREEN_W - 1, SCREEN_H - 1);
+    }
     set_text_if_changed(ota_status, shown_ota_status,
                         sizeof(shown_ota_status), status);
 
@@ -887,6 +893,10 @@ void update_ota(void)
                  current_version[0] ? current_version : "—");
         snprintf(server_text, sizeof(server_text), "Прошивка сервера: %s",
                  display_server);
+        if (strcmp(shown_ota_current, current_text) != 0 ||
+            strcmp(shown_ota_server, server_text) != 0) {
+            uni_app_request_damage(0, 0, SCREEN_W - 1, SCREEN_H - 1);
+        }
         set_text_if_changed(ota_current, shown_ota_current,
                             sizeof(shown_ota_current), current_text);
         set_text_if_changed(ota_server, shown_ota_server,
@@ -994,6 +1004,13 @@ void ui_wifi_app_exit(ui_app_ctx_t *ctx)
     free_ota_underlay();
     destroy_scene();
     uni_wifi_stop();
+}
+
+bool ui_wifi_app_idle(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    /* Never auto-close while Wi-Fi scan/connect/OTA is running. */
+    return uni_wifi_is_busy();
 }
 
 bool ui_wifi_app_back(ui_app_ctx_t *ctx)

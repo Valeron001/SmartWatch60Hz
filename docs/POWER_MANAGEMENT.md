@@ -1,174 +1,96 @@
-# Energy saving in ESP32-S3 SMART TT Counter Referee
+# Power management (Uni SmartWatch)
 
-This document describes how power saving is implemented in the firmware for the Waveshare **ESP32-S3-Touch-AMOLED-2.06** board.
+This document describes the power-saving policy implemented in `components/uni_ui`.
 
-## Hardware basis
+## Hardware
 
-- **MCU:** ESP32-S3 (dual-core Xtensa LX7)
-- **Display:** 410×502 AMOLED (SH8601, QSPI)
-- **Touch:** FT5x06 (I2C, interrupt on GPIO38)
-- **PMU:** AXP2101 / TG28 (I2C0, SCL=GPIO14, SDA=GPIO15)
-- **Buttons:**
-  - `BOOT` — GPIO0, active low (short to GND when pressed)
-  - `POWER` — GPIO10, **inverted**: the PWR key drives AXP2101 `PWRON`; the state is reflected on `SYS_OUT`/`GPIO10` via MOSFET T1. HIGH = pressed, LOW = released.
+- **MCU:** ESP32-S3, 240 MHz (`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y`).
+- **Automatic PM:** disabled (`# CONFIG_PM_ENABLE is not set`); the firmware uses explicit light sleep and PMU shutdown only.
+- **Display:** 410×502 AMOLED SH8601, QSPI.
+- **Touch:** FT5x06, INT on GPIO38 (active low).
+- **PMU:** AXP2101 at 0x34.
+- **Keys:**
+  - `BOOT` — GPIO0, active low.
+  - `POWER` — GPIO10, active high (inverted by the board's MOSFET).
+- **BT modem sleep:** disabled (`# CONFIG_BT_CTRL_MODEM_SLEEP is not set`).
 
-## Files involved
+## Idle policy
 
-| File | Responsibility |
-|------|----------------|
-| `main/system_sleep.h` | Constants: GPIOs, timeouts |
-| `main/system_sleep.c` | Light/deep sleep logic, GPIO wakeups, polling task |
-| `main/system_sleep_cpp.cpp` | Bridge to Brookesia Phone to detect active app |
-| `main/port_axp2101.cpp` | PMU initialization, battery monitoring, charging/VBUS status |
-| `main/main.cpp` | Initializes PMU, display, Brookesia Phone, draws deep-sleep wake splash and calls `system_sleep_init()` |
-| `managed_components/waveshare__esp32_s3_touch_amoled_2_06/esp32_s3_touch_amoled_2_06.c` | Patched BSP: deferred AMOLED panel-on, `bsp_display_panel_on/off()` helpers |
+| Context | Idle action | Next step |
+|---|---|---|
+| Watch face (main digits, digits + calendar) | after **10 s** → DIM (brightness 60) | after **3 min** in DIM → **PMU shutdown** |
+| Launcher | after **45 s** → light sleep | after **120 s** in light sleep → **PMU shutdown** |
+| PayTicket lock screen | after **45 s** → light sleep | after **60 s** in light sleep → **PMU shutdown** |
+| Wi-Fi / OTA app | after **45 s** of inactivity → close to launcher | not closed while Wi-Fi scan/connect/OTA is busy |
+| Settings and other apps | after **45 s** of inactivity → close to launcher | — |
+| TT Counter — menu or modal | after **45 s** of inactivity → close to launcher | — |
+| TT Counter — game | after **3 min** of inactivity → back to menu | menu then follows the 45 s rule |
+| TT Counter — match over | after **10 s** → back to menu | `GAME_EXIT_MS` in `app_ttcounter.cpp` |
 
-## Sleep states
+The countdown starts from the last user activity: touch events on the UI, BOOT/POWER events handled by an app, and TT Counter game activity from the phone (BLE) or IMU all reset it.
 
-```text
-Active (home screen / app)
-    │
-    │  45 s of LVGL inactivity on home screen
-    ▼
-Light sleep ──► display backlight off, GPIO/touch wakeups enabled
-    │
-    │  user presses BOOT/POWER or touches screen
-    ▼
-Active again
-    │
-    │  60 s in light sleep without wakeup (test value)
-    ▼
-Deep sleep ──► panel sleep (0x10), backlight off, wake only by BOOT (GPIO0)
-    │
-    │  BOOT press
-    ▼
-Reboot ──► splash screen rendered in dark, then panel on + backlight on
-```
+Wi-Fi auto-close is suppressed while `uni_wifi_is_busy()` is true so an OTA is not interrupted.
 
-## State machine
+## Watch face DIM and shutdown
 
-### 1. Idle light sleep
+- `ui_watch_idle_check()` runs in the frame task.
+- After `UI_WATCH_DIM_MS` (10 s) on `UI_SCREEN_WATCH`, it sets `ui_aod = true`, records `ui_aod_since_ms`, and sets brightness to 60.
+- Any touch clears `ui_aod` and restores the configured brightness.
+- After `UI_WATCH_OFF_MS` (180 s) in DIM, it calls `ui_power_off()`.
+- This applies to both watch faces (`UI_WATCH_FACE_CLASSIC` and `UI_WATCH_FACE_DIGITS`); the digits face includes the calendar.
 
-A FreeRTOS timer checks `lv_display_get_inactive_time(NULL)` every second. If on the Brookesia home screen no input is detected for `SYSTEM_SLEEP_IDLE_TIMEOUT_MS` (45 s), the device:
+## Launcher light sleep
 
-- turns off the AMOLED backlight via `bsp_display_backlight_off()`
-- configures GPIO10 (POWER) and GPIO0 (BOOT) as inputs with pull-up
-- enables GPIO wakeup:
-  - POWER — high level (active high)
-  - BOOT — low level (active low)
-- disables the normal FT5x06 negedge interrupt and enables **low-level** wakeup on GPIO38
-- starts `esp_light_sleep_start()`
+`ui_launcher_idle_check()` waits for `UI_LAUNCHER_SLEEP_MS` (45 s) without touch/scroll activity on the launcher, then `ui_launcher_light_sleep()`:
 
-> The real sleep entry is performed in a dedicated FreeRTOS task `sys_sleep`, not in the timer callback, because `gpio_config()` and BSP calls must not run in timer context.
+1. Turns the backlight off.
+2. Reconfigures BOOT/POWER as inputs with pull-ups.
+3. Waits up to 5 s for both keys to be released. If a key is still held, sleep is aborted and the timer is reset.
+4. Disables the normal touch interrupt and enables GPIO wakeup:
+   - POWER — high level;
+   - BOOT — low level;
+   - touch INT — low level;
+5. Enables `esp_sleep_enable_gpio_wakeup()` and a 120 s timer.
+6. Calls `esp_light_sleep_start()`.
 
-### 2. Wake from light sleep
+After wake:
 
-On any enabled GPIO event the CPU resumes after `esp_light_sleep_start()`. The code:
+- timer expiry → `ui_power_off()` (PMU shutdown);
+- a key or touch wake → backlight and configured brightness are restored, the touch interrupt is restored to negedge, the UI inactivity timer is reset, and the 45 s timer restarts.
 
-- restores the FT5x06 interrupt to negedge mode
-- if the wakeup was caused by a short key press, waits for release and returns to active mode
-- if the key is held for `POWER_HOLD_MS_FOR_DEEP_SLEEP` (1.5 s), it enters deep sleep
-- if the wakeup cause is `ESP_SLEEP_WAKEUP_TIMER` and `SYSTEM_SLEEP_LIGHT_TO_DEEP_DELAY_MS` (60 s test) is set, it automatically enters deep sleep
+The event that woke the device is ignored as an input (BOOT is marked already reported, the wake touch is ignored until release).
 
-### 3. Deep sleep
+## PMU shutdown
 
-Triggered by:
+`ui_power_off()`:
 
-- long POWER hold (≥1.5 s) on the home screen
-- short BOOT press on the home screen
-- light-sleep timeout (`SYSTEM_SLEEP_LIGHT_TO_DEEP_DELAY_MS`)
+1. Saves the UI state to NVS.
+2. Sets display brightness to 0 and turns display power off.
+3. Writes bit 0 of AXP2101 register 0x10 (PMU shutdown).
+4. Disables all ESP wakeup sources and calls `esp_deep_sleep_start()` as a fallback.
 
-Before entering deep sleep the code:
+The device is powered off; pressing POWER (AXP2101 PWRON) boots it again from scratch.
 
-- turns off the backlight
-- waits for both keys to be released
-- configures `esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0)` — only BOOT can wake the chip, because GPIO10 is **not an RTC GPIO**
-- calls `esp_deep_sleep_start()`
+## PayTicket
 
-### 3.1 Deep-sleep wake splash screen
+Implemented in `components/uni_ui/apps/app_payticket.cpp`:
 
-To avoid a white/green flash caused by random AMOLED buffer contents, the firmware performs the following sequence when waking from deep sleep (`ESP_SLEEP_WAKEUP_EXT0`):
+- 45 s without interaction on the lock screen → light sleep;
+- light sleep enables POWER/BOOT/touch wakeup and a 60 s timer;
+- timer expiry or BOOT wake → PMU shutdown;
+- POWER wake → back to the lock screen.
 
-1. Before `bsp_display_start_with_config()`, the BSP is told that this is a deep-sleep wake via `bsp_display_set_wake_from_deep_sleep(true)`.
-2. The BSP initializes the SH8601 panel but keeps it in sleep/out-of-display mode (no `0x29` Display On and no 100% brightness command).
-3. LVGL renders the dark-green `wallpaper_ttcounter` splash image while the panel is still dark.
-4. `bsp_display_panel_on()` sends `0x29` (Display On) and sets brightness to 100%.
-5. `bsp_display_backlight_on()` turns on the backlight.
+## Button behaviour (current firmware)
 
-For normal cold boot the same sequence is used, only without drawing the splash screen.
+| Context | BOOT | POWER |
+|---|---|---|
+| Watch face / launcher | press ≥80 ms → PMU shutdown | no global action |
+| App | long press / click is passed to the app (TT Counter uses it for score/undo/exit) | passed to the app (TT Counter uses it for score/exit) |
+| Launcher light sleep | wakes the device; the waking press does not power it off | wakes the device |
+| PayTicket light sleep | wakes and then triggers PMU shutdown | wakes back to the lock screen |
 
-### 3.2 Putting the panel to sleep before deep sleep
+## Notes
 
-`system_sleep_enter_deep()` now also calls `bsp_display_panel_off()` after turning off the backlight. This sends `0x28` (Display Off) and `0x10` (Sleep In) so the AMOLED does not keep showing the last frame while the SoC is off. Without this the panel would retain garbage or the previous image, which could reappear as a bright flash on the next wake.
-
-After wake-up the device reboots from scratch and returns to the Brookesia home screen.
-
-## Power key specifics
-
-The POWER key is **inverted** by the board schematic:
-
-| State | GPIO10 level |
-|-------|--------------|
-| Released | LOW |
-| Pressed | HIGH |
-
-Therefore:
-- light sleep GPIO wakeup on POWER uses `GPIO_INTR_HIGH_LEVEL`
-- polling task detects `gpio_get_level(GPIO10) == 1`
-- deep-sleep wait loop waits until GPIO10 goes LOW
-
-## Battery and PMU
-
-`port_axp2101.cpp` initializes the AXP2101/TG28 PMU and provides:
-
-- `pmu_get_battery_percent()` — fuel gauge or ADC fallback
-- `pmu_get_battery_voltage()` — battery voltage in mV
-- `pmu_is_charging()` — charger active flag
-- `pmu_is_vbus_good()` — USB VBUS present
-
-The status bar in Brookesia Phone refreshes the battery icon every second.
-
-## Configuration constants
-
-All timeouts are defined in `main/system_sleep.h`:
-
-```c
-#define SYSTEM_SLEEP_IDLE_TIMEOUT_MS        45000   // home screen -> light sleep
-#define SYSTEM_SLEEP_LIGHT_TO_DEEP_DELAY_MS 60000   // light sleep -> deep sleep (test value)
-#define POWER_HOLD_MS_FOR_DEEP_SLEEP        1500    // long POWER/BOOT hold -> deep sleep
-#define SYSTEM_SLEEP_POWER_GPIO             GPIO_NUM_10
-#define SYSTEM_SLEEP_BOOT_GPIO                GPIO_NUM_0
-```
-
-## App interaction
-
-Active Brookesia apps call `system_sleep_set_app_active(true)` on `run()` and `system_sleep_set_app_active(false)` on `pause()`/`back()`. While an app is active:
-
-- the idle light-sleep timer is stopped
-- the POWER/BOOT polling task ignores key presses (no accidental deep sleep during a game)
-
-## Notes and limitations
-
-1. **USB Serial/JTAG conflict.** GPIO0 is shared with the BOOT/strapping function and USB Serial/JTAG. When the device is connected to a USB host for logging, GPIO0 can read as LOW continuously. This only affects bench testing; on battery power GPIO0 works correctly.
-2. **GPIO10 is not RTC-capable.** Therefore it cannot wake from deep sleep. Deep sleep wake-up is always tied to GPIO0 (BOOT).
-3. **No Wi-Fi/BT in sleep.** In light and deep sleep the wireless peripherals are clock-gated or powered off. This project does not maintain a connection, so no special handling is required.
-4. **Flash is not powered down in light sleep** (IDF default). The current consumption in light sleep is higher than the theoretical minimum, but flash corruption is avoided.
-5. **AMOLED init behavior.** The SH8601 driver was patched so that `0x11` (Sleep Out) is still sent during initialization (otherwise the panel never wakes), but `0x29` (Display On) and the final `0x51` brightness command are deferred. Sending them too early caused the panel to show random RAM contents before LVGL could render the first frame.
-
-## QSPI raw command format
-
-The SH8601 panel is connected via QSPI. Commands such as `0x10` (Sleep In) must be packed as:
-
-```c
-cmd_qspi = ((uint32_t)cmd << 8) | (0x02ULL << 24);
-```
-
-before calling `esp_lcd_panel_io_tx_param()`. This is what `bsp_display_panel_off()` does for `0x10`. The other commands (`0x29`, `0x51`, etc.) go through the SH8601 panel driver, which handles the QSPI format internally.
-
-## Possible future improvements
-
-- Make `SYSTEM_SLEEP_LIGHT_TO_DEEP_DELAY_MS` configurable via Kconfig or NVS.
-- Add a low-battery auto-shutdown threshold.
-- Use `esp_sleep_pd_config()` to selectively power down unused RTC peripherals.
-- Isolate floating GPIOs in deep sleep to reduce leakage current.
-- Move the deep-sleep wake splash logic into a dedicated component so `main.cpp` stays smaller.
+- Light sleep keeps the panel powered; only the backlight is set to 0, matching the existing PayTicket implementation.
+- `CONFIG_ESP_SLEEP_FLASH_LEAKAGE_WORKAROUND` is enabled; flash is not powered down during light sleep.
+- No current measurements are available in the repository; the policy above defines timings and wake sources only.

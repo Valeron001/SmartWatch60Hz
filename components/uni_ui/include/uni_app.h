@@ -125,6 +125,8 @@ struct ui_app {
     bool (*on_back)(ui_app_ctx_t *ctx) = nullptr;
     bool (*back_priority)(ui_app_ctx_t *ctx) = nullptr;
     const uint16_t *(*back_underlay)(ui_app_ctx_t *ctx) = nullptr;
+    uint32_t (*idle_timeout_ms)(ui_app_ctx_t *ctx) = nullptr;
+    bool (*on_idle)(ui_app_ctx_t *ctx) = nullptr;
 };
 
 class UiBuilder {
