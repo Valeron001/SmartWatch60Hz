@@ -45,6 +45,7 @@ bool ui_wifi_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
                        int x, int y, int dx, int dy);
 
 void ui_settings_app_enter(ui_app_ctx_t *ctx);
+void ui_settings_app_exit(ui_app_ctx_t *ctx);
 void ui_settings_app_layout(ui_app_ctx_t *ctx);
 bool ui_settings_app_tap(ui_app_ctx_t *ctx, uint16_t id, int x, int y);
 bool ui_settings_app_swipe(ui_app_ctx_t *ctx, uint16_t id, int dx, int dy);
@@ -109,7 +110,8 @@ const ui_app_t UI_APPS[] = {
      ui_imu_app_enter, ui_imu_app_exit, ui_imu_app_layout, nullptr,
      nullptr, nullptr, nullptr},
     {"settings", "SET", "SETTINGS", UI_COLOR_ORANGE, 0,
-     ui_settings_app_enter, nullptr, ui_settings_app_layout, ui_settings_app_tap,
+     ui_settings_app_enter, ui_settings_app_exit, ui_settings_app_layout,
+     ui_settings_app_tap,
      ui_settings_app_swipe, nullptr, ui_settings_app_touch, ui_settings_app_back,
      ui_settings_app_back_priority},
     {"selector", "PRX", "SELECTOR", UI_COLOR_PURPLE, UI_APP_FLAG_CACHE,

@@ -2746,6 +2746,36 @@ bool uni_settings_set_datetime(int year, int month, int day,
     return ok;
 }
 
+bool uni_settings_sync_rtc_from_system(void)
+{
+    ui_update_time();
+    if (!ui_rtc_dev) {
+        return false;
+    }
+
+    const time_t now = time(NULL);
+    struct tm utc;
+    gmtime_r(&now, &utc);
+    const uint8_t regs[8] = {
+        0x04,
+        ui_bin2bcd(utc.tm_sec),
+        ui_bin2bcd(utc.tm_min),
+        ui_bin2bcd(utc.tm_hour),
+        ui_bin2bcd(utc.tm_mday),
+        (uint8_t)utc.tm_wday,
+        ui_bin2bcd(utc.tm_mon + 1),
+        ui_bin2bcd(utc.tm_year % 100),
+    };
+
+    ui_i2c_lock();
+    const bool ok = i2c_master_transmit(ui_rtc_dev, regs, sizeof(regs), 50) == ESP_OK;
+    ui_i2c_unlock();
+    ESP_LOGI(UNI_UI_TAG, "RTC synced from system time: %04d-%02d-%02d %02d:%02d:%02d UTC (%s)",
+             utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour,
+             utc.tm_min, utc.tm_sec, ok ? "ok" : "i2c fail");
+    return ok;
+}
+
 /* ---------------- touch ---------------- */
 
 static bool ui_touch_write(uint8_t reg, uint8_t val)

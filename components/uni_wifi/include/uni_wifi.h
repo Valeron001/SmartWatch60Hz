@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "esp_err.h"
 
@@ -32,6 +33,14 @@ typedef struct {
     int bytes_total;
 } uni_wifi_ota_progress_t;
 
+typedef enum {
+    UNI_WIFI_TIME_SYNC_IDLE = 0,
+    UNI_WIFI_TIME_SYNC_CONNECTING,
+    UNI_WIFI_TIME_SYNC_SNTP,
+    UNI_WIFI_TIME_SYNC_SUCCESS,
+    UNI_WIFI_TIME_SYNC_ERROR,
+} uni_wifi_time_sync_stage_t;
+
 esp_err_t uni_wifi_init(void);
 
 bool uni_wifi_has_credentials(void);
@@ -50,6 +59,8 @@ esp_err_t uni_wifi_connect_ap(const char *ssid, const char *password);
 esp_err_t uni_wifi_scan_start(void);
 int uni_wifi_scan_copy(uni_wifi_ap_t *out, int max);
 esp_err_t uni_wifi_start_ota(void);
+esp_err_t uni_wifi_sync_time(uint32_t timeout_ms);
+uni_wifi_time_sync_stage_t uni_wifi_get_time_sync_stage(void);
 void uni_wifi_get_ota_progress(uni_wifi_ota_progress_t *out);
 void uni_wifi_get_ota_versions(char *current, size_t current_len,
                                char *remote, size_t remote_len);

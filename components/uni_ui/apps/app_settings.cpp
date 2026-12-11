@@ -2,6 +2,7 @@
 #include "uni_settings.h"
 #include "uni_audio.h"
 #include "uni_imu.h"
+#include "uni_wifi.h"
 #include "settings_timezones.h"
 #include "uni_scene.h"
 #include "uni_ui.h"
@@ -85,7 +86,14 @@ static uni_scene::Node page_year;
 static uni_scene::Node page_hour;
 static uni_scene::Node page_minute;
 static uni_scene::Node page_sync_button;
+static uni_scene::Node page_ntp_status;
 static bool page_scene_built;
+static volatile bool settings_ntp_running;
+static volatile bool settings_ntp_result_pending;
+static volatile bool settings_ntp_result_ok;
+static volatile bool settings_exit_pending;
+static uni_wifi_time_sync_stage_t settings_ntp_shown_stage =
+    UNI_WIFI_TIME_SYNC_IDLE;
 
 enum {
     WHEEL_FOCUS_DAY = 0,
@@ -100,6 +108,9 @@ static int wheel_focus = WHEEL_FOCUS_HOUR;
 
 static bool settings_commit_datetime(void);
 static void page_scene_sync_from_settings(void);
+static void settings_ntp_start(void);
+static bool page_sync_event(void *user, uni_scene::Node node,
+                            uni_scene::EventCode code, int value, int x, int y);
 
 static uni_scene::Scene *tz_scene;
 static uni_scene::Dropdown tz_dropdown;
@@ -713,14 +724,14 @@ static void page_scene_build(void)
     page_scene->set_text(page_sync_button,
                          "\u0421\u0418\u041d\u0425\u0420\u041e\u041d\u0418\u0417\u0410\u0426\u0418\u042f");
     page_scene->set_font(page_sync_button, &uni_font_cyr24);
-    page_scene->set_on_event(page_sync_button,
-                             [](void *, uni_scene::Node,
-                                uni_scene::EventCode code, int, int, int) {
-                                 if (code == uni_scene::EventCode::Clicked) {
-                                     return settings_commit_datetime();
-                                 }
-                                 return false;
-                             }, nullptr);
+    page_scene->set_on_event(page_sync_button, page_sync_event, nullptr);
+
+    page_ntp_status = page_scene->create(root, uni_scene::Kind::Label);
+    page_scene->set_rect(page_ntp_status, {18, 424, 374, 40});
+    page_scene->set_text(page_ntp_status, "");
+    page_scene->set_font(page_ntp_status, &uni_font_cyr24);
+    page_scene->set_text_color(page_ntp_status, UI_COLOR_DIM);
+    page_scene->set_text_align(page_ntp_status, uni_scene::TextAlign::Center);
 
     page_scene_built = true;
 }
@@ -735,6 +746,116 @@ static void page_scene_sync_from_settings(void)
     page_scene->set_wheel_selected(page_year, settings.year - 2000);
     page_scene->set_wheel_selected(page_hour, settings.hour);
     page_scene->set_wheel_selected(page_minute, settings.minute);
+}
+
+static void settings_ntp_status_set(const char *text, uint16_t color)
+{
+    if (!page_scene_built) {
+        return;
+    }
+    page_scene->set_text(page_ntp_status, text);
+    page_scene->set_text_color(page_ntp_status, color);
+    uni_app_request_redraw();
+}
+
+static void settings_ntp_task(void *arg)
+{
+    (void)arg;
+    if (settings_exit_pending) {
+        settings_ntp_running = false;
+        uni_wifi_stop();
+        vTaskDelete(nullptr);
+        return;
+    }
+    const esp_err_t err = uni_wifi_sync_time(15000);
+    settings_ntp_result_ok = err == ESP_OK;
+    if (err == ESP_OK) {
+        uni_settings_sync_rtc_from_system();
+    }
+    if (settings_exit_pending) {
+        uni_wifi_stop();
+    }
+    settings_ntp_result_pending = true;
+    settings_ntp_running = false;
+    uni_app_request_redraw();
+    vTaskDelete(nullptr);
+}
+
+static void settings_ntp_start(void)
+{
+    if (!page_scene_built || settings_ntp_running) {
+        return;
+    }
+    if (uni_wifi_init() != ESP_OK) {
+        settings_ntp_status_set("ОШИБКА WI-FI", SETTINGS_BUTTON_RED);
+        return;
+    }
+    if (!uni_wifi_has_credentials()) {
+        settings_ntp_status_set("WI-FI НЕ НАСТРОЕН", SETTINGS_BUTTON_RED);
+        return;
+    }
+
+    settings_ntp_running = true;
+    settings_ntp_result_pending = false;
+    settings_ntp_shown_stage = UNI_WIFI_TIME_SYNC_CONNECTING;
+    page_scene->set_text(page_sync_button, "СИНХРОНИЗАЦИЯ...");
+    page_scene->set_color(page_sync_button, ui_color_be(117, 117, 117));
+    settings_ntp_status_set("ПОДКЛЮЧЕНИЕ WI-FI...", UI_COLOR_BLUE);
+
+    if (xTaskCreatePinnedToCore(settings_ntp_task, "NTP_Sync", 8192, nullptr, 3,
+                                nullptr, 1) != pdPASS) {
+        settings_ntp_running = false;
+        page_scene->set_text(page_sync_button, "СИНХРОНИЗАЦИЯ");
+        page_scene->set_color(page_sync_button, SETTINGS_BUTTON_RED);
+        settings_ntp_status_set("ОШИБКА ЗАПУСКА", SETTINGS_BUTTON_RED);
+    }
+}
+
+static void settings_ntp_poll(void)
+{
+    if (!page_scene_built) {
+        return;
+    }
+    if (settings_ntp_running) {
+        const uni_wifi_time_sync_stage_t stage = uni_wifi_get_time_sync_stage();
+        if (stage != settings_ntp_shown_stage) {
+            settings_ntp_shown_stage = stage;
+            if (stage == UNI_WIFI_TIME_SYNC_SNTP) {
+                settings_ntp_status_set("СИНХРОНИЗАЦИЯ NTP...", UI_COLOR_BLUE);
+            }
+        }
+    }
+    if (settings_ntp_result_pending) {
+        settings_ntp_result_pending = false;
+        page_scene->set_text(page_sync_button, "СИНХРОНИЗАЦИЯ");
+        page_scene->set_color(page_sync_button, SETTINGS_BUTTON_RED);
+        if (settings_ntp_result_ok) {
+            tzset();
+            settings_state_refresh();
+            page_scene_sync_from_settings();
+            settings_dirty = false;
+            settings_ntp_status_set("ВРЕМЯ ОБНОВЛЕНО", SETTINGS_TZ_GREEN);
+        } else {
+            settings_ntp_status_set("ОШИБКА СИНХРОНИЗАЦИИ", SETTINGS_BUTTON_RED);
+        }
+        uni_app_request_redraw();
+    }
+}
+
+static bool page_sync_event(void *user, uni_scene::Node node,
+                            uni_scene::EventCode code, int value, int x, int y)
+{
+    (void)user;
+    (void)node;
+    (void)value;
+    (void)x;
+    (void)y;
+    if (code == uni_scene::EventCode::Pressed) {
+        settings_ntp_start();
+        return true;
+    }
+    return code == uni_scene::EventCode::Released ||
+           code == uni_scene::EventCode::Clicked;
 }
 
 static void page_scene_sync_to_settings(void)
@@ -870,6 +991,7 @@ static void settings_state_refresh(void)
 
 void ui_settings_app_enter(ui_app_ctx_t *ctx)
 {
+    settings_exit_pending = false;
     pager.configure(5, ctx->height);
     pager.reset();
     settings_pager_active = false;
@@ -880,6 +1002,11 @@ void ui_settings_app_enter(ui_app_ctx_t *ctx)
     settings_state_refresh();
     page_scene_build();
     page_scene_sync_from_settings();
+    if (page_scene_built && !settings_ntp_running) {
+        page_scene->set_text(page_sync_button, "СИНХРОНИЗАЦИЯ");
+        page_scene->set_color(page_sync_button, SETTINGS_BUTTON_RED);
+        page_scene->set_text(page_ntp_status, "");
+    }
     wheel_focus = WHEEL_FOCUS_HOUR;
     wheel_focus_apply();
     display_scene_build();
@@ -890,6 +1017,13 @@ void ui_settings_app_enter(ui_app_ctx_t *ctx)
     settings_dirty = false;
     (void)uni_ui_boot_event();
     (void)uni_ui_pwr_event();
+}
+
+void ui_settings_app_exit(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    settings_exit_pending = true;
+    uni_wifi_stop();
 }
 
 bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
@@ -1112,6 +1246,9 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
         settings_page_visible(page5_y + CALIB_PAGE_SHIFT, height);
 
     page_scene_build();
+    if (!ctx->snapshot) {
+        settings_ntp_poll();
+    }
     if (page_scene && page1_visible) {
         page_scene->set_rect(page_scene->root(), {0, page1_y, width, height});
         if (!ctx->snapshot) {

@@ -19,3 +19,4 @@ void uni_settings_set_brightness_percent(int percent);
 void uni_settings_set_volume_percent(int percent);
 bool uni_settings_set_datetime(int year, int month, int day,
                                int hour, int minute);
+bool uni_settings_sync_rtc_from_system(void);

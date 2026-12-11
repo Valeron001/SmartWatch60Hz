@@ -9,6 +9,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <nvs.h>
@@ -37,13 +38,12 @@ constexpr int PANEL_R = 14;
 constexpr int ROW_H = 76;
 constexpr int ROW1_Y = 66;
 constexpr int ROW2_Y = 162;
-constexpr int ROW3_Y = 258;
+constexpr int ROW_TOUCH_Y = 258;
+constexpr int ROW3_Y = 354;
 constexpr int SWITCH_W = 64;
 constexpr int SWITCH_H = 36;
 constexpr int SWITCH_PAD = 14;
-constexpr int GAME_Y = 354;
-constexpr int GAME_H = 70;
-constexpr int GAME_W = 250;
+constexpr uint32_t ROW_WINS_HOLD_US = 1500000;
 
 constexpr int MODAL_X = 24;
 constexpr int MODAL_Y = 36;
@@ -60,8 +60,9 @@ constexpr int MODAL_BAL_Y = MODAL_Y + 158;
 constexpr int MODAL_VIB_Y = MODAL_Y + 222;
 constexpr int MODAL_SIDE_Y = MODAL_Y + 286;
 constexpr int MODAL_BACK_Y = MODAL_Y + 350;
-constexpr int MODAL_BACK_W = 180;
 constexpr int MODAL_BACK_H = 56;
+constexpr int MODAL_ACTION_GAP = 12;
+constexpr int MODAL_ACTION_W = (MODAL_BTN_W - MODAL_ACTION_GAP) / 2;
 
 constexpr int INSTR_LINE_CHARS = 96;
 constexpr int INSTR_MAX_LINES = 180;
@@ -91,6 +92,8 @@ constexpr int VIBRO_GPIO = 18;
 constexpr uint32_t PHONE_BUTTON_GATE_US = 0;
 constexpr uint32_t BATTERY_NOTIFY_US = 60000000;
 constexpr uint32_t UNDO_MSG_US = 2000000;
+constexpr int GAME_TAP_MOVE_PX = 20;
+constexpr uint32_t GAME_TAP_MAX_US = 700000;
 constexpr uint32_t ADV_ANIM_PERIOD_US = 1600000;
 constexpr uint32_t ADV_ANIM_TICK_US = 40000;
 constexpr uint32_t ADV_ANIM_FADE_IN_US = 300000;
@@ -108,6 +111,8 @@ const uint16_t COL_ADV_CONNECT = ui_color_be(90, 230, 150);
 const uint16_t COL_SCORE = ui_color_be(224, 255, 224);
 const uint16_t COL_SETS = ui_color_be(255, 255, 255);
 const uint16_t COL_NAME = ui_color_be(176, 196, 222);
+const uint16_t COL_PLAYER1 = ui_color_be(100, 190, 255);
+const uint16_t COL_PLAYER2 = ui_color_be(255, 120, 100);
 const uint16_t COL_WINNER = ui_color_be(255, 215, 0);
 const uint16_t COL_PANEL = UI_COLOR_BAR;
 const uint16_t COL_PANEL_PRESSED = ui_color_be(36, 46, 58);
@@ -118,17 +123,17 @@ const uint16_t COL_TOGGLE_ON = ui_color_be(36, 122, 86);
 const uint16_t COL_TOGGLE_ON_PRESSED = ui_color_be(28, 94, 66);
 const uint16_t COL_TOGGLE_OFF = ui_color_be(50, 56, 64);
 const uint16_t COL_TOGGLE_OFF_PRESSED = ui_color_be(40, 45, 52);
-const uint16_t COL_BUTTON = ui_color_be(64, 200, 130);
-const uint16_t COL_BUTTON_PRESSED = ui_color_be(46, 150, 98);
 const uint16_t COL_BACK = ui_color_be(52, 96, 150);
 const uint16_t COL_BACK_PRESSED = ui_color_be(38, 72, 114);
 const uint16_t COL_MODAL = ui_color_be(22, 26, 34);
 const uint16_t COL_MODAL_FRAME = ui_color_be(56, 70, 88);
+const uint16_t COL_MODAL_GAME = ui_color_be(211, 47, 47);
+const uint16_t COL_MODAL_GAME_PRESSED = ui_color_be(160, 30, 30);
 
 enum class Press : uint8_t {
     None = 0,
-    GameStart,
     RowWins,
+    ModalGame,
     ModalBack,
     ModalBalance,
     ModalVibration,
@@ -139,13 +144,14 @@ enum class Press : uint8_t {
 enum : uint16_t {
     HIT_MODE = 1,
     HIT_OUTPUT,
+    HIT_TOUCH,
     HIT_WINS,
-    HIT_GAME,
     HIT_SLIDER,
     HIT_BALANCE,
     HIT_VIBRATION,
     HIT_SIDE,
     HIT_MODAL_BACK,
+    HIT_MODAL_GAME,
     HIT_GAME_MENU,
     HIT_MODAL_BLOCK,
     HIT_GAME_BLOCK,
@@ -164,6 +170,7 @@ struct State {
     bool balance = true;
     bool vibration = true;
     bool side_switch = true;
+    bool touch = false;
     int max_wins = 5;
     int max_point = 11;
     int max_serve = 2;
@@ -172,6 +179,7 @@ struct State {
     bool nvs_loaded = false;
     bool slider_drag = false;
     int last_scroll = -1;
+    uint32_t row_wins_press_us = 0;
     Press press = Press::None;
 };
 
@@ -207,6 +215,9 @@ struct GameState {
 State state;
 GameState game;
 uint32_t game_now_us;
+uint32_t game_tap_start_us;
+int game_tap_start_x;
+bool game_tap_active;
 uint16_t sync_seq;
 esp_timer_handle_t vibro_timer;
 esp_timer_handle_t adv_anim_timer;
@@ -245,7 +256,7 @@ char vibration_text[48];
 char side_text[48];
 
 const char *const INSTR_PARAGRAPHS[] = {
-    "Это приложение для ведения счета в настольном теннисе. Нажмите на левую часть экрана (синяя) или кнопку 1 (Boot), очко зачисляется пользователю приложения. Нажмите на правую часть экрана (красная) или кнопку 2 (Power), очко зачисляется противнику.",
+    "Это приложение для ведения счета в настольном теннисе. Короткое нажатие кнопки 1 (Boot) засчитывает очко игроку 1 (синяя половина экрана). Короткое нажатие кнопки 2 (Power) засчитывает очко игроку 2 (красная половина). Первое нажатие в начале матча выбирает подающего и очко не начисляет.",
     "Одновременное нажатие кнопок 1 и 2 отменяет последнее очко в игре. Удержание кнопки 1 (Boot) 1.5 секунд также отменяет последнее очко в игре. Выход из меню: короткое нажатие кнопки POWER. Выход из игры: удержание кнопки POWER более 2 секунд.",
     "1. Режим игры: интуитивный или кнопочный. Интуитивный режим позволяет менять счет не только кнопками, но и жестами левой руки, на которой находится устройство.",
     "1.1. Победа игрока: поднятая вверх рука, согнутая в локте, с ускоренной остановкой в моменте.",
@@ -475,6 +486,9 @@ void settings_load()
     if (nvs_get_u8(handle, "ttc_side", &value) == ESP_OK) {
         state.side_switch = value != 0;
     }
+    if (nvs_get_u8(handle, "ttc_touch", &value) == ESP_OK) {
+        state.touch = value != 0;
+    }
     nvs_close(handle);
 
     if (!has_mode_ver) {
@@ -499,6 +513,7 @@ void settings_save()
     nvs_set_u8(handle, "ttc_bal", state.balance ? 1 : 0);
     nvs_set_u8(handle, "ttc_vib", state.vibration ? 1 : 0);
     nvs_set_u8(handle, "ttc_side", state.side_switch ? 1 : 0);
+    nvs_set_u8(handle, "ttc_touch", state.touch ? 1 : 0);
     nvs_commit(handle);
     nvs_close(handle);
 }
@@ -1185,11 +1200,6 @@ RectI row_rect(int row_y)
     return {PANEL_X, row_y, PANEL_W, ROW_H};
 }
 
-RectI game_rect()
-{
-    return {(SCREEN_W - GAME_W) / 2, GAME_Y, GAME_W, GAME_H};
-}
-
 RectI modal_slider_rect()
 {
     return {MODAL_SLIDER_X, MODAL_SLIDER_Y, MODAL_SLIDER_W, MODAL_SLIDER_H};
@@ -1212,8 +1222,13 @@ RectI modal_side_rect()
 
 RectI modal_back_rect()
 {
-    return {MODAL_X + (MODAL_W - MODAL_BACK_W) / 2, MODAL_BACK_Y,
-            MODAL_BACK_W, MODAL_BACK_H};
+    return {MODAL_BTN_X, MODAL_BACK_Y, MODAL_ACTION_W, MODAL_BACK_H};
+}
+
+RectI modal_game_rect()
+{
+    return {MODAL_BTN_X + MODAL_BTN_W - MODAL_ACTION_W, MODAL_BACK_Y,
+            MODAL_ACTION_W, MODAL_BACK_H};
 }
 
 bool inside(int x, int y, const RectI &r)
@@ -1306,6 +1321,20 @@ void draw_page1(UiBuilder &ui, int scroll)
     ui.hit(HIT_OUTPUT, row2_switch.x, row2_switch.y, row2_switch.w,
            row2_switch.h);
 
+    const RectI row_touch = row_rect(page_y + ROW_TOUCH_Y);
+    const RectI row_touch_switch = switch_rect(page_y + ROW_TOUCH_Y);
+    ui.rrect(row_touch.x, row_touch.y, row_touch.w, row_touch.h, PANEL_R,
+             COL_PANEL);
+    ui.font(&uni_font_cyr24, row_touch.x + 16, row_touch.y + 24,
+            UI_COLOR_FG, "TOUCH");
+    ui.font(&uni_font_cyr24, row_touch.x + 130, row_touch.y + 8,
+            state.touch ? UI_COLOR_GREEN : UI_COLOR_DIM, "ON");
+    ui.font(&uni_font_cyr24, row_touch.x + 130, row_touch.y + 40,
+            state.touch ? UI_COLOR_DIM : UI_COLOR_ORANGE, "OFF");
+    draw_switch(ui, row_touch_switch, state.touch);
+    ui.hit(HIT_TOUCH, row_touch_switch.x, row_touch_switch.y,
+           row_touch_switch.w, row_touch_switch.h);
+
     const RectI row3 = row_rect(page_y + ROW3_Y);
     ui.rrect(row3.x - 2, row3.y - 2, row3.w + 4, row3.h + 4, PANEL_R + 2,
              UI_COLOR_BLUE);
@@ -1315,14 +1344,6 @@ void draw_page1(UiBuilder &ui, int scroll)
     ui.font(&uni_font_cyr36, row3.x + 16, row3.y + (ROW_H - 45) / 2,
             UI_COLOR_FG, wins_title);
     ui.hit(HIT_WINS, row3.x, row3.y, row3.w, row3.h);
-
-    const RectI game = game_rect();
-    ui.rrect(game.x, game.y + page_y, game.w, game.h, 16,
-             state.press == Press::GameStart ? COL_BUTTON_PRESSED : COL_BUTTON);
-    const int game_text_w = ui.font_width(&uni_font_cyr36, "ИГРА");
-    ui.font(&uni_font_cyr36, game.x + (game.w - game_text_w) / 2,
-            game.y + page_y + (game.h - 45) / 2, ui_color_be(0, 0, 0), "ИГРА");
-    ui.hit(HIT_GAME, game.x, game.y + page_y, game.w, game.h);
 
     const bool second_page = scroll > SCREEN_H / 2;
     ui.circle(SCREEN_W / 2 - 10, SCREEN_H - 16, 3,
@@ -1414,6 +1435,15 @@ void draw_modal(UiBuilder &ui)
     ui.font(&uni_font_cyr24, back.x + (back.w - back_w) / 2,
             back.y + (back.h - 31) / 2, UI_COLOR_FG, "НАЗАД");
     ui.hit(HIT_MODAL_BACK, back.x, back.y, back.w, back.h);
+
+    const RectI game_btn = modal_game_rect();
+    ui.rrect(game_btn.x, game_btn.y, game_btn.w, game_btn.h, 14,
+             state.press == Press::ModalGame ? COL_MODAL_GAME_PRESSED
+                                             : COL_MODAL_GAME);
+    const int game_w = ui.font_width(&uni_font_cyr24, "ИГРА");
+    ui.font(&uni_font_cyr24, game_btn.x + (game_btn.w - game_w) / 2,
+            game_btn.y + (game_btn.h - 31) / 2, UI_COLOR_FG, "ИГРА");
+    ui.hit(HIT_MODAL_GAME, game_btn.x, game_btn.y, game_btn.w, game_btn.h);
 }
 
 void draw_game(UiBuilder &ui)
@@ -1435,9 +1465,9 @@ void draw_game(UiBuilder &ui)
                      COL_SETS, set1);
     draw_at_center_x(ui, &uni_font_tt_score_100, 275, GAME_SETS_Y,
                      COL_SETS, set2);
-    draw_at_center_x(ui, &uni_font_cyr24, 75, GAME_NAME_Y, COL_NAME,
+    draw_at_center_x(ui, &uni_font_cyr24, 75, GAME_NAME_Y, COL_PLAYER1,
                      "ИГРОК 1");
-    draw_at_center_x(ui, &uni_font_cyr24, 335, GAME_NAME_Y, COL_NAME,
+    draw_at_center_x(ui, &uni_font_cyr24, 335, GAME_NAME_Y, COL_PLAYER2,
                      "ИГРОК 2");
     draw_at_center_x(ui, &uni_font_tt_score_140, 75, GAME_SCORE_Y,
                      COL_SCORE, score1);
@@ -1507,9 +1537,6 @@ void draw_game(UiBuilder &ui)
                  tt_serve1_bin_start, SERVE_W * 2, 1);
     }
 
-    draw_at_center_x(ui, &uni_font_cyr24, 335, 444, UI_COLOR_DIM, "Выход");
-    draw_at_center_x(ui, &uni_font_cyr24, 335, 468, UI_COLOR_DIM, "СВАЙП");
-
     if (game.side_alert_active) {
         ui.rrect(40, 316, 330, 70, 16, ui_color_be(204, 0, 0));
         draw_centered(ui, &uni_font_cyr24, 336, UI_COLOR_FG,
@@ -1541,11 +1568,44 @@ int wins_from_x(int x)
 
 bool game_touch(int phase, int x, int y, int dx, int dy)
 {
-    (void)phase;
-    (void)x;
-    (void)y;
-    (void)dx;
-    (void)dy;
+    if (!state.touch) {
+        game_tap_active = false;
+        return true;
+    }
+
+    if (phase == UI_TOUCH_DOWN) {
+        game_tap_start_us = (uint32_t)esp_timer_get_time();
+        game_tap_start_x = x;
+        game_tap_active = true;
+        return true;
+    }
+
+    if (phase == UI_TOUCH_MOVE) {
+        if (game_tap_active &&
+            (abs(dx) > GAME_TAP_MOVE_PX || abs(dy) > GAME_TAP_MOVE_PX)) {
+            game_tap_active = false;
+        }
+        return true;
+    }
+
+    if (phase == UI_TOUCH_UP) {
+        const uint32_t held_us =
+            (uint32_t)((uint32_t)esp_timer_get_time() - game_tap_start_us);
+        if (game_tap_active && abs(dx) <= GAME_TAP_MOVE_PX &&
+            abs(dy) <= GAME_TAP_MOVE_PX && held_us <= GAME_TAP_MAX_US) {
+            const uint8_t player =
+                game_tap_start_x < GAME_HALF_W ? 1 : 2;
+            if (state.display_device) {
+                game_input(player, true);
+            } else {
+                game_input_phone(player);
+            }
+        }
+        game_tap_active = false;
+        return true;
+    }
+
+    game_tap_active = false;
     return true;
 }
 
@@ -1556,6 +1616,7 @@ bool modal_touch(int phase, int x, int y, int dx, int dy)
     const RectI vibration = modal_vibration_rect();
     const RectI side = modal_side_rect();
     const RectI back = modal_back_rect();
+    const RectI game_btn = modal_game_rect();
 
     if (phase == UI_TOUCH_DOWN) {
         if (inside(x, y, slider)) {
@@ -1597,6 +1658,9 @@ bool modal_touch(int phase, int x, int y, int dx, int dy)
         if (inside(x, y, back)) {
             state.press = Press::ModalBack;
             uni_app_request_redraw();
+        } else if (inside(x, y, game_btn)) {
+            state.press = Press::ModalGame;
+            uni_app_request_redraw();
         }
         return true;
     }
@@ -1629,6 +1693,11 @@ bool modal_touch(int phase, int x, int y, int dx, int dy)
         if (state.press == Press::ModalBack && inside(x, y, back)) {
             state.modal = false;
             settings_save();
+        } else if (state.press == Press::ModalGame &&
+                   inside(x, y, game_btn)) {
+            state.modal = false;
+            settings_save();
+            game_start();
         }
         state.press = Press::None;
         uni_app_request_redraw();
@@ -1645,9 +1714,8 @@ bool menu_touch(ui_app_ctx_t *ctx, int phase, int x, int y, int dx, int dy)
     const int scroll = (int)(ctx->scroll_y + 0.5f);
     const RectI row1_switch = switch_rect(ROW1_Y - scroll);
     const RectI row2_switch = switch_rect(ROW2_Y - scroll);
+    const RectI row_touch_switch = switch_rect(ROW_TOUCH_Y - scroll);
     const RectI row3 = row_rect(ROW3_Y - scroll);
-    RectI game = game_rect();
-    game.y -= scroll;
 
     if (phase == UI_TOUCH_DOWN) {
         if (inside(x, y, row1_switch)) {
@@ -1662,13 +1730,15 @@ bool menu_touch(ui_app_ctx_t *ctx, int phase, int x, int y, int dx, int dy)
             uni_app_request_redraw();
             return true;
         }
-        if (inside(x, y, row3)) {
-            state.press = Press::RowWins;
+        if (inside(x, y, row_touch_switch)) {
+            state.touch = !state.touch;
+            settings_save();
             uni_app_request_redraw();
             return true;
         }
-        if (inside(x, y, game)) {
-            state.press = Press::GameStart;
+        if (inside(x, y, row3)) {
+            state.press = Press::RowWins;
+            state.row_wins_press_us = (uint32_t)ctx->now_us;
             uni_app_request_redraw();
             return true;
         }
@@ -1686,16 +1756,21 @@ bool menu_touch(ui_app_ctx_t *ctx, int phase, int x, int y, int dx, int dy)
 
     if (phase == UI_TOUCH_UP) {
         if (state.press == Press::RowWins && inside(x, y, row3)) {
-            state.modal = true;
-            refresh_wins_text();
-            snprintf(balance_text, sizeof(balance_text), "%s",
-                     state.balance ? "Игра с балансом" : "Игра без баланса");
-            snprintf(vibration_text, sizeof(vibration_text), "%s",
-                     state.vibration ? "Вибрация включена"
-                                     : "Вибрация выключена");
-            settings_save();
-        } else if (state.press == Press::GameStart && inside(x, y, game)) {
-            game_start();
+            const uint32_t held_us =
+                (uint32_t)((uint32_t)ctx->now_us - state.row_wins_press_us);
+            if (held_us >= ROW_WINS_HOLD_US) {
+                game_start();
+            } else {
+                state.modal = true;
+                refresh_wins_text();
+                snprintf(balance_text, sizeof(balance_text), "%s",
+                         state.balance ? "Игра с балансом"
+                                       : "Игра без баланса");
+                snprintf(vibration_text, sizeof(vibration_text), "%s",
+                         state.vibration ? "Вибрация включена"
+                                         : "Вибрация выключена");
+                settings_save();
+            }
         }
         state.press = Press::None;
         uni_app_request_redraw();
@@ -1848,6 +1923,19 @@ void ui_ttcounter_app_layout(ui_app_ctx_t *ctx)
         state.last_scroll = scroll;
         uni_app_request_damage(0, 0, SCREEN_W - 1, SCREEN_H - 1);
         uni_app_request_redraw();
+    }
+
+    if (!ctx->snapshot && !state.game && !state.modal &&
+        state.press == Press::RowWins) {
+        const uint32_t held_us =
+            (uint32_t)((uint32_t)ctx->now_us - state.row_wins_press_us);
+        if (held_us >= ROW_WINS_HOLD_US) {
+            state.press = Press::None;
+            game_start();
+            uni_app_request_redraw();
+        } else {
+            uni_app_request_redraw();
+        }
     }
 
     ui.begin();

@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_ota_ops.h"
+#include "esp_sntp.h"
 #include "esp_wifi.h"
 #include "esp_app_desc.h"
 #include "esp_crt_bundle.h"
@@ -52,17 +53,20 @@ esp_event_handler_instance_t s_wifi_handler;
 esp_event_handler_instance_t s_ip_handler;
 bool s_handlers_registered;
 bool s_wifi_started;
+bool s_initialized;
 bool s_deiniting;
 bool s_busy;
 int s_retry;
 int s_selected_slot;
 uni_wifi_state_t s_state = UNI_WIFI_IDLE;
+uni_wifi_time_sync_stage_t s_time_sync_stage = UNI_WIFI_TIME_SYNC_IDLE;
 char s_ssid[33];
 char s_ip[16];
 uni_wifi_ap_t s_scan[WIFI_SCAN_MAX_AP];
 int s_scan_count;
 uni_wifi_ota_progress_t s_ota_progress;
 char s_ota_remote_version[32];
+volatile bool s_sntp_sync_done;
 
 void lock(void)
 {
@@ -85,6 +89,13 @@ void set_state(uni_wifi_state_t state)
     unlock();
 }
 
+void set_time_sync_stage(uni_wifi_time_sync_stage_t stage)
+{
+    lock();
+    s_time_sync_stage = stage;
+    unlock();
+}
+
 void set_ota_progress(int read, int total)
 {
     if (read < 0) read = 0;
@@ -104,6 +115,36 @@ void reset_ota_progress(void)
     s_ota_progress = {};
     s_ota_remote_version[0] = '\0';
     unlock();
+}
+
+void sntp_sync_notification(struct timeval *tv)
+{
+    (void)tv;
+    s_sntp_sync_done = true;
+}
+
+esp_err_t sntp_sync_blocking(uint32_t timeout_ms)
+{
+    s_sntp_sync_done = false;
+    esp_sntp_stop();
+    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "216.239.35.0");
+    esp_sntp_setservername(1, "20.189.79.72");
+    esp_sntp_setservername(2, "17.253.66.125");
+    esp_sntp_set_time_sync_notification_cb(sntp_sync_notification);
+    esp_sntp_set_sync_mode(SNTP_SYNC_MODE_IMMED);
+    esp_sntp_init();
+
+    const uint32_t step_ms = 100;
+    uint32_t waited_ms = 0;
+    while (!s_sntp_sync_done && waited_ms < timeout_ms) {
+        vTaskDelay(pdMS_TO_TICKS(step_ms));
+        waited_ms += step_ms;
+    }
+
+    const bool synced = s_sntp_sync_done;
+    esp_sntp_stop();
+    return synced ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
 void read_nvs_string(const char *key, char *out, size_t len)
@@ -454,6 +495,40 @@ esp_err_t wifi_connect_impl(const char *ssid, const char *password)
     }
     esp_wifi_disconnect();
     return (bits & WIFI_FAIL_BIT) ? ESP_FAIL : ESP_ERR_TIMEOUT;
+}
+
+esp_err_t wifi_connect_saved(void)
+{
+    lock();
+    int slot = s_selected_slot;
+    unlock();
+
+    char ssid[33] = {};
+    char password[65] = {};
+    bool found = load_credentials_slot(slot, ssid, sizeof(ssid), password,
+                                       sizeof(password));
+    if (!found) {
+        for (int i = 0; i < WIFI_SLOT_COUNT; i++) {
+            if (load_credentials_slot(i, ssid, sizeof(ssid), password,
+                                      sizeof(password))) {
+                slot = i;
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    const esp_err_t err = wifi_connect_impl(ssid, password);
+    if (err == ESP_OK) {
+        lock();
+        s_selected_slot = slot;
+        snprintf(s_ssid, sizeof(s_ssid), "%s", ssid);
+        unlock();
+    }
+    return err;
 }
 
 esp_err_t wifi_scan_impl(void)
@@ -812,23 +887,27 @@ esp_err_t uni_wifi_init(void)
     }
     migrate_legacy_credentials();
 
-    char ssid[33] = {};
-    char password[65] = {};
-    int default_slot = 0;
-    if (!load_credentials_slot(0, ssid, sizeof(ssid), password,
-                               sizeof(password))) {
-        char second_ssid[33] = {};
-        char second_password[65] = {};
-        if (load_credentials_slot(1, second_ssid, sizeof(second_ssid),
-                                  second_password, sizeof(second_password))) {
-            snprintf(ssid, sizeof(ssid), "%s", second_ssid);
-            default_slot = 1;
+    if (!s_initialized) {
+        char ssid[33] = {};
+        char password[65] = {};
+        int default_slot = 0;
+        if (!load_credentials_slot(0, ssid, sizeof(ssid), password,
+                                   sizeof(password))) {
+            char second_ssid[33] = {};
+            char second_password[65] = {};
+            if (load_credentials_slot(1, second_ssid, sizeof(second_ssid),
+                                      second_password,
+                                      sizeof(second_password))) {
+                snprintf(ssid, sizeof(ssid), "%s", second_ssid);
+                default_slot = 1;
+            }
         }
+        lock();
+        s_selected_slot = default_slot;
+        snprintf(s_ssid, sizeof(s_ssid), "%s", ssid);
+        unlock();
+        s_initialized = true;
     }
-    lock();
-    s_selected_slot = default_slot;
-    snprintf(s_ssid, sizeof(s_ssid), "%s", ssid);
-    unlock();
     return ESP_OK;
 }
 
@@ -999,6 +1078,69 @@ esp_err_t uni_wifi_start_ota(void)
         return ESP_ERR_INVALID_STATE;
     }
     return start_task(ota_task, "UNI_WIFI_OTA");
+}
+
+esp_err_t uni_wifi_sync_time(uint32_t timeout_ms)
+{
+    if (!s_lock) {
+        const esp_err_t init_err = uni_wifi_init();
+        if (init_err != ESP_OK) {
+            return init_err;
+        }
+    }
+    if (timeout_ms == 0) {
+        timeout_ms = 15000;
+    }
+
+    lock();
+    if (s_busy) {
+        unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_busy = true;
+    s_time_sync_stage = UNI_WIFI_TIME_SYNC_CONNECTING;
+    const uni_wifi_state_t state = s_state;
+    const bool has_ip = s_ip[0] != '\0';
+    unlock();
+
+    const bool connected =
+        has_ip && (state == UNI_WIFI_CONNECTED ||
+                   state == UNI_WIFI_OTA_NO_UPDATE ||
+                   state == UNI_WIFI_OTA_SUCCESS);
+    esp_err_t err = ESP_OK;
+    if (!connected) {
+        err = wifi_connect_saved();
+        if (err == ESP_OK) {
+            set_state(UNI_WIFI_CONNECTED);
+        }
+    }
+
+    if (err == ESP_OK) {
+        set_time_sync_stage(UNI_WIFI_TIME_SYNC_SNTP);
+        ESP_LOGI(TAG, "SNTP sync start");
+        err = sntp_sync_blocking(timeout_ms);
+    }
+
+    set_time_sync_stage(err == ESP_OK ? UNI_WIFI_TIME_SYNC_SUCCESS
+                                      : UNI_WIFI_TIME_SYNC_ERROR);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "SNTP sync done");
+    } else {
+        ESP_LOGE(TAG, "SNTP sync failed: %s", esp_err_to_name(err));
+    }
+
+    lock();
+    s_busy = false;
+    unlock();
+    return err;
+}
+
+uni_wifi_time_sync_stage_t uni_wifi_get_time_sync_stage(void)
+{
+    lock();
+    const uni_wifi_time_sync_stage_t stage = s_time_sync_stage;
+    unlock();
+    return stage;
 }
 
 void uni_wifi_stop(void)

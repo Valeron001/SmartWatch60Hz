@@ -2,11 +2,13 @@
 #include "uni_scene.h"
 #include "uni_wifi.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 
 namespace {
 
@@ -19,6 +21,16 @@ constexpr int KEY_W = 52;
 constexpr int KEY_H = 68;
 constexpr int KEY_GAP = 6;
 constexpr int KEY_Y = 126;
+constexpr uint32_t SCAN_DOT_PERIOD_US = 1600000;
+constexpr uint32_t SCAN_DOT_FADE_IN_US = 300000;
+constexpr int SCAN_DOT_COUNT = 5;
+constexpr int SCAN_DOT_SIZE = 7;
+constexpr int SCAN_DOT_REF = 15;
+constexpr int SCAN_DOT_SPACING = 16;
+constexpr int SCAN_STATUS_Y = 64;
+constexpr int SCAN_STATUS_H = 28;
+constexpr int MAIN_IP_Y = 236;
+constexpr int MAIN_IP_H = 28;
 
 const char *const kbd_lower[] = {
     "q", "w", "e", "r", "t", "y", "u",
@@ -58,6 +70,10 @@ char password[65];
 char scan_ssid[SCAN_ROWS][33];
 int8_t scan_rssi[SCAN_ROWS];
 int scan_count;
+uint32_t scan_anim_start_us;
+bool scan_anim_active;
+uint32_t main_anim_start_us;
+bool main_anim_active;
 char shown_main_net[NETWORK_SLOTS][48];
 char shown_main_state[48];
 char shown_main_ip[24];
@@ -307,7 +323,7 @@ void set_mode(Mode next)
         scene->set_text_align(main_state, uni_scene::TextAlign::Center);
 
         main_ip = scene->create(root, uni_scene::Kind::Label);
-        scene->set_rect(main_ip, {18, 236, 374, 28});
+        scene->set_rect(main_ip, {18, MAIN_IP_Y, 374, MAIN_IP_H});
         scene->set_font(main_ip, &uni_font_cyr24);
         scene->set_text_color(main_ip, UI_COLOR_DIM);
         scene->set_text_align(main_ip, uni_scene::TextAlign::Center);
@@ -687,14 +703,27 @@ void update_main(void)
         }
     }
 
-    set_text_if_changed(main_state, shown_main_state, sizeof(shown_main_state),
-                        uni_wifi_state_text(state));
-    if (ip[0]) {
-        snprintf(text, sizeof(text), "IP: %s", ip);
-    } else {
-        snprintf(text, sizeof(text), "IP: --");
+    const char *state_text = uni_wifi_state_text(state);
+    if (state == UNI_WIFI_IDLE) {
+        state_text = "НАСТРОЕНО";
     }
-    set_text_if_changed(main_ip, shown_main_ip, sizeof(shown_main_ip), text);
+    set_text_if_changed(main_state, shown_main_state, sizeof(shown_main_state),
+                        state_text);
+    if (state == UNI_WIFI_CONNECTING) {
+        if (!main_anim_active) {
+            main_anim_active = true;
+            main_anim_start_us = (uint32_t)esp_timer_get_time();
+        }
+        set_text_if_changed(main_ip, shown_main_ip, sizeof(shown_main_ip), "");
+    } else {
+        main_anim_active = false;
+        if (ip[0]) {
+            snprintf(text, sizeof(text), "IP: %s", ip);
+        } else {
+            snprintf(text, sizeof(text), "IP: --");
+        }
+        set_text_if_changed(main_ip, shown_main_ip, sizeof(shown_main_ip), text);
+    }
 }
 
 void update_scan(void)
@@ -704,11 +733,16 @@ void update_scan(void)
     }
     const uni_wifi_state_t state = uni_wifi_get_state();
     if (state == UNI_WIFI_SCANNING) {
-        scene->set_text(scan_status, "ПОИСК...");
+        if (!scan_anim_active) {
+            scan_anim_active = true;
+            scan_anim_start_us = (uint32_t)esp_timer_get_time();
+        }
+        scene->set_text(scan_status, "");
         for (int i = 0; i < SCAN_ROWS; i++) scene->set_visible(scan_rows[i], false);
         scan_count = 0;
         return;
     }
+    scan_anim_active = false;
     if (state == UNI_WIFI_ERROR) {
         scene->set_text(scan_status, "ОШИБКА ПОИСКА");
         for (int i = 0; i < SCAN_ROWS; i++) scene->set_visible(scan_rows[i], false);
@@ -732,6 +766,42 @@ void update_scan(void)
             }
         }
         scene->set_text(scan_status, scan_count ? "ВЫБЕРИТЕ СЕТЬ" : "НЕТ СЕТЕЙ");
+    }
+}
+
+void draw_wave_dots(UiBuilder &ui, uint32_t start_us, int cy)
+{
+    const uint32_t now = (uint32_t)esp_timer_get_time();
+    const uint32_t elapsed = now - start_us;
+    const int fade =
+        elapsed >= SCAN_DOT_FADE_IN_US
+            ? 255
+            : (int)(255u * elapsed / SCAN_DOT_FADE_IN_US);
+    const float t = (float)(elapsed % SCAN_DOT_PERIOD_US) /
+                    (float)SCAN_DOT_PERIOD_US;
+    constexpr float TWO_PI = 6.28318530718f;
+    const int cx = SCREEN_W / 2;
+    const int first_cx =
+        cx - (SCAN_DOT_COUNT - 1) * SCAN_DOT_SPACING / 2;
+    const int dot_y = cy - SCAN_DOT_SIZE / 2;
+
+    for (int i = 0; i < SCAN_DOT_COUNT; i++) {
+        float p = t - i * 0.14f;
+        p -= floorf(p);
+        float wave = 0.5f + 0.5f * cosf(p * TWO_PI);
+        wave *= wave;
+        const int alpha =
+            (int)((25.0f + 205.0f * wave) * fade / 255.0f);
+        const int REF_alpha = (int)(60.0f * wave * fade / 255.0f);
+        const int dcx = first_cx + i * SCAN_DOT_SPACING;
+        ui.rrect_alpha(dcx - SCAN_DOT_REF / 2,
+                       dot_y - (SCAN_DOT_REF - SCAN_DOT_SIZE) / 2,
+                       SCAN_DOT_REF, SCAN_DOT_REF,
+                       SCAN_DOT_REF / 2, UI_COLOR_GREEN,
+                       (uint8_t)REF_alpha);
+        ui.rrect_alpha(dcx - SCAN_DOT_SIZE / 2, dot_y, SCAN_DOT_SIZE,
+                       SCAN_DOT_SIZE, SCAN_DOT_SIZE / 2, UI_COLOR_GREEN,
+                       (uint8_t)alpha);
     }
 }
 
@@ -890,6 +960,8 @@ void ui_wifi_app_enter(ui_app_ctx_t *ctx)
     pending_mode = false;
     password[0] = '\0';
     scan_count = 0;
+    scan_anim_active = false;
+    main_anim_active = false;
     free_ota_underlay();
     if (ota_boot_success) {
         mode = Mode::MAIN;
@@ -967,4 +1039,14 @@ void ui_wifi_app_layout(ui_app_ctx_t *ctx)
     ui.begin();
     ui.screen(ctx->theme->bg);
     scene->emit(ui);
+    const uni_wifi_state_t state = uni_wifi_get_state();
+    if (mode == Mode::SCAN && scan_anim_active &&
+        state == UNI_WIFI_SCANNING) {
+        draw_wave_dots(ui, scan_anim_start_us,
+                       SCAN_STATUS_Y + SCAN_STATUS_H / 2);
+    }
+    if (mode == Mode::MAIN && main_anim_active &&
+        state == UNI_WIFI_CONNECTING) {
+        draw_wave_dots(ui, main_anim_start_us, MAIN_IP_Y + MAIN_IP_H / 2);
+    }
 }
