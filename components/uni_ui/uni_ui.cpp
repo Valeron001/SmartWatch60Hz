@@ -152,9 +152,9 @@ const ui_wheel_style_t *uni_wheel_default_style(void)
 #define CLOCK_H (UI_FONT_H * CLOCK_CELL)
 #define CLOCK_Y 342
 
-#define NEON_SPRITE_X 0
+#define NEON_SPRITE_X 26
 #define NEON_SPRITE_Y 330
-#define NEON_SPRITE_W UI_W
+#define NEON_SPRITE_W 358
 #define NEON_SPRITE_H 120
 
 static const ui_theme_t UI_THEME = {
@@ -335,11 +335,14 @@ static void ui_draw_text(ui_canvas_t *c, int x, int y, int scale, uint16_t color
 static inline uint16_t ui_blend565(uint16_t dst_panel, uint16_t rgb, uint8_t alpha)
 {
     const uint16_t dst = __builtin_bswap16(dst_panel);
-    const int a = alpha;
-    const int ia = 255 - a;
-    const int r = (((rgb >> 11) & 0x1F) * a + ((dst >> 11) & 0x1F) * ia) / 255;
-    const int g = (((rgb >> 5) & 0x3F) * a + ((dst >> 5) & 0x3F) * ia) / 255;
-    const int b = ((rgb & 0x1F) * a + (dst & 0x1F) * ia) / 255;
+    const uint32_t a = alpha;
+    const uint32_t ia = 255 - a;
+    const uint32_t r =
+        ((((rgb >> 11) & 0x1F) * a + ((dst >> 11) & 0x1F) * ia) + 128) >> 8;
+    const uint32_t g =
+        ((((rgb >> 5) & 0x3F) * a + ((dst >> 5) & 0x3F) * ia) + 128) >> 8;
+    const uint32_t b =
+        (((rgb & 0x1F) * a + (dst & 0x1F) * ia) + 128) >> 8;
     return __builtin_bswap16((uint16_t)((r << 11) | (g << 5) | b));
 }
 
@@ -891,6 +894,7 @@ static int ui_cur_draw_count;
 static const unitem *ui_band_items[UNITEM_MAX];
 static int ui_band_item_count;
 static bool ui_band_filter_active;
+static bool ui_band_skip_first;
 
 static unitem *unitem_alloc(unitem *items, int *count)
 {
@@ -1372,7 +1376,7 @@ static void unitem_draw(const unitem *it, ui_canvas_t *c)
     unitem_draw_impl(it, &cc);
 }
 
-static void ui_band_filter_build(int y0, int y1)
+static void ui_band_filter_build(int y0, int y1, bool skip_first)
 {
     ui_band_filter_active = false;
     ui_band_item_count = 0;
@@ -1383,7 +1387,8 @@ static void ui_band_filter_build(int y0, int y1)
         return;
     }
     int n = 0;
-    for (int i = 0; i < ui_cur_draw_count && n < UNITEM_MAX; i++) {
+    const int first = skip_first ? 1 : 0;
+    for (int i = first; i < ui_cur_draw_count && n < UNITEM_MAX; i++) {
         const unitem *it = &ui_cur_draw_items[i];
         if (!it->shown || it->b[3] < y0 || it->b[1] > y1) {
             continue;
@@ -1413,6 +1418,17 @@ static bool ui_bg_covers(int x0, int x1, int y0, int y1)
         return true;
     }
     return false;
+}
+
+static bool ui_bg_black(void)
+{
+    if (!ui_cur_draw_items || ui_cur_draw_count <= 0) {
+        return false;
+    }
+    const unitem *it = &ui_cur_draw_items[0];
+    return it->shown && it->kind == UNITEM_RECT && it->alpha == 255 &&
+           it->color == 0 && it->b[0] <= 0 && it->b[1] <= 0 &&
+           it->b[2] >= UI_W - 1 && it->b[3] >= UI_H - 1;
 }
 
 static void unitem_draw_all(const unitem *items, int count, ui_canvas_t *c)
@@ -4502,7 +4518,7 @@ static uint32_t ui_constellation_tag(void)
 #define UI_GALAXY_CY 225
 #define UI_GALAXY_RX 480
 #define UI_GALAXY_RY 260
-#define UI_GALAXY_PERIOD_US 50000u
+#define UI_GALAXY_PERIOD_US 16667u
 
 typedef struct {
     float r;
@@ -4519,7 +4535,11 @@ static int16_t ui_galaxy_px[UI_GALAXY_STARS];
 static int16_t ui_galaxy_py[UI_GALAXY_STARS];
 static uint8_t ui_galaxy_pa[UI_GALAXY_STARS];
 static uint8_t ui_galaxy_ps[UI_GALAXY_STARS];
+static uint16_t ui_galaxy_band_start[UI_NBANDS + 1];
+static uint16_t ui_galaxy_band_items[UI_GALAXY_STARS];
 static uint32_t ui_galaxy_pos_tag;
+#define UI_SIN_N 256
+static float ui_sin_lut[UI_SIN_N];
 static bool ui_galaxy_pos_ready;
 static bool ui_galaxy_ready;
 static uint32_t ui_galaxy_seed = 0x51A7C0DEu;
@@ -4545,6 +4565,9 @@ static void ui_galaxy_init(void)
 {
     if (ui_galaxy_ready) {
         return;
+    }
+    for (int i = 0; i < UI_SIN_N; i++) {
+        ui_sin_lut[i] = sinf(6.2831853f * (float)i / (float)UI_SIN_N);
     }
     if (!ui_galaxy_stars) {
         ui_galaxy_stars = (ui_galaxy_star_t *)heap_caps_malloc(
@@ -4596,6 +4619,22 @@ static void ui_galaxy_init(void)
     ui_galaxy_ready = true;
 }
 
+static inline float ui_sin_tab(float x)
+{
+    x *= (float)UI_SIN_N / 6.2831853f;
+    const int raw = (int)x;
+    const float f = x - (float)raw;
+    const int i = raw & (UI_SIN_N - 1);
+    const float a = ui_sin_lut[i];
+    const float b = ui_sin_lut[(i + 1) & (UI_SIN_N - 1)];
+    return a + (b - a) * f;
+}
+
+static inline float ui_cos_tab(float x)
+{
+    return ui_sin_tab(x + 1.5707963f);
+}
+
 static void ui_galaxy_update_positions(void)
 {
     if (!ui_galaxy_stars) {
@@ -4605,18 +4644,57 @@ static void ui_galaxy_update_positions(void)
     if (ui_galaxy_pos_ready && tag == ui_galaxy_pos_tag) {
         return;
     }
+    float dt = (float)UI_GALAXY_PERIOD_US / 1000000.0f;
+    if (ui_galaxy_pos_ready) {
+        const uint32_t steps = tag - ui_galaxy_pos_tag;
+        dt *= (float)steps;
+        if (dt > 0.10f) {
+            dt = 0.10f;
+        }
+    } else {
+        dt = 0.0f;
+    }
     ui_galaxy_pos_tag = tag;
-    const float t = (float)tag * ((float)UI_GALAXY_PERIOD_US / 1000000.0f);
+    const float two_pi = 6.2831853f;
     for (int i = 0; i < UI_GALAXY_STARS; i++) {
-        const ui_galaxy_star_t *s = &ui_galaxy_stars[i];
-        const float a = s->angle + s->speed * t;
+        ui_galaxy_star_t *s = &ui_galaxy_stars[i];
+        s->angle += s->speed * dt;
+        if (s->angle >= two_pi) {
+            s->angle -= two_pi;
+        }
+        s->phase += 1.7f * dt;
+        if (s->phase >= two_pi) {
+            s->phase -= two_pi;
+        }
         ui_galaxy_px[i] = (int16_t)(UI_GALAXY_CX +
-                                    (int)(cosf(a) * s->r * UI_GALAXY_RX));
+                                    (int)(ui_cos_tab(s->angle) * s->r * UI_GALAXY_RX));
         ui_galaxy_py[i] = (int16_t)(UI_GALAXY_CY +
-                                    (int)(sinf(a) * s->r * UI_GALAXY_RY));
-        const float tw = 0.86f + 0.14f * sinf(t * 1.7f + s->phase);
+                                    (int)(ui_sin_tab(s->angle) * s->r * UI_GALAXY_RY));
+        const float tw = 0.86f + 0.14f * ui_sin_tab(s->phase);
         ui_galaxy_pa[i] = (uint8_t)(s->bright * tw);
         ui_galaxy_ps[i] = s->size;
+    }
+
+    uint16_t counts[UI_NBANDS] = {};
+    for (int i = 0; i < UI_GALAXY_STARS; i++) {
+        int band = ui_galaxy_py[i] / UI_BAND;
+        if (band < 0) band = 0;
+        if (band >= UI_NBANDS) band = UI_NBANDS - 1;
+        counts[band]++;
+    }
+    uint16_t total = 0;
+    for (int b = 0; b < UI_NBANDS; b++) {
+        ui_galaxy_band_start[b] = total;
+        total += counts[b];
+    }
+    ui_galaxy_band_start[UI_NBANDS] = total;
+    uint16_t fill[UI_NBANDS];
+    memcpy(fill, ui_galaxy_band_start, sizeof(fill));
+    for (int i = 0; i < UI_GALAXY_STARS; i++) {
+        int band = ui_galaxy_py[i] / UI_BAND;
+        if (band < 0) band = 0;
+        if (band >= UI_NBANDS) band = UI_NBANDS - 1;
+        ui_galaxy_band_items[fill[band]++] = (uint16_t)i;
     }
     ui_galaxy_pos_ready = true;
 }
@@ -4626,7 +4704,19 @@ static void ui_galaxy_draw(ui_canvas_t *c)
     if (!ui_galaxy_stars) {
         return;
     }
-    for (int i = 0; i < UI_GALAXY_STARS; i++) {
+    int first = 0;
+    int last = UI_GALAXY_STARS;
+    bool banded = false;
+    if (c->y1 - c->y0 + 1 <= UI_BAND) {
+        const int band = c->y0 / UI_BAND;
+        if (band >= 0 && band < UI_NBANDS) {
+            first = ui_galaxy_band_start[band];
+            last = ui_galaxy_band_start[band + 1];
+            banded = true;
+        }
+    }
+    for (int k = first; k < last; k++) {
+        const int i = banded ? ui_galaxy_band_items[k] : k;
         const int x = ui_galaxy_px[i];
         const int y = ui_galaxy_py[i];
         const int r = ui_galaxy_ps[i] - 1;
@@ -4816,7 +4906,9 @@ static void ui_draw_launcher(ui_canvas_t *c)
         body.y0 = UI_LAUNCH_TOP;
     }
 
-    unitem_draw(&ui_launcher_items[0], c);
+    if (!ui_band_skip_first) {
+        unitem_draw(&ui_launcher_items[0], c);
+    }
     for (int i = 1; i < ui_launcher_item_count; i++) {
         unitem_draw(&ui_launcher_items[i], &body);
     }
@@ -4977,12 +5069,14 @@ static void ui_helper_task(void *arg)
     }
 }
 
-static void ui_draw_split(uint16_t *buf, int buf_x0, int x0, int x1, int y0, int y1, int stride)
+static void ui_draw_split(uint16_t *buf, int buf_x0, int x0, int x1, int y0, int y1,
+                          int stride, bool skip_first = false)
 {
-    ui_band_filter_build(y0, y1);
+    ui_band_skip_first = skip_first;
+    ui_band_filter_build(y0, y1, skip_first);
     const int width = x1 - x0 + 1;
     if (ui_half_go && width >= 160) {
-        const int mid = x0 + width / 2;
+        const int mid = x0 + (width * 55) / 100;
         ui_canvas_t left = {buf, buf_x0, x0, mid - 1, y0, y1, stride};
         ui_half_canvas = (ui_canvas_t){buf, buf_x0, mid, x1, y0, y1, stride};
         xSemaphoreGive(ui_half_go);
@@ -5234,6 +5328,9 @@ typedef struct {
     uint32_t pixels;
     uint32_t sum_us;
     uint32_t max_us;
+    uint32_t draw_us;
+    uint32_t buf_wait_us;
+    uint32_t idle_us;
     uint32_t last_ms;
 } ui_stats_t;
 
@@ -5248,12 +5345,17 @@ static void ui_log_stats(ui_stats_t *st, uint32_t elapsed_ms)
     const uint32_t fps10 = elapsed_ms ? (st->frames * 10000u / elapsed_ms) : 0;
     const uint32_t avg = st->frames ? (st->sum_us / st->frames) : 0;
     const uint32_t px = st->frames ? (st->pixels / st->frames) : 0;
+    const uint32_t draw = st->frames ? (st->draw_us / st->frames) : 0;
+    const uint32_t bwait = st->frames ? (st->buf_wait_us / st->frames) : 0;
+    const uint32_t idle = st->frames ? (st->idle_us / st->frames) : 0;
     ESP_LOGI(UNI_UI_TAG,
              "%lu.%lu fps, frame avg %lu us, max %lu us, missed %lu, late %lu, "
-             "dirty %lu, full %lu, helper %lu us, bands %lu, px %lu, free %d",
+             "dirty %lu, full %lu, draw %lu, bwait %lu, idle %lu, "
+             "helper %lu us, bands %lu, px %lu, free %d",
              (unsigned long)(fps10 / 10), (unsigned long)(fps10 % 10), (unsigned long)avg,
              (unsigned long)st->max_us, (unsigned long)st->missed, (unsigned long)st->late,
              (unsigned long)st->dirty_frames, (unsigned long)st->full_frames,
+             (unsigned long)draw, (unsigned long)bwait, (unsigned long)idle,
              (unsigned long)ui_helper_wait_us, (unsigned long)st->bands,
              (unsigned long)px, uni_display_v2_free_buffers());
     st->frames = 0;
@@ -5265,6 +5367,9 @@ static void ui_log_stats(ui_stats_t *st, uint32_t elapsed_ms)
     st->pixels = 0;
     st->sum_us = 0;
     st->max_us = 0;
+    st->draw_us = 0;
+    st->buf_wait_us = 0;
+    st->idle_us = 0;
     ui_helper_wait_us = 0;
     st->last_ms = ui_now_ms();
 }
@@ -5755,10 +5860,21 @@ static void ui_frame_task(void *arg)
             (int32_t)(ui_now_ms() - ui_last_motion_ms) < 200;
         const bool system_screen = (ui_screen == UI_SCREEN_LOCK ||
                                     ui_screen == UI_SCREEN_SETUP);
+        bool full_damage = true;
+        for (int b = 0; b < UI_NBANDS; b++) {
+            if (x0s[b] != 0 || x1s[b] != UI_W - 1) {
+                full_damage = false;
+                break;
+            }
+        }
         const bool behind =
-            te_ok && (system_screen || !sticky_ahead || watch_anim);
+            te_ok && (!full_damage) &&
+            (system_screen || !sticky_ahead || watch_anim);
+        const bool bg_black = ui_bg_black();
         uint32_t bands = 0;
         uint32_t pixels = 0;
+        uint32_t draw_accum = 0;
+        uint32_t bwait_accum = 0;
 
         for (int b = 0; b < UI_NBANDS; b++) {
             const int x0 = x0s[b];
@@ -5769,11 +5885,15 @@ static void ui_frame_task(void *arg)
             const int w = x1 - x0 + 1;
             const int y = b * UI_BAND;
             const int rows = (UI_H - y) < UI_SEND_ROWS ? (UI_H - y) : UI_SEND_ROWS;
+            const uint32_t bwait_start = ui_now_us();
             uint16_t *buf = uni_display_v2_buffer();
-            if (!ui_bg_covers(x0, x1, y, y + rows - 1)) {
+            bwait_accum += ui_now_us() - bwait_start;
+            if (bg_black || !ui_bg_covers(x0, x1, y, y + rows - 1)) {
                 memset(buf, 0, (size_t)w * rows * 2);
             }
-            ui_draw_split(buf, x0, x0, x1, y, y + rows - 1, w);
+            const uint32_t draw_start = ui_now_us();
+            ui_draw_split(buf, x0, x0, x1, y, y + rows - 1, w, bg_black);
+            draw_accum += ui_now_us() - draw_start;
             if (ui_screen == UI_SCREEN_APP && ui_live_frame) {
                 for (int r = 0; r < rows; r++) {
                     memcpy(ui_live_frame + (size_t)(y + r) * UI_W + x0,
@@ -5790,7 +5910,9 @@ static void ui_frame_task(void *arg)
             pixels += (uint32_t)w * rows;
         }
 
+        const uint32_t idle_start = ui_now_us();
         uni_display_v2_wait_idle();
+        const uint32_t idle_us = ui_now_us() - idle_start;
         const uint32_t frame_us = ui_now_us() - t0;
         st.frames++;
         if (bands) {
@@ -5801,6 +5923,9 @@ static void ui_frame_task(void *arg)
         }
         st.bands += bands;
         st.pixels += pixels;
+        st.draw_us += draw_accum;
+        st.buf_wait_us += bwait_accum;
+        st.idle_us += idle_us;
         st.sum_us += frame_us;
         if (frame_us > st.max_us) {
             st.max_us = frame_us;
