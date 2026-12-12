@@ -288,8 +288,9 @@ static bool read_and_update(void)
     const float jump_threshold_g = 0.25f;  /* allow one-shot convergence during moderate motion */
     const float alpha_grav_calm  = 0.30f;  /* fast enough for wrist gestures */
 
-    float instant_pitch = atan2f(ay_b, az_b);
-    float accel_pitch   = atan2f(grav_ay, grav_az);
+    float instant_pitch = atan2f(ay_b, sqrtf(ax_b * ax_b + az_b * az_b));
+    float accel_pitch   = atan2f(grav_ay,
+                                 sqrtf(grav_ax * grav_ax + grav_az * grav_az));
 
     if (fabsf(accel_len - 1.0f) < calm_threshold_g) {
         /* One-shot: if measured pitch differs a lot from the filtered estimate,
@@ -319,7 +320,8 @@ static bool read_and_update(void)
         grav_az = alpha_grav_moderate * az_b + (1.0f - alpha_grav_moderate) * grav_az;
     }
 
-    accel_pitch = atan2f(grav_ay, grav_az);
+    accel_pitch = atan2f(grav_ay,
+                         sqrtf(grav_ax * grav_ax + grav_az * grav_az));
 
 
     int16_t ax_raw = (int16_t)(ax_mg * 4.096f);

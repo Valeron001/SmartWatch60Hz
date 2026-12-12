@@ -153,10 +153,15 @@ void tt_counter_imu_apply_mpu_auto(uint8_t param, uint8_t value)
         angle_90offset = value;
         g_tt_counter_game_params.angle90Offset = value;
         break;
-    case UPPER_CAPTURE_RANGE:
-        delayExitT90 = (uint16_t)value * 100;
-        g_tt_counter_game_params.delayExitT90 = (uint16_t)value * 100;
+    case UPPER_CAPTURE_RANGE: {
+        uint16_t delay = (uint16_t)value * 100;
+        if (delay < TT_COUNTER_DEFAULT_DELAY_EXIT_T90) {
+            delay = TT_COUNTER_DEFAULT_DELAY_EXIT_T90;
+        }
+        delayExitT90 = delay;
+        g_tt_counter_game_params.delayExitT90 = delay;
         break;
+    }
     case CAPTURE_TIME:
         markEndGameTick = (uint16_t)value * 100;
         g_tt_counter_game_params.markEndGameTick = (uint16_t)value * 100;
@@ -237,11 +242,12 @@ static void imu_log_task(void *)
         float az = 0.0f;
         if (imu_service_get_accel_g(&ax, &ay, &az)) {
             const float sum_g = fabsf(ax) + fabsf(ay) + fabsf(az);
+            const float old_pitch = atan2f(ay, az) * (180.0f / (float)M_PI);
             ESP_LOGI(TAG,
-                     "pitch=%.1f accelReal=%d g=%.3f,%.3f,%.3f sum_g=%.3f "
-                     "sum_counts=%.0f max=%u gameOn=%u vibro_sup=%d",
-                     ypr[1] * (180.0f / (float)M_PI), accelReal_, ax, ay, az,
-                     sum_g, sum_g * 4096.0f, accelMax, accelGameOn,
+                     "pitch=%.1f old=%.1f accelReal=%d g=%.3f,%.3f,%.3f "
+                     "sum_g=%.3f sum_counts=%.0f max=%u gameOn=%u vibro_sup=%d",
+                     ypr[1] * (180.0f / (float)M_PI), old_pitch, accelReal_,
+                     ax, ay, az, sum_g, sum_g * 4096.0f, accelMax, accelGameOn,
                      (int)s_vibro_suppressed);
         } else {
             ESP_LOGI(TAG, "pitch=%.1f accelReal=%d (accel unavailable)",

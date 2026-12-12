@@ -85,10 +85,12 @@ constexpr int SERVE_Y = 313;
 constexpr int SERVE_X_LEFT = 46;
 constexpr int SERVE_X_RIGHT = 306;
 constexpr int GAME_SET_WIN_MS = 7000;
+constexpr uint32_t GAME_SET_UNDO_MS = 6000;
+constexpr uint32_t GAME_INTER_SET_PAUSE_MS = 60 * 1000;
 constexpr int GAME_EXIT_MS = 10000;
 constexpr int GAME_SIDE_ALERT_MS = 25000;
 constexpr uint32_t TTC_MENU_IDLE_MS = 45 * 1000;
-constexpr uint32_t TTC_GAME_IDLE_MS = 3 * 60 * 1000;
+constexpr uint32_t TTC_GAME_IDLE_MS = 10 * 60 * 1000;
 constexpr int GAME_HISTORY_SIZE = 64;
 constexpr int VIBRO_GPIO = 18;
 constexpr uint32_t PHONE_BUTTON_GATE_US = 0;
@@ -131,6 +133,8 @@ const uint16_t COL_MODAL = ui_color_be(22, 26, 34);
 const uint16_t COL_MODAL_FRAME = ui_color_be(56, 70, 88);
 const uint16_t COL_MODAL_GAME = ui_color_be(211, 47, 47);
 const uint16_t COL_MODAL_GAME_PRESSED = ui_color_be(160, 30, 30);
+const uint16_t COL_SLIDER_OFF = ui_color_be(70, 76, 84);
+const uint16_t COL_SLIDER_OFF_THUMB = ui_color_be(120, 126, 134);
 
 enum class Press : uint8_t {
     None = 0,
@@ -206,6 +210,9 @@ struct GameState {
     bool match_over;
     uint8_t pending_winner;
     uint32_t pending_us;
+    bool inter_set_pause;
+    uint32_t inter_set_pause_us;
+    uint8_t pause_last_sec;
     uint32_t match_over_us;
     uint32_t side_alert_us;
     bool side_alert_active;
@@ -744,6 +751,8 @@ uint8_t game_other(uint8_t player)
     return player == 1 ? 2 : 1;
 }
 
+uint8_t game_inter_set_pause_remaining_sec();
+
 void game_publish_state()
 {
     if (!uni_ttc_ble_is_active()) {
@@ -766,6 +775,9 @@ void game_publish_state()
     if (game.serving != 0) {
         flags |= 0x10;
     }
+    if (game.inter_set_pause) {
+        flags |= 0x20;
+    }
     buf[0] = 1;
     buf[1] = flags;
     buf[2] = game.score_p1;
@@ -781,6 +793,7 @@ void game_publish_state()
     buf[12] = (uint8_t)(sync_seq & 0xFF);
     buf[13] = (uint8_t)(sync_seq >> 8);
     buf[14] = (uint8_t)state.max_serve;
+    buf[15] = game_inter_set_pause_remaining_sec();
     sync_seq++;
     uni_ttc_ble_publish_game_state(buf, sizeof(buf));
 }
@@ -940,6 +953,41 @@ void game_start_new_set()
     game.serving = game.initial_server;
 }
 
+bool game_should_pause_after_set_win(uint8_t winner)
+{
+    if (state.display_device || !state.intuitive) {
+        return false;
+    }
+    if (winner != 1 && winner != 2) {
+        return false;
+    }
+    const uint8_t wins_needed = (uint8_t)((state.max_wins + 1) / 2);
+    const uint8_t next_sets = winner == 1 ? game.sets_p1 + 1 : game.sets_p2 + 1;
+    return next_sets < wins_needed;
+}
+
+void game_begin_inter_set_pause()
+{
+    game.inter_set_pause = true;
+    game.inter_set_pause_us = game_now_us;
+    game.pause_last_sec = 60;
+    tt_counter_imu_stop();
+    game_full_redraw();
+}
+
+uint8_t game_inter_set_pause_remaining_sec()
+{
+    if (!game.inter_set_pause) {
+        return 0;
+    }
+    const uint32_t elapsed_ms =
+        (uint32_t)((game_now_us - game.inter_set_pause_us) / 1000u);
+    if (elapsed_ms >= GAME_INTER_SET_PAUSE_MS) {
+        return 0;
+    }
+    return (uint8_t)((GAME_INTER_SET_PAUSE_MS - elapsed_ms + 999u) / 1000u);
+}
+
 void game_handle_set_win(uint8_t winner)
 {
     if (winner == 1) {
@@ -951,7 +999,8 @@ void game_handle_set_win(uint8_t winner)
     if (game.sets_p1 >= wins_needed || game.sets_p2 >= wins_needed) {
         game.match_over = true;
         game.match_over_us = game_now_us;
-    } else {
+        game.inter_set_pause = false;
+    } else if (!game.inter_set_pause) {
         game_start_new_set();
     }
 }
@@ -973,7 +1022,8 @@ void game_finalize_pending_set()
 
 void game_add_point(uint8_t player)
 {
-    if (game.match_over || game.serving == 0 || game.pending_winner != 0) {
+    if (game.match_over || game.serving == 0 || game.pending_winner != 0 ||
+        game.inter_set_pause) {
         return;
     }
     game_save_history();
@@ -997,6 +1047,38 @@ void game_add_point(uint8_t player)
     game_full_redraw();
 }
 
+void game_start_intuitive_imu()
+{
+    if (state.display_device || !state.intuitive) {
+        return;
+    }
+    if (tt_counter_imu_start()) {
+        tt_counter_imu_set_vibration(state.vibration);
+        tt_counter_imu_set_connected(uni_ttc_ble_is_connected());
+    } else {
+        ESP_LOGW(TTC_TAG, "intuitive IMU start failed");
+    }
+}
+
+void game_resume_after_inter_set_pause()
+{
+    if (!game.inter_set_pause) {
+        return;
+    }
+    if (game.pending_winner != 0) {
+        game_finalize_pending_set();
+    }
+    game.inter_set_pause = false;
+    game.inter_set_pause_us = 0;
+    game.pause_last_sec = 0;
+    if (!game.match_over) {
+        game_start_new_set();
+        game_start_intuitive_imu();
+    }
+    game_publish_state();
+    game_full_redraw();
+}
+
 void game_select_serve(uint8_t player)
 {
     if (game.serving != 0 || (player != 1 && player != 2)) {
@@ -1006,6 +1088,7 @@ void game_select_serve(uint8_t player)
     game_save_history();
     game.serving = player;
     game.initial_server = player;
+    game_start_intuitive_imu();
     vibro_pulse(100);
     game_publish_state();
     game_full_redraw();
@@ -1014,6 +1097,9 @@ void game_select_serve(uint8_t player)
 void game_input(uint8_t player, bool feedback)
 {
     uni_ui_note_activity();
+    if (game.inter_set_pause) {
+        return;
+    }
     if (game.serving == 0) {
         game_select_serve(player);
     } else if (!game.match_over && game.pending_winner == 0) {
@@ -1026,7 +1112,7 @@ void game_input(uint8_t player, bool feedback)
 
 void game_input_phone(uint8_t player)
 {
-    if (game.match_over || game.pending_winner != 0) {
+    if (game.match_over || game.pending_winner != 0 || game.inter_set_pause) {
         return;
     }
     if (phone_last_us != 0 &&
@@ -1054,6 +1140,9 @@ void game_input_phone(uint8_t player)
 void game_undo()
 {
     uni_ui_note_activity();
+    if (game.inter_set_pause) {
+        return;
+    }
     bool undone = false;
     if (game.pending_winner != 0) {
         game.pending_winner = 0;
@@ -1065,6 +1154,10 @@ void game_undo()
     } else if (game_restore_history()) {
         vibro_pulse(100);
         undone = true;
+    }
+    if (undone && game.serving == 0 && !state.display_device &&
+        state.intuitive) {
+        tt_counter_imu_stop();
     }
     if (undone) {
         undo_msg_us = game_now_us ? game_now_us : 1;
@@ -1112,10 +1205,22 @@ void game_update_timers(uint32_t now_us)
         game_full_redraw();
     }
 
+    if (game.pending_winner != 0 && !game.inter_set_pause &&
+        (uint32_t)(now_us - game.pending_us) >= GAME_SET_UNDO_MS * 1000u &&
+        game_should_pause_after_set_win(game.pending_winner)) {
+        game_begin_inter_set_pause();
+    }
     if (game.pending_winner != 0 &&
         (uint32_t)(now_us - game.pending_us) >=
             (uint32_t)GAME_SET_WIN_MS * 1000u) {
         game_finalize_pending_set();
+    }
+    if (game.inter_set_pause) {
+        const uint8_t sec = game_inter_set_pause_remaining_sec();
+        if (sec != game.pause_last_sec) {
+            game.pause_last_sec = sec;
+            game_full_redraw();
+        }
     }
     if (game.match_over && game.match_over_us != 0 &&
         (uint32_t)(now_us - game.match_over_us) >=
@@ -1158,14 +1263,6 @@ void game_start()
         uni_ttc_ble_set_config_cb(ble_config_cb);
         if (!uni_ttc_ble_acquire()) {
             ESP_LOGW(TTC_TAG, "BLE acquire failed");
-        }
-        if (state.intuitive) {
-            if (tt_counter_imu_start()) {
-                tt_counter_imu_set_vibration(state.vibration);
-                tt_counter_imu_set_connected(uni_ttc_ble_is_connected());
-            } else {
-                ESP_LOGW(TTC_TAG, "intuitive IMU start failed");
-            }
         }
     }
 
@@ -1273,10 +1370,17 @@ void draw_toggle_button(UiBuilder &ui, const RectI &r, bool on, bool pressed,
             UI_COLOR_FG, text);
 }
 
+bool wins_slider_enabled()
+{
+    return state.display_device;
+}
+
 void draw_slider(UiBuilder &ui, const RectI &r, int value)
 {
+    const bool enabled = wins_slider_enabled();
     ui.slider(r.x, r.y, r.w, r.h, WINS_MIN, WINS_MAX, value, UI_COLOR_DIM,
-              UI_COLOR_GREEN, UI_COLOR_FG);
+              enabled ? UI_COLOR_GREEN : COL_SLIDER_OFF,
+              enabled ? UI_COLOR_FG : COL_SLIDER_OFF_THUMB);
 }
 
 void draw_centered(UiBuilder &ui, const uni_font_t *font, int y,
@@ -1415,7 +1519,9 @@ void draw_modal(UiBuilder &ui)
 
     const RectI slider = modal_slider_rect();
     draw_slider(ui, slider, state.max_wins);
-    ui.hit(HIT_SLIDER, slider.x, slider.y, slider.w, slider.h);
+    if (wins_slider_enabled()) {
+        ui.hit(HIT_SLIDER, slider.x, slider.y, slider.w, slider.h);
+    }
 
     const RectI balance = modal_balance_rect();
     draw_toggle_button(ui, balance, state.balance,
@@ -1549,6 +1655,18 @@ void draw_game(UiBuilder &ui)
                       "Смена сторон игроков");
     }
 
+    if (game.inter_set_pause) {
+        static char pause_seconds[4];
+        snprintf(pause_seconds, sizeof(pause_seconds), "%u",
+                 game_inter_set_pause_remaining_sec());
+        ui.rrect_alpha(36, 150, 338, 220, 18, ui_color_be(0, 0, 0), 210);
+        draw_centered(ui, &uni_font_cyr36, 166, UI_COLOR_FG, "ПАУЗА");
+        draw_centered(ui, &uni_font_tt_score_100, 208, COL_WINNER,
+                      pause_seconds);
+        draw_centered(ui, &uni_font_cyr24, 330, UI_COLOR_FG,
+                      "Нажмите кнопку");
+    }
+
     if (game.match_over) {
         ui.rrect_alpha(30, 196, 350, 110, 16, ui_color_be(0, 0, 0), 180);
         const char *winner = game.sets_p1 > game.sets_p2
@@ -1575,6 +1693,11 @@ int wins_from_x(int x)
 bool game_touch(int phase, int x, int y, int dx, int dy)
 {
     if (!state.touch) {
+        game_tap_active = false;
+        return true;
+    }
+
+    if (game.inter_set_pause) {
         game_tap_active = false;
         return true;
     }
@@ -1623,9 +1746,10 @@ bool modal_touch(int phase, int x, int y, int dx, int dy)
     const RectI side = modal_side_rect();
     const RectI back = modal_back_rect();
     const RectI game_btn = modal_game_rect();
+    const bool wins_enabled = wins_slider_enabled();
 
     if (phase == UI_TOUCH_DOWN) {
-        if (inside(x, y, slider)) {
+        if (wins_enabled && inside(x, y, slider)) {
             state.slider_drag = true;
             state.max_wins = wins_from_x(x);
             refresh_wins_text();
@@ -1672,7 +1796,7 @@ bool modal_touch(int phase, int x, int y, int dx, int dy)
     }
 
     if (phase == UI_TOUCH_MOVE) {
-        if (state.slider_drag) {
+        if (wins_enabled && state.slider_drag) {
             const int wins = wins_from_x(x);
             if (wins != state.max_wins) {
                 state.max_wins = wins;
@@ -1690,7 +1814,7 @@ bool modal_touch(int phase, int x, int y, int dx, int dy)
     }
 
     if (phase == UI_TOUCH_UP) {
-        if (state.slider_drag) {
+        if (wins_enabled && state.slider_drag) {
             state.slider_drag = false;
             settings_save();
             request_modal_repaint();
@@ -1879,7 +2003,11 @@ void ui_ttcounter_app_layout(ui_app_ctx_t *ctx)
             if (boot || pwr) {
                 uni_ui_note_activity();
             }
-            if (pwr & UNI_PWR_LONG) {
+            if (game.inter_set_pause) {
+                if (boot || pwr) {
+                    game_resume_after_inter_set_pause();
+                }
+            } else if (pwr & UNI_PWR_LONG) {
                 game_exit_to_menu();
             } else if (state.game) {
                 const bool phone = !state.display_device;
@@ -1913,7 +2041,7 @@ void ui_ttcounter_app_layout(ui_app_ctx_t *ctx)
                         game_input(2, true);
                     }
                 }
-                if (phone && state.intuitive) {
+                if (phone && state.intuitive && game.serving != 0) {
                     const uint8_t imu_player = tt_counter_imu_poll_point();
                     if (imu_player == 1) {
                         game_input(1, false);

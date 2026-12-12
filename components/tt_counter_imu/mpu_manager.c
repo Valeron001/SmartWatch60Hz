@@ -15,7 +15,7 @@ extern bool tt_counter_was_active;
 extern bool tt_counter_was_pause;
 extern bool tt_counter_was_resume;
 /* ============================================================
- *  I2C init — QMI8658 uses existing BSP I2C bus
+ *  I2C init пїЅ QMI8658 uses existing BSP I2C bus
  * ============================================================ */
 void start_i2c(void) {
     /* BSP I2C already initialized in main.cpp via bsp_i2c_init() */
@@ -372,9 +372,9 @@ void taskA_MAXfalse(void* arg){
         uxBits = xEventGroupWaitBits(
             xEventGroup,
             EV_CONN | EV_MPU,
-            pdFALSE,      // не сбрасывать биты
-            pdTRUE,       // ждать оба бита
-            portMAX_DELAY // или freqScan
+            pdFALSE,      // пїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            pdTRUE,       // пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            portMAX_DELAY // пїЅпїЅпїЅ freqScan
         );
         if ((uxBits & (EV_CONN | EV_MPU)) == (EV_CONN | EV_MPU))
         {
@@ -402,7 +402,7 @@ void taskA_MAXfalse(void* arg){
 }
 
 /* ============================================================
- *  accelUp — main player win logic
+ *  accelUp пїЅ main player win logic
  * ============================================================ */
 void accelUp(uint16_t bit){   
     EventBits_t uxBits; 
@@ -415,8 +415,8 @@ void accelUp(uint16_t bit){
         uxBits = xEventGroupWaitBits(
             xEventGroupMpu,
             bit | A_MAX ,
-            pdFALSE, //сброс при pdTRUE
-            pdTRUE,  // ожидание всех битов
+            pdFALSE, //пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ pdTRUE
+            pdTRUE,  // пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ
             pdMS_TO_TICKS(2000));
         if ((uxBits & (A_MAX | bit)) == (A_MAX | bit)  ) {
             uxBits=xEventGroupGetBits(xEventGroupMpu);
@@ -466,7 +466,7 @@ void accelUp(uint16_t bit){
 }
 
 /* ============================================================
- *  taskPLayerWon — win detection
+ *  taskPLayerWon пїЅ win detection
  *
  *  After an A_MAX impact we accept a win if P90 is observed either
  *  350 ms before the impact OR within 350 ms after the impact.
@@ -483,9 +483,9 @@ void taskPLayerWon(void *arg){
         uxBits = xEventGroupWaitBits(
             xEventGroup,
             EV_CONN | EV_MPU,
-            pdFALSE,      // не сбрасывать биты
-            pdTRUE,       // ждать оба бита
-            portMAX_DELAY // или freqScan
+            pdFALSE,      // пїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            pdTRUE,       // пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            portMAX_DELAY // пїЅпїЅпїЅ freqScan
         );
         if ((uxBits & (EV_CONN | EV_MPU)) == (EV_CONN | EV_MPU))
         {
@@ -549,7 +549,7 @@ void taskPLayerWon(void *arg){
                    (unsigned long)(amax_tick - last_p90_tick),
                    (unsigned long)(p90_seen_after ? (p90_after_tick - amax_tick) : 9999));
 
-            /* Winning hit confirmed — vibro pulse */
+            /* Winning hit confirmed пїЅ vibro pulse */
             gpio_set_level(CONFIG_GPIO_OUTPUT_vibro, 1);
             vTaskDelay(200 / portTICK_PERIOD_MS);
             gpio_set_level(CONFIG_GPIO_OUTPUT_vibro, 0);
@@ -586,7 +586,7 @@ void taskPLayerWon(void *arg){
                     T_90 | T_A,
                     pdFALSE,
                     pdFALSE,
-                    pdMS_TO_TICKS(3000));
+                    pdMS_TO_TICKS(6000));
                 printf("2__TASK A-MAX P_90:T_90=%x T90=%x   PROGRESS=%x WIN=%x LOST=%x   START=%x A_MAX=%x OUT=%x LOW=%x \n",
                        (uxBits & T_90) == T_90, (uxBits & T90) == T90, (uxBits & TSETINPROGRESS) == TSETINPROGRESS,
                        (uxBits & PLAYERWON) == PLAYERWON, (uxBits & PLAYERLOST) == PLAYERLOST, (uxBits & STARTSET) == STARTSET,
@@ -671,7 +671,7 @@ void taskPLayerWon(void *arg){
 }
 
 /* ============================================================
- *  taskLost — opponent win (static instance, activated by RUN_LOST bit)
+ *  taskLost пїЅ opponent win (static instance, activated by RUN_LOST bit)
  * ============================================================ */
 void taskLost(void *arg) {
     EventBits_t uxBits;
@@ -681,9 +681,9 @@ void taskLost(void *arg) {
         uxBits = xEventGroupWaitBits(
             xEventGroup,
             EV_CONN | EV_MPU,
-            pdFALSE,      // не сбрасывать биты
-            pdTRUE,       // ждать оба бита
-            portMAX_DELAY // или freqScan
+            pdFALSE,      // пїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            pdTRUE,       // пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            portMAX_DELAY // пїЅпїЅпїЅ freqScan
         );
         if ((uxBits & (EV_CONN | EV_MPU)) == (EV_CONN | EV_MPU))
             uxBits = xEventGroupWaitBits(
@@ -745,7 +745,7 @@ void taskLost(void *arg) {
 }
 
 /* ============================================================
- *  taskSetOverA — Set Over Algorithm A
+ *  taskSetOverA пїЅ Set Over Algorithm A
  * ============================================================ */
 void taskSetOverA(void* arg){
     EventBits_t uxBits;
@@ -753,9 +753,9 @@ void taskSetOverA(void* arg){
         uxBits = xEventGroupWaitBits(
             xEventGroup,
             EV_CONN | EV_MPU,
-            pdFALSE,      // не сбрасывать биты
-            pdTRUE,       // ждать оба бита
-            portMAX_DELAY // или freqScan
+            pdFALSE,      // пїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            pdTRUE,       // пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            portMAX_DELAY // пїЅпїЅпїЅ freqScan
         );
         if ((uxBits & (EV_CONN | EV_MPU)) == (EV_CONN | EV_MPU)) {
             uxBits = xEventGroupWaitBits(
@@ -853,7 +853,7 @@ void taskSetOverA(void* arg){
 }
 
 /* ============================================================
- *  taskSetOverB — Set Over Algorithm B
+ *  taskSetOverB пїЅ Set Over Algorithm B
  * ============================================================ */
 void taskSetOverB(void* arg){
     EventBits_t uxBits;
@@ -861,9 +861,9 @@ void taskSetOverB(void* arg){
         uxBits = xEventGroupWaitBits(
             xEventGroup,
             EV_CONN | EV_MPU,
-            pdFALSE,      // не сбрасывать биты
-            pdTRUE,       // ждать оба бита
-            portMAX_DELAY // или freqScan
+            pdFALSE,      // пїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            pdTRUE,       // пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            portMAX_DELAY // пїЅпїЅпїЅ freqScan
         );
         if ((uxBits & (EV_CONN | EV_MPU)) == (EV_CONN | EV_MPU) && imu_service_is_calibrated()) {
                 /* Wait for P_90 to appear, then require it to stay active for
@@ -947,7 +947,7 @@ void taskSetOverB(void* arg){
 }
 
 /* ============================================================
- *  taskExitSet — exit from -90 position (T90)
+ *  taskExitSet пїЅ exit from -90 position (T90)
  * ============================================================ */
 void taskExitSet(void* arg){
     EventBits_t uxBits;
@@ -955,8 +955,8 @@ void taskExitSet(void* arg){
         uxBits = xEventGroupWaitBits(
             xEventGroup,
             EV_CONN | EV_MPU,
-            pdFALSE,      // не сбрасывать биты
-            pdTRUE,       // ждать оба бита
+            pdFALSE,      // пїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            pdTRUE,       // пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
             portMAX_DELAY 
         );
         if ((uxBits & (EV_CONN | EV_MPU)) == (EV_CONN | EV_MPU)) {
@@ -984,7 +984,7 @@ void taskExitSet(void* arg){
 }
 
 /* ============================================================
- *  taskStartSet — detect start of rally
+ *  taskStartSet пїЅ detect start of rally
  * ============================================================ */
 void taskStartSet(void* arg){
     EventBits_t uxBits;
@@ -992,8 +992,8 @@ void taskStartSet(void* arg){
         uxBits = xEventGroupWaitBits(
             xEventGroup,
             EV_CONN | EV_MPU,
-            pdFALSE,      // не сбрасывать биты
-            pdTRUE,       // ждать оба бита
+            pdFALSE,      // пїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            pdTRUE,       // пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
             portMAX_DELAY 
         );
         if ((uxBits & (EV_CONN | EV_MPU)) == (EV_CONN | EV_MPU)) {
@@ -1029,7 +1029,7 @@ void taskStartSet(void* arg){
 }
 
 /* ============================================================
- *  taskTlow — filter A_LOW on time
+ *  taskTlow пїЅ filter A_LOW on time
  * ============================================================ */
 void taskTlow(void* arg){
     EventBits_t uxBits;
@@ -1038,9 +1038,9 @@ void taskTlow(void* arg){
         uxBits = xEventGroupWaitBits(
             xEventGroup,
             EV_CONN | EV_MPU,
-            pdFALSE,      // не сбрасывать биты
-            pdTRUE,       // ждать оба бита
-            portMAX_DELAY // или freqScan
+            pdFALSE,      // пїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            pdTRUE,       // пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            portMAX_DELAY // пїЅпїЅпїЅ freqScan
         );
         if ((uxBits & (EV_CONN | EV_MPU)) == (EV_CONN | EV_MPU)) {
             uxBits = xEventGroupWaitBits(
@@ -1068,7 +1068,7 @@ void taskTlow(void* arg){
 }
 
 /* ============================================================
- *  taskSetIn — Set In Progress detection
+ *  taskSetIn пїЅ Set In Progress detection
  * ============================================================ */
 void taskSetIn(void* arg){
     EventBits_t uxBits;
@@ -1076,9 +1076,9 @@ void taskSetIn(void* arg){
         uxBits = xEventGroupWaitBits(
             xEventGroup,
             EV_CONN | EV_MPU,
-            pdFALSE,      // не сбрасывать биты
-            pdTRUE,       // ждать оба бита
-            portMAX_DELAY // или freqScan
+            pdFALSE,      // пїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            pdTRUE,       // пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅ
+            portMAX_DELAY // пїЅпїЅпїЅ freqScan
         );
         if ((uxBits & (EV_CONN | EV_MPU)) == (EV_CONN | EV_MPU)) {
             uxBits = xEventGroupWaitBits(

@@ -43,7 +43,8 @@ void imu_service_suspend(void);
 void imu_service_resume(void);
 
 /**
- * @brief Get latest pitch in degrees (Madgwick fused, +90 buttons up).
+ * @brief Get latest pitch in degrees (elevation of body Y from horizontal).
+ *        +90 = Y up, -90 = Y down, 0 = Y horizontal.
  */
 bool imu_service_get_pitch_deg(float *pitch_deg);
 

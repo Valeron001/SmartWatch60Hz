@@ -76,7 +76,8 @@ esp_err_t tt_counter_game_params_load(void)
     if (g_tt_counter_game_params.mainAngleDown < -180 || g_tt_counter_game_params.mainAngleDown > 180) {
         g_tt_counter_game_params.mainAngleDown = TT_COUNTER_DEFAULT_MAIN_ANGLE_DOWN;
     }
-    if (g_tt_counter_game_params.delayExitT90 < 100 || g_tt_counter_game_params.delayExitT90 > 10000) {
+    if (g_tt_counter_game_params.delayExitT90 < TT_COUNTER_DEFAULT_DELAY_EXIT_T90 ||
+        g_tt_counter_game_params.delayExitT90 > 10000) {
         g_tt_counter_game_params.delayExitT90 = TT_COUNTER_DEFAULT_DELAY_EXIT_T90;
     }
     if (g_tt_counter_game_params.angle90Offset > 90) {
