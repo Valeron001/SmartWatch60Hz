@@ -3884,6 +3884,13 @@ static void ui_watch_digits_layout(void)
     const int TOTAL_W = 6 * CELL_W + 2 * COLON_W + 7 * GAP;
     const int START_X = (UI_W - TOTAL_W) / 2;
     const int START_Y = 35;
+
+    static int ui_digits_prev_sec = -1;
+    if (!ui_snapshot_mode && now.tm_sec != ui_digits_prev_sec) {
+        ui_digits_prev_sec = now.tm_sec;
+        ui_mark_damage(START_X - 2, START_Y - 2,
+                       START_X + TOTAL_W + 1, START_Y + CELL_H + 1);
+    }
     const int SEG_A_W = 32, SEG_A_H = 11;
     const int SEG_B_W = 11, SEG_B_H = 26;
     const int SEG_C_W = 11, SEG_C_H = 26;
