@@ -92,7 +92,7 @@ REF: [PopaSpinka/REFWatch](https://github.com/PopaSpinka/REFWatch), MIT.
 | OS | ESP-IDF 5.4.4 | Arduino ESP32 core |
 | UI | собственный `unitem`, без LVGL | REF/Wear OS-подобный, без LVGL |
 | Backend | raw QSPI + `esp_lcd` fallback | raw QSPI |
-| Полоса отправки | 32 строки | 16 строк |
+| Полоса отправки | 16 строк | 16 строк |
 | X offset | 22 | 6 |
 | Frame task | core 1, prio 8; helper core 0 | core 1, prio 5; helper core 0 |
 | TE | GPIO13, raw ISR | GPIO13, raw ISR |
@@ -102,7 +102,7 @@ REF: [PopaSpinka/REFWatch](https://github.com/PopaSpinka/REFWatch), MIT.
 | AOD | затемнение через 10 с, выключение через 10 мин | AOD + light sleep |
 | UI-стиль | минимальный shell, 7 приложений | богатый Wear OS-подобный UI |
 
-Ключевое отличие: Uni использует **raw QSPI + 32-строчные полосы + PSRAM full-cache**, REF — 16 строк и другой контроллер. Поэтому нельзя слепо переносить тайминги/офсеты REF.
+Ключевое отличие: Uni использует **raw QSPI + 16-строчные полосы + PSRAM full-cache**, REF — 16 строк и другой контроллер. Поэтому нельзя слепо переносить тайминги/офсеты REF.
 
 ## 4. Паттерн: сдвиг дочернего рисунка после clip canvas
 

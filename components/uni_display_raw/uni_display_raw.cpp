@@ -184,6 +184,7 @@ static volatile uint32_t s_te_rise;
 static volatile uint32_t s_te_period;
 static volatile uint32_t s_te_count;
 static volatile uint32_t s_te_blank = 600;
+static volatile TaskHandle_t s_te_waiter;
 static portMUX_TYPE s_te_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static void IRAM_ATTR raw_te_isr(void *arg)
@@ -198,6 +199,15 @@ static void IRAM_ATTR raw_te_isr(void *arg)
         s_te_rise = now;
         s_te_count = s_te_count + 1;
         portEXIT_CRITICAL_ISR(&s_te_lock);
+
+        TaskHandle_t waiter = s_te_waiter;
+        if (waiter) {
+            BaseType_t woken = pdFALSE;
+            vTaskNotifyGiveFromISR(waiter, &woken);
+            if (woken) {
+                portYIELD_FROM_ISR();
+            }
+        }
     } else {
         if (now - s_te_rise < 2000) {
             s_te_blank = now - s_te_rise;
@@ -577,14 +587,24 @@ int uni_display_raw_free_buffers(void)
 
 bool uni_display_raw_wait_te(uint32_t count, uint32_t timeout_ms)
 {
-    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    s_te_waiter = xTaskGetCurrentTaskHandle();
+    ulTaskNotifyTake(pdTRUE, 0);
+    const int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    bool ok = true;
     while ((int32_t)(s_te_count - count) < 0) {
-        if (esp_timer_get_time() > deadline) {
-            return false;
+        const int64_t left = deadline - esp_timer_get_time();
+        if (left <= 0) {
+            ok = false;
+            break;
         }
-        vTaskDelay(1);
+        const TickType_t ticks = pdMS_TO_TICKS((uint32_t)((left + 999) / 1000));
+        ok = ulTaskNotifyTake(pdTRUE, ticks ? ticks : 1) > 0;
+        if (!ok) {
+            break;
+        }
     }
-    return true;
+    s_te_waiter = NULL;
+    return ok;
 }
 
 void uni_display_raw_te_snapshot(uint32_t *count, uint32_t *rise)
