@@ -14,6 +14,10 @@ idf_component_register(
                 "assets/tt_serve1.bin"
                 "assets/tt_serve2.bin"
                 "assets/ttc_icon.bin"
+                "assets/hermes_icon.bin"
+                "assets/proxy_icon.bin"
+                "assets/wifi_icon.bin"
+                "assets/settings_icon.bin"
     INCLUDE_DIRS "include" "assets"
     PRIV_REQUIRES uni_display_v2 uni_display_raw uni_audio uni_imu uni_wifi uni_ttcounter_ble imu_service tt_counter_imu pay_ticket esp_timer esp_driver_gpio esp_driver_i2c nvs_flash log
 )

@@ -35,6 +35,10 @@
 extern "C" const uint8_t watch_digits_face_bin_start[] asm("_binary_watch_digits_face_bin_start");
 extern "C" const uint8_t watch_digits_face_bin_end[] asm("_binary_watch_digits_face_bin_end");
 extern "C" const uint8_t ttc_icon_bin_start[] asm("_binary_ttc_icon_bin_start");
+extern "C" const uint8_t hermes_icon_bin_start[] asm("_binary_hermes_icon_bin_start");
+extern "C" const uint8_t proxy_icon_bin_start[] asm("_binary_proxy_icon_bin_start");
+extern "C" const uint8_t wifi_icon_bin_start[] asm("_binary_wifi_icon_bin_start");
+extern "C" const uint8_t settings_icon_bin_start[] asm("_binary_settings_icon_bin_start");
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -84,7 +88,7 @@ static const char *UNI_UI_TAG = "UNI_UI";
 
 /* Inactivity policy */
 static constexpr uint32_t UI_WATCH_DIM_MS = 10 * 1000;
-static constexpr uint32_t UI_WATCH_OFF_MS = 3 * 60 * 1000;
+static constexpr uint32_t UI_WATCH_OFF_MS = 10 * 60 * 1000;
 static constexpr uint32_t UI_LAUNCHER_SLEEP_MS = 45 * 1000;
 static constexpr uint32_t UI_LAUNCHER_OFF_MS = 120 * 1000;
 static constexpr uint32_t UI_APP_IDLE_CLOSE_MS = 45 * 1000;
@@ -4682,6 +4686,30 @@ static void ui_launcher_layout(void)
             unitem_image(ui_launcher_items, &ui_launcher_item_count,
                          x + 8, y + (h - ICON_H) / 2, ICON_W, ICON_H,
                          ttc_icon_bin_start, ICON_W * 2, 1);
+        } else if (strcmp(UI_APPS[i].id, "agent") == 0) {
+            constexpr int ICON_W = 56;
+            constexpr int ICON_H = 56;
+            unitem_image(ui_launcher_items, &ui_launcher_item_count,
+                         x + 8, y + (h - ICON_H) / 2, ICON_W, ICON_H,
+                         hermes_icon_bin_start, ICON_W * 2, 1);
+        } else if (strcmp(UI_APPS[i].id, "selector") == 0) {
+            constexpr int ICON_W = 56;
+            constexpr int ICON_H = 56;
+            unitem_image(ui_launcher_items, &ui_launcher_item_count,
+                         x + 8, y + (h - ICON_H) / 2, ICON_W, ICON_H,
+                         proxy_icon_bin_start, ICON_W * 2, 1);
+        } else if (strcmp(UI_APPS[i].id, "wifi") == 0) {
+            constexpr int ICON_W = 56;
+            constexpr int ICON_H = 56;
+            unitem_image(ui_launcher_items, &ui_launcher_item_count,
+                         x + 8, y + (h - ICON_H) / 2, ICON_W, ICON_H,
+                         wifi_icon_bin_start, ICON_W * 2, 1);
+        } else if (strcmp(UI_APPS[i].id, "settings") == 0) {
+            constexpr int ICON_W = 56;
+            constexpr int ICON_H = 56;
+            unitem_image(ui_launcher_items, &ui_launcher_item_count,
+                         x + 8, y + (h - ICON_H) / 2, ICON_W, ICON_H,
+                         settings_icon_bin_start, ICON_W * 2, 1);
         } else {
             unitem_circle(ui_launcher_items, &ui_launcher_item_count,
                           x + 36, y + h / 2, 24, UI_APPS[i].color);

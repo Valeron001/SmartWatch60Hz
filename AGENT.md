@@ -1,5 +1,7 @@
 # AGENT.md — Uni SmartWatch
 
+> **Правило:** после любых изменений кода всегда собирать (`idf.py build`) и **сразу прошивать устройство** (`idf.py -p COM14 flash`) без дополнительных вопросов. Прошивка — обязательная часть завершения задачи.
+
 ## 1. Проект
 
 - Устройство: Waveshare ESP32-S3-Touch-AMOLED-2.06.
@@ -97,7 +99,7 @@ REF: [PopaSpinka/REFWatch](https://github.com/PopaSpinka/REFWatch), MIT.
 | Full-frame cache | есть, PSRAM + behind | нет |
 | Полный кадр | ~10.9–11.2 мс raw | ~26 мс |
 | Partial | ~59–60 fps | ~59–60 fps |
-| AOD | затемнение через 10 с | AOD + light sleep |
+| AOD | затемнение через 10 с, выключение через 10 мин | AOD + light sleep |
 | UI-стиль | минимальный shell, 7 приложений | богатый Wear OS-подобный UI |
 
 Ключевое отличие: Uni использует **raw QSPI + 32-строчные полосы + PSRAM full-cache**, REF — 16 строк и другой контроллер. Поэтому нельзя слепо переносить тайминги/офсеты REF.

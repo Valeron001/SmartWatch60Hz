@@ -8,7 +8,7 @@
 |---|---:|---|
 | Watch face: main digits | 10 с | DIM (яркость 60) |
 | Watch face: digits + календарь | 10 с | DIM (яркость 60) |
-| Watch face в DIM | ещё 3 мин | PMU shutdown |
+| Watch face в DIM | ещё 10 мин | PMU shutdown |
 | Launcher | 45 с | light sleep |
 | Launcher в light sleep | 120 с без пробуждения | PMU shutdown |
 | PayTicket lock screen | 45 с | light sleep |
@@ -16,7 +16,7 @@
 | Wi-Fi / OTA | 45 с | закрытие приложения → launcher |
 | Settings, IMU, Selector, Agent AI | 45 с | закрытие приложения → launcher |
 | TT Counter: меню или модальное окно | 45 с | закрытие приложения → launcher |
-| TT Counter: игра | 3 мин | возврат в меню |
+| TT Counter: игра | 10 мин | возврат в меню |
 | TT Counter: матч завершён | 10 с | возврат в меню |
 
 Отсчёт начинается с последнего действия пользователя. Касания, кнопки, игровые события TT Counter (включая BLE и IMU) сбрасывают таймер.
@@ -25,7 +25,7 @@
 
 - Через `UI_WATCH_DIM_MS` (10 с) включается `ui_aod = true` и яркость 60.
 - Касание выключает DIM и восстанавливает обычную яркость.
-- Через `UI_WATCH_OFF_MS` (180 с) в DIM вызывается `ui_power_off()`.
+- Через `UI_WATCH_OFF_MS` (600 с) в DIM вызывается `ui_power_off()`.
 - Политика действует для обоих циферблатов.
 
 ## Launcher
@@ -51,7 +51,7 @@
 ## Приложения
 
 - По умолчанию приложение закрывается в launcher через 45 с бездействия.
-- TT Counter задаёт свой таймаут через `ui_ttcounter_app_idle_timeout()`: 45 с для меню/модального окна и 180 с для игры. В игре по таймауту вызывается `game_exit_to_menu()`.
+- TT Counter задаёт свой таймаут через `ui_ttcounter_app_idle_timeout()`: 45 с для меню/модального окна и 600 с для игры. В игре по таймауту вызывается `game_exit_to_menu()`.
 - Wi-Fi/OTA не закрывается автоматически, пока `uni_wifi_is_busy()` сообщает о работе scan/connect/OTA.
 
 ## PMU shutdown

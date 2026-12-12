@@ -18,13 +18,13 @@ This document describes the power-saving policy implemented in `components/uni_u
 
 | Context | Idle action | Next step |
 |---|---|---|
-| Watch face (main digits, digits + calendar) | after **10 s** → DIM (brightness 60) | after **3 min** in DIM → **PMU shutdown** |
+| Watch face (main digits, digits + calendar) | after **10 s** → DIM (brightness 60) | after **10 min** in DIM → **PMU shutdown** |
 | Launcher | after **45 s** → light sleep | after **120 s** in light sleep → **PMU shutdown** |
 | PayTicket lock screen | after **45 s** → light sleep | after **60 s** in light sleep → **PMU shutdown** |
 | Wi-Fi / OTA app | after **45 s** of inactivity → close to launcher | not closed while Wi-Fi scan/connect/OTA is busy |
 | Settings and other apps | after **45 s** of inactivity → close to launcher | — |
 | TT Counter — menu or modal | after **45 s** of inactivity → close to launcher | — |
-| TT Counter — game | after **3 min** of inactivity → back to menu | menu then follows the 45 s rule |
+| TT Counter — game | after **10 min** of inactivity → back to menu | menu then follows the 45 s rule |
 | TT Counter — match over | after **10 s** → back to menu | `GAME_EXIT_MS` in `app_ttcounter.cpp` |
 
 The countdown starts from the last user activity: touch events on the UI, BOOT/POWER events handled by an app, and TT Counter game activity from the phone (BLE) or IMU all reset it.
@@ -36,7 +36,7 @@ Wi-Fi auto-close is suppressed while `uni_wifi_is_busy()` is true so an OTA is n
 - `ui_watch_idle_check()` runs in the frame task.
 - After `UI_WATCH_DIM_MS` (10 s) on `UI_SCREEN_WATCH`, it sets `ui_aod = true`, records `ui_aod_since_ms`, and sets brightness to 60.
 - Any touch clears `ui_aod` and restores the configured brightness.
-- After `UI_WATCH_OFF_MS` (180 s) in DIM, it calls `ui_power_off()`.
+- After `UI_WATCH_OFF_MS` (600 s) in DIM, it calls `ui_power_off()`.
 - This applies to both watch faces (`UI_WATCH_FACE_CLASSIC` and `UI_WATCH_FACE_DIGITS`); the digits face includes the calendar.
 
 ## Launcher light sleep
