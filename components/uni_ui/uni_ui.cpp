@@ -2239,6 +2239,8 @@ static uint8_t ui_bcd2bin(uint8_t v)
     return (uint8_t)(((v >> 4) * 10) + (v & 0x0F));
 }
 
+static uint8_t ui_bin2bcd(int v);
+
 static bool ui_i2c_init(void)
 {
     if (ui_i2c_bus) {
@@ -2274,6 +2276,133 @@ static void ui_i2c_unlock(void)
     }
 }
 
+typedef struct {
+    bool io_ok;
+    uint8_t ctrl1;
+    uint8_t ctrl2;
+    uint8_t raw[7];
+    int sec;
+    int min;
+    int hour;
+    int mday;
+    int mon;
+    int year;
+    bool os;
+    bool stopped;
+    bool mode12;
+    bool valid;
+} ui_rtc_sample_t;
+
+static bool ui_rtc_sample_read(ui_rtc_sample_t *out)
+{
+    if (!out) {
+        return false;
+    }
+    *out = {};
+    if (!ui_i2c_bus || !ui_rtc_dev) {
+        return false;
+    }
+
+    uint8_t ctrl1 = 0;
+    uint8_t ctrl2 = 0;
+    uint8_t raw[7] = {0};
+    const uint8_t reg_ctrl1 = 0x00;
+    const uint8_t reg_ctrl2 = 0x01;
+    const uint8_t reg_time = 0x04;
+
+    ui_i2c_lock();
+    const bool ok1 = i2c_master_transmit_receive(ui_rtc_dev, &reg_ctrl1, 1,
+                                                 &ctrl1, 1, 50) == ESP_OK;
+    const bool ok2 = i2c_master_transmit_receive(ui_rtc_dev, &reg_ctrl2, 1,
+                                                 &ctrl2, 1, 50) == ESP_OK;
+    const bool ok3 = i2c_master_transmit_receive(ui_rtc_dev, &reg_time, 1,
+                                                 raw, sizeof(raw), 50) == ESP_OK;
+    ui_i2c_unlock();
+
+    out->io_ok = ok1 && ok2 && ok3;
+    out->ctrl1 = ctrl1;
+    out->ctrl2 = ctrl2;
+    memcpy(out->raw, raw, sizeof(raw));
+    out->os = (raw[0] & 0x80) != 0;
+    out->stopped = (ctrl1 & 0x20) != 0;
+    out->mode12 = (ctrl1 & 0x02) != 0;
+    out->sec = ui_bcd2bin(raw[0] & 0x7F);
+    out->min = ui_bcd2bin(raw[1] & 0x7F);
+    out->hour = ui_bcd2bin(raw[2] & 0x3F);
+    out->mday = ui_bcd2bin(raw[3] & 0x3F);
+    out->mon = ui_bcd2bin(raw[5] & 0x1F);
+    out->year = 2000 + ui_bcd2bin(raw[6]);
+    out->valid = out->sec <= 59 && out->min <= 59 && out->hour <= 23 &&
+                 out->mday >= 1 && out->mday <= 31 &&
+                 out->mon >= 1 && out->mon <= 12;
+    return out->io_ok;
+}
+
+static void ui_rtc_sample_log(const char *context, const ui_rtc_sample_t *s)
+{
+    if (!context || !s) {
+        return;
+    }
+    if (!s->io_ok) {
+        ESP_LOGW(UNI_UI_TAG, "RTC[%s]: I2C read failed", context);
+        return;
+    }
+
+    const uint8_t *r = s->raw;
+    const bool warn = !s->valid || s->os || s->stopped || s->mode12;
+    if (warn) {
+        ESP_LOGW(UNI_UI_TAG,
+                 "RTC[%s]: ctrl1=0x%02X ctrl2=0x%02X stop=%d 12h=%d os=%d "
+                 "raw=%02X %02X %02X %02X %02X %02X %02X -> "
+                 "%04d-%02d-%02d %02d:%02d:%02d valid=%d",
+                 context, s->ctrl1, s->ctrl2, s->stopped ? 1 : 0,
+                 s->mode12 ? 1 : 0, s->os ? 1 : 0,
+                 r[0], r[1], r[2], r[3], r[4], r[5], r[6],
+                 s->year, s->mon, s->mday, s->hour, s->min, s->sec,
+                 s->valid ? 1 : 0);
+    } else {
+        ESP_LOGI(UNI_UI_TAG,
+                 "RTC[%s]: ctrl1=0x%02X ctrl2=0x%02X stop=%d 12h=%d os=%d "
+                 "raw=%02X %02X %02X %02X %02X %02X %02X -> "
+                 "%04d-%02d-%02d %02d:%02d:%02d",
+                 context, s->ctrl1, s->ctrl2, s->stopped ? 1 : 0,
+                 s->mode12 ? 1 : 0, s->os ? 1 : 0,
+                 r[0], r[1], r[2], r[3], r[4], r[5], r[6],
+                 s->year, s->mon, s->mday, s->hour, s->min, s->sec);
+    }
+}
+
+static void ui_rtc_monitor_tick(void)
+{
+    if (!ui_rtc_dev) {
+        return;
+    }
+    static uint32_t last_ms;
+    static uint32_t last_log_ms;
+    static int last_state = -1;
+    const uint32_t now = ui_now_ms();
+    if ((int32_t)(now - last_ms) < 5000) {
+        return;
+    }
+    last_ms = now;
+
+    ui_rtc_sample_t s;
+    const bool io = ui_rtc_sample_read(&s);
+    int state;
+    if (!io) {
+        state = 8;
+    } else {
+        state = (s.valid ? 0 : 4) | (s.os ? 2 : 0) |
+                (s.stopped ? 1 : 0) | (s.mode12 ? 16 : 0);
+    }
+    if (state != last_state ||
+        (int32_t)(now - last_log_ms) >= 60000) {
+        ui_rtc_sample_log("monitor", &s);
+        last_state = state;
+        last_log_ms = now;
+    }
+}
+
 static bool ui_rtc_init(void)
 {
     if (!ui_i2c_bus) {
@@ -2288,16 +2417,20 @@ static bool ui_rtc_init(void)
         return false;
     }
 
+    ui_rtc_sample_t sample;
+    if (ui_rtc_sample_read(&sample)) {
+        ui_rtc_sample_log("boot", &sample);
+    }
+
     uint8_t ctrl = 0;
     const uint8_t ctrl_reg = 0x00;
     if (i2c_master_transmit_receive(ui_rtc_dev, &ctrl_reg, 1, &ctrl, 1, 50) != ESP_OK) {
         ESP_LOGW(UNI_UI_TAG, "RTC: not responding on 0x51");
         return false;
     }
-    ctrl &= (uint8_t)~0x20u; /* clear STOP */
-    ctrl &= (uint8_t)~0x04u; /* 24-hour mode */
-    uint8_t wr[2] = {ctrl_reg, ctrl};
-    i2c_master_transmit(ui_rtc_dev, wr, sizeof(wr), 50);
+    const bool was12h = (ctrl & 0x02) != 0;
+    ESP_LOGI(UNI_UI_TAG, "RTC: control read 0x%02X (STOP=%d 12h=%d)", ctrl,
+             (ctrl & 0x20) ? 1 : 0, was12h ? 1 : 0);
 
     uint8_t regs[7] = {0};
     const uint8_t time_reg = 0x04;
@@ -2306,22 +2439,71 @@ static bool ui_rtc_init(void)
         return false;
     }
 
+    /* Force 24-hour mode, run the clock, clear test/reset/CIE bits.
+       CAP_SEL (bit 0) is the only bit preserved. */
+    const uint8_t sanitized = (uint8_t)(ctrl & 0x01u);
+    uint8_t wr[2] = {ctrl_reg, sanitized};
+    const esp_err_t ctrl_err = i2c_master_transmit(ui_rtc_dev, wr, sizeof(wr), 50);
+    if (ctrl_err != ESP_OK) {
+        ESP_LOGW(UNI_UI_TAG, "RTC: control write failed: %s", esp_err_to_name(ctrl_err));
+    } else if (sanitized != ctrl) {
+        ESP_LOGI(UNI_UI_TAG, "RTC: control normalized 0x%02X -> 0x%02X (24h, run)",
+                 ctrl, sanitized);
+    }
+
     const int sec = ui_bcd2bin(regs[0] & 0x7F);
     const int min = ui_bcd2bin(regs[1] & 0x7F);
-    const int hour = ui_bcd2bin(regs[2] & 0x3F);
+    int h12 = 0;
+    bool pm = false;
+    int hour = 0;
+    if (was12h) {
+        h12 = ui_bcd2bin(regs[2] & 0x1F);
+        pm = (regs[2] & 0x20) != 0;
+        hour = (h12 % 12) + (pm ? 12 : 0);
+    } else {
+        hour = ui_bcd2bin(regs[2] & 0x3F);
+    }
     const int mday = ui_bcd2bin(regs[3] & 0x3F);
     const int mon = ui_bcd2bin(regs[5] & 0x1F);
     const int year = 2000 + ui_bcd2bin(regs[6]);
 
-    if (sec > 59 || min > 59 || hour > 23 || mday < 1 || mday > 31 || mon < 1 || mon > 12) {
-        ESP_LOGW(UNI_UI_TAG, "RTC: invalid time");
+    const bool hour_bad = was12h ? (h12 < 1 || h12 > 12) : (hour > 23);
+    if (sec > 59 || min > 59 || hour_bad || mday < 1 || mday > 31 ||
+        mon < 1 || mon > 12) {
+        ESP_LOGW(UNI_UI_TAG,
+                 "RTC: invalid time sec=%d min=%d hour=%d mday=%d mon=%d year=%d "
+                 "ctrl=0x%02X raw=%02X %02X %02X %02X %02X %02X %02X",
+                 sec, min, hour, mday, mon, year, ctrl,
+                 regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6]);
         return false;
+    }
+
+    if (was12h) {
+        const uint8_t utc_regs[8] = {
+            0x04,
+            ui_bin2bcd(sec),
+            ui_bin2bcd(min),
+            ui_bin2bcd(hour),
+            ui_bin2bcd(mday),
+            (uint8_t)(regs[4] & 0x07),
+            ui_bin2bcd(mon),
+            ui_bin2bcd(year % 100),
+        };
+        const esp_err_t time_err = i2c_master_transmit(ui_rtc_dev, utc_regs,
+                                                       sizeof(utc_regs), 50);
+        ESP_LOGI(UNI_UI_TAG,
+                 "RTC: converted 12h->24h %04d-%02d-%02d %02d:%02d:%02d UTC (%s)",
+                 year, mon, mday, hour, min, sec,
+                 time_err == ESP_OK ? "ok" : "i2c fail");
     }
 
     struct timeval tv = {};
     tv.tv_sec = ui_utc_epoch(year, mon - 1, mday, hour, min, sec);
     settimeofday(&tv, NULL);
     ESP_LOGI(UNI_UI_TAG, "RTC: %04d-%02d-%02d %02d:%02d:%02d UTC", year, mon, mday, hour, min, sec);
+    if (ui_rtc_sample_read(&sample)) {
+        ui_rtc_sample_log("boot-after-init", &sample);
+    }
     return true;
 }
 
@@ -2663,6 +2845,10 @@ static void ui_state_load(void)
 static void ui_power_off(void)
 {
     ESP_LOGW(UNI_UI_TAG, "Power off: PMU shutdown");
+    ui_rtc_sample_t rtc_state;
+    if (ui_rtc_sample_read(&rtc_state)) {
+        ui_rtc_sample_log("power-off", &rtc_state);
+    }
     ui_boot_off = true;
     ui_state_save();
     uni_display_v2_set_brightness(0);
@@ -2920,6 +3106,10 @@ bool uni_settings_set_datetime(int year, int month, int day,
     const bool ok = i2c_master_transmit(ui_rtc_dev, regs, sizeof(regs), 50) == ESP_OK;
     ui_i2c_unlock();
     ui_update_time();
+    ui_rtc_sample_t rtc_state;
+    if (ui_rtc_sample_read(&rtc_state)) {
+        ui_rtc_sample_log("set", &rtc_state);
+    }
     ESP_LOGI(UNI_UI_TAG, "RTC set: %04d-%02d-%02d %02d:%02d MSK (%s)",
              year, month, day, hour, minute, ok ? "ok" : "i2c fail");
     return ok;
@@ -2949,6 +3139,10 @@ bool uni_settings_sync_rtc_from_system(void)
     ui_i2c_lock();
     const bool ok = i2c_master_transmit(ui_rtc_dev, regs, sizeof(regs), 50) == ESP_OK;
     ui_i2c_unlock();
+    ui_rtc_sample_t rtc_state;
+    if (ui_rtc_sample_read(&rtc_state)) {
+        ui_rtc_sample_log("ntp-set", &rtc_state);
+    }
     ESP_LOGI(UNI_UI_TAG, "RTC synced from system time: %04d-%02d-%02d %02d:%02d:%02d UTC (%s)",
              utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour,
              utc.tm_min, utc.tm_sec, ok ? "ok" : "i2c fail");
@@ -5185,6 +5379,7 @@ static void ui_frame_task(void *arg)
         ui_combo_poll();
         ui_boot_poll();
         ui_update_time();
+        ui_rtc_monitor_tick();
         ui_lock_poll_request();
         ui_touch_poll();
         if (ui_screen == UI_SCREEN_LOCK) {
