@@ -81,7 +81,8 @@ def main():
     parser.add_argument("--contour", type=int, default=6)
     parser.add_argument("--ridge-thresh", type=float, default=0.12)
     parser.add_argument("--min-len", type=float, default=30.0)
-    parser.add_argument("--max-lines", type=int, default=24)
+    parser.add_argument("--max-lines", type=int, default=8)
+    parser.add_argument("--brim-y", type=float, default=280.0)
     parser.add_argument("--edge-margin", type=int, default=3)
     parser.add_argument("--seg-len", type=float, default=32.0)
     parser.add_argument("--gap-min", type=int, default=2)
@@ -128,6 +129,8 @@ def main():
         perimeter = float(cv2.arcLength(cnt, True))
         if perimeter < args.min_len:
             continue
+        if pts[:, 1].max() > args.brim_y:
+            continue
         near_edge = (
             pts[:, 0].min() < args.edge_margin
             or pts[:, 0].max() > cwid - 1 - args.edge_margin
@@ -142,16 +145,19 @@ def main():
         color = crop[yi, xi].mean(axis=0)
         depth = edt[yi, xi].mean()
         distinct = inner[yi, xi].mean()
+        width = float(pts[:, 0].max() - pts[:, 0].min())
         candidates.append({
             "xy": xy,
             "length": length,
+            "width": width,
             "color_rgb": color,
             "depth": float(depth),
             "inside": float(distinct),
             "edge": near_edge,
         })
 
-    candidates.sort(key=lambda c: (not c["edge"], c["length"]), reverse=True)
+    candidates.sort(key=lambda c: (not c["edge"], c["width"], c["length"]),
+                    reverse=True)
     candidates = candidates[:args.max_lines]
     if not candidates:
         raise SystemExit("no closed line contours found")
@@ -197,6 +203,8 @@ def main():
     speeds = np.array([l["speed"] for l in lines])
     print(f"lines={len(lines)} length={min(l['length'] for l in lines):.0f}"
           f"..{max(l['length'] for l in lines):.0f} "
+          f"width={min(c['width'] for c in candidates):.0f}"
+          f"..{max(c['width'] for c in candidates):.0f} "
           f"speed={speeds.min():.1f}..{speeds.max():.1f}px/s "
           f"gap={min(l['gap'] for l in lines)}..{max(l['gap'] for l in lines)}px "
           f"edge={sum(1 for c in candidates if c['edge'])}")
