@@ -5,7 +5,7 @@ import os
 
 import numpy as np
 from PIL import Image
-from scipy.ndimage import map_coordinates
+from scipy.ndimage import gaussian_filter, map_coordinates
 
 
 def smoothstep(edge0, edge1, x):
@@ -30,28 +30,32 @@ def edge_vignette(w, h, fade_x, fade_y):
     return (mx * my)[..., None]
 
 
-def render_frame(crop, out_w, out_h, cx, cy, phase, swirl, radial_amp):
-    ch, cw, _ = crop.shape
+def render_frame(base, detail, moving, out_w, out_h, cx, cy, phase, swirl,
+                 inner, outer):
+    ch, cw, _ = base.shape
     ys, xs = np.mgrid[0:ch, 0:cw].astype(np.float32)
     dx = xs - cx
     dy = ys - cy
     r = np.sqrt(dx * dx + dy * dy) + 1e-4
     theta = np.arctan2(dy, dx)
-    gain = smoothstep(70.0, 130.0, r)
+    gain = smoothstep(inner, outer, r)
     rn = np.clip(r / 300.0, 0.0, 2.0)
     dtheta = swirl * gain * (
-        0.11 * np.power(rn, 0.85) * (np.sin(phase - 3.0 * theta + 0.7) - np.sin(-3.0 * theta + 0.7))
-        + 0.055 * np.power(rn, 0.55) * (np.sin(2.0 * phase - 1.0 * theta + 2.1) - np.sin(-1.0 * theta + 2.1))
+        0.10 * np.power(rn, 0.80) * (
+            np.sin(phase - 3.0 * theta + 0.7)
+            - np.sin(-3.0 * theta + 0.7)
+        )
+        + 0.050 * np.power(rn, 0.55) * (
+            np.sin(2.0 * phase - 1.0 * theta + 2.1)
+            - np.sin(-1.0 * theta + 2.1)
+        )
     )
-    dr = radial_amp * gain * 0.018 * rn * (
-        np.sin(phase + 1.3) - math.sin(1.3)
-    )
-    rs = np.maximum(r * (1.0 + dr), 0.0)
     ts = theta - dtheta
-    xs_src = cx + rs * np.cos(ts)
-    ys_src = cy + rs * np.sin(ts)
-    warped = sample_bilinear(crop, xs_src, ys_src)
-    frame = np.clip(warped, 0.0, 255.0)
+    xs_src = cx + r * np.cos(ts)
+    ys_src = cy + r * np.sin(ts)
+    warped = sample_bilinear(detail, xs_src, ys_src)
+    frame = base + detail * (1.0 - moving[..., None]) + warped * moving[..., None]
+    frame = np.clip(frame, 0.0, 255.0)
     img = Image.fromarray(frame.astype(np.uint8), "RGB").resize(
         (out_w, out_h), Image.LANCZOS
     )
@@ -73,7 +77,11 @@ def main():
     parser.add_argument("--center-x", type=float, default=484.0)
     parser.add_argument("--center-y", type=float, default=220.0)
     parser.add_argument("--swirl", type=float, default=1.0)
-    parser.add_argument("--radial", type=float, default=1.0)
+    parser.add_argument("--base-sigma", type=float, default=7.0)
+    parser.add_argument("--move-low", type=float, default=10.0)
+    parser.add_argument("--move-high", type=float, default=40.0)
+    parser.add_argument("--inner", type=float, default=70.0)
+    parser.add_argument("--outer", type=float, default=130.0)
     parser.add_argument("--preview", default="build/anim/preview.gif")
     args = parser.parse_args()
 
@@ -87,19 +95,27 @@ def main():
     cx = args.center_x - x0
     cy = args.center_y
 
+    base = gaussian_filter(crop, sigma=(args.base_sigma, args.base_sigma, 0.0))
+    detail = crop - base
+    lum = crop.max(axis=2)
+    moving = smoothstep(args.move_low, args.move_high, lum)
+
     period = float(args.frames)
     preview_frames = []
     for i in range(args.frames):
         t = period * i / args.frames
         phase = 2.0 * math.pi * t / period
         if i == 0:
-            img = render_frame(crop, args.width, args.height, cx, cy, 0.0, args.swirl, args.radial)
+            img = render_frame(base, detail, moving, args.width, args.height,
+                               cx, cy, 0.0, args.swirl, args.inner, args.outer)
         else:
             sub = []
             for k in range(2):
                 tt = t + k * (period / args.frames) * 0.5
                 ph = 2.0 * math.pi * tt / period
-                sub.append(np.asarray(render_frame(crop, args.width, args.height, cx, cy, ph, args.swirl, args.radial)).astype(np.float32))
+                sub.append(np.asarray(render_frame(
+                    base, detail, moving, args.width, args.height,
+                    cx, cy, ph, args.swirl, args.inner, args.outer)).astype(np.float32))
             img = Image.fromarray(np.clip(np.mean(sub, axis=0), 0, 255).astype(np.uint8), "RGB")
         img.save(os.path.join(args.out, f"frame_{i:03d}.png"))
         preview_frames.append(img)
