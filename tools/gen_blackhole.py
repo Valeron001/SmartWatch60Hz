@@ -3,9 +3,11 @@ import argparse
 import math
 import os
 
+import cv2
 import numpy as np
 from PIL import Image
-from scipy.ndimage import binary_erosion, gaussian_filter
+from scipy.ndimage import binary_erosion, distance_transform_edt, gaussian_filter
+from skimage.morphology import skeletonize
 
 
 def smoothstep(edge0, edge1, x):
@@ -21,26 +23,99 @@ def edge_vignette(w, h, fade_x, fade_y):
     return (mx * my)[..., None]
 
 
-def render_frame(static_img, lines, boost, out_w, out_h, cx, cy, phase,
-                 dash_count, dash_duty, radial_phase):
-    ch, cw, _ = static_img.shape
-    ys, xs = np.mgrid[0:ch, 0:cw].astype(np.float32)
-    dx = xs - cx
-    dy = ys - cy
-    r = np.sqrt(dx * dx + dy * dy) + 1e-4
-    theta = np.arctan2(dy, dx)
-    u = ((theta - phase + radial_phase * r) * dash_count / (2.0 * math.pi)) % 1.0
-    edge = 0.08
-    dash = smoothstep(0.0, edge, u) * (1.0 - smoothstep(dash_duty, dash_duty + edge, u))
-    frame = static_img + lines * boost * dash[..., None]
-    frame = np.clip(frame, 0.0, 255.0)
-    img = Image.fromarray(frame.astype(np.uint8), "RGB").resize(
-        (out_w, out_h), Image.LANCZOS
-    )
-    arr = np.asarray(img).astype(np.float32)
-    arr *= edge_vignette(out_w, out_h, 0.10, 0.075)
-    arr[arr < 1.5] = 0.0
-    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
+def skeleton_paths(skel):
+    ys, xs = np.where(skel)
+    nodes = set(zip(ys.tolist(), xs.tolist()))
+    if not nodes:
+        return []
+
+    def neigh(p):
+        y, x = p
+        out = []
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                q = (y + dy, x + dx)
+                if q in nodes:
+                    out.append(q)
+        return out
+
+    deg = {p: len(neigh(p)) for p in nodes}
+    special = [p for p in nodes if deg[p] != 2]
+    visited = set()
+    paths = []
+
+    def walk(a, b):
+        path = [a, b]
+        prev, cur = a, b
+        while deg[cur] == 2:
+            nxt = [q for q in neigh(cur) if q != prev]
+            if not nxt:
+                break
+            prev, cur = cur, nxt[0]
+            path.append(cur)
+        return path
+
+    def add(path):
+        for i in range(len(path) - 1):
+            visited.add(tuple(sorted((path[i], path[i + 1]))))
+        paths.append(path)
+
+    for a in special:
+        for b in neigh(a):
+            if tuple(sorted((a, b))) in visited:
+                continue
+            add(walk(a, b))
+    for a in nodes:
+        if a in special:
+            continue
+        for b in neigh(a):
+            if tuple(sorted((a, b))) in visited:
+                continue
+            add(walk(a, b))
+    return paths
+
+
+def resample_path(arr):
+    d = np.sqrt(((np.diff(arr, axis=0)) ** 2).sum(axis=1))
+    cum = np.concatenate([[0.0], np.cumsum(d)])
+    length = float(cum[-1])
+    if length <= 0.5:
+        return None, 0.0
+    s = np.arange(0.0, length, 1.0)
+    x = np.interp(s, cum, arr[:, 1])
+    y = np.interp(s, cum, arr[:, 0])
+    return np.stack([x, y], axis=1), length
+
+
+def render_frame(static_bgr, lines, t, glow_blur):
+    frame = static_bgr.copy()
+    glow = np.zeros_like(frame)
+    for ln in lines:
+        xy = ln["xy"]
+        length = ln["length"]
+        period = ln["period"]
+        seg_len = ln["seg_len"]
+        phase = (ln["offset"] + ln["speed"] * t) % period
+        s = phase
+        while s < length:
+            a = int(max(0.0, s))
+            b = int(min(length, s + seg_len))
+            if b - a >= 2:
+                pts = xy[a:b].reshape(-1, 1, 2).astype(np.int32)
+                cv2.polylines(frame, [pts], False, ln["color"], 1, cv2.LINE_AA)
+                cv2.polylines(glow, [pts], False, ln["glow"], 3, cv2.LINE_AA)
+            if s + seg_len > length:
+                rem = int(s + seg_len - length)
+                if rem >= 2:
+                    pts = xy[0:min(rem, int(length))].reshape(-1, 1, 2).astype(np.int32)
+                    if len(pts) >= 2:
+                        cv2.polylines(frame, [pts], False, ln["color"], 1, cv2.LINE_AA)
+                        cv2.polylines(glow, [pts], False, ln["glow"], 3, cv2.LINE_AA)
+            s += period
+    glow = cv2.GaussianBlur(glow, (0, 0), glow_blur)
+    return cv2.add(frame, glow)
 
 
 def main():
@@ -55,12 +130,16 @@ def main():
     parser.add_argument("--center-x", type=float, default=484.0)
     parser.add_argument("--center-y", type=float, default=220.0)
     parser.add_argument("--base-sigma", type=float, default=7.0)
-    parser.add_argument("--faint", type=float, default=0.12)
+    parser.add_argument("--faint", type=float, default=0.22)
     parser.add_argument("--contour", type=int, default=6)
-    parser.add_argument("--dash-count", type=int, default=32)
-    parser.add_argument("--dash-duty", type=float, default=0.24)
-    parser.add_argument("--turns", type=float, default=0.5)
-    parser.add_argument("--radial-phase", type=float, default=0.004)
+    parser.add_argument("--line-thresh", type=float, default=0.04)
+    parser.add_argument("--min-len", type=float, default=25.0)
+    parser.add_argument("--max-lines", type=int, default=48)
+    parser.add_argument("--vmin", type=float, default=56.0)
+    parser.add_argument("--vmax", type=float, default=112.0)
+    parser.add_argument("--dash-duty", type=float, default=0.30)
+    parser.add_argument("--glow-blur", type=float, default=0.9)
+    parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--preview", default="build/anim/preview.gif")
     args = parser.parse_args()
 
@@ -75,37 +154,111 @@ def main():
     cy = args.center_y
 
     base = gaussian_filter(crop, sigma=(args.base_sigma, args.base_sigma, 0.0))
-    lines = np.maximum(crop - base, 0.0)
+    lines_layer = np.maximum(crop - base, 0.0)
     object_mask = base.max(axis=2) > 5.0
     inner = binary_erosion(object_mask, iterations=max(0, args.contour))
-    inner = inner.astype(np.float32)
-    moving_lines = lines * inner[..., None]
+    moving_lines = lines_layer * inner[..., None]
     static_img = crop - moving_lines * (1.0 - args.faint)
-    boost = 1.0 - args.faint
-    print(f"line pixels={int((lines.max(axis=2) > 0).sum())} inner={int(inner.sum())}")
+    static_bgr = cv2.cvtColor(np.clip(static_img, 0, 255).astype(np.uint8),
+                              cv2.COLOR_RGB2BGR)
+    edt = distance_transform_edt(object_mask)
 
-    cells = max(1, int(round(args.turns * args.dash_count)))
-    turns = cells / float(args.dash_count)
+    lum = (0.2126 * crop[:, :, 0] + 0.7152 * crop[:, :, 1] + 0.0722 * crop[:, :, 2]) / 255.0
+    hp = lum - gaussian_filter(lum, 3.0)
+    skel = skeletonize(hp > args.line_thresh)
+
+    raw_paths = skeleton_paths(skel)
+    candidates = []
+    for path in raw_paths:
+        arr = np.array(path, dtype=np.float64)
+        if arr.shape[0] < 5:
+            continue
+        inside = inner[arr[:, 0].astype(np.int32), arr[:, 1].astype(np.int32)].mean()
+        if inside < 0.85:
+            continue
+        seg = np.diff(arr, axis=0)
+        mid_y = (arr[1:, 0] + arr[:-1, 0]) * 0.5 - cy
+        mid_x = (arr[1:, 1] + arr[:-1, 1]) * 0.5 - cx
+        dot = np.sum(seg[:, 1] * (-mid_y) + seg[:, 0] * mid_x)
+        if dot < 0:
+            arr = arr[::-1]
+        xy, length = resample_path(arr)
+        if xy is None or length < args.min_len:
+            continue
+        cols = crop[arr[:, 0].astype(np.int32), arr[:, 1].astype(np.int32)]
+        color = cols.mean(axis=0)
+        depth = edt[arr[:, 0].astype(np.int32), arr[:, 1].astype(np.int32)].mean()
+        candidates.append({
+            "xy": xy,
+            "length": length,
+            "color_rgb": color,
+            "depth": depth,
+        })
+
+    candidates.sort(key=lambda c: c["length"], reverse=True)
+    candidates = candidates[:args.max_lines]
+    if not candidates:
+        raise SystemExit("no line trajectories found")
+
+    depths = np.array([c["depth"] for c in candidates])
+    dmin, dmax = float(depths.min()), float(depths.max())
+    rng = np.random.default_rng(args.seed)
+    T = args.frames / float(args.fps)
+    vmax = min(args.vmax, 2.0 * args.vmin)
+    lines = []
+    for idx, c in enumerate(candidates):
+        norm = 0.5 if dmax - dmin < 1e-6 else (c["depth"] - dmin) / (dmax - dmin)
+        speed = args.vmin + (vmax - args.vmin) * (1.0 - norm)
+        desired = speed * T
+        max_period = max(8.0, c["length"] * 0.6)
+        period = min(desired, max_period)
+        k = max(1, int(round(desired / period)))
+        period = desired / k
+        if period < 6.0:
+            k = max(1, int(desired / 6.0))
+            period = desired / k
+        seg_len = max(5.0, args.dash_duty * period)
+        rgb = np.clip(c["color_rgb"] * 1.20, 0, 255).astype(np.uint8)
+        bgr = (int(rgb[2]), int(rgb[1]), int(rgb[0]))
+        glow = (int(bgr[0] * 0.35), int(bgr[1] * 0.35), int(bgr[2] * 0.35))
+        faint = (int(bgr[0] * 0.30), int(bgr[1] * 0.30), int(bgr[2] * 0.30))
+        pts = c["xy"].reshape(-1, 1, 2).astype(np.int32)
+        cv2.polylines(static_bgr, [pts], False, faint, 1, cv2.LINE_AA)
+        lines.append({
+            "xy": c["xy"],
+            "length": c["length"],
+            "speed": speed,
+            "period": period,
+            "seg_len": seg_len,
+            "offset": float(rng.uniform(0.0, period)),
+            "color": bgr,
+            "glow": glow,
+            "idx": idx,
+        })
+
+    speeds = np.array([l["speed"] for l in lines])
+    print(f"lines={len(lines)} length={min(l['length'] for l in lines):.0f}"
+          f"..{max(l['length'] for l in lines):.0f} "
+          f"speed={speeds.min():.1f}..{speeds.max():.1f}px/s")
 
     period = float(args.frames)
     preview_frames = []
     for i in range(args.frames):
-        t = period * i / args.frames
-        phase = 2.0 * math.pi * turns * t / period
+        t = T * i / args.frames
         if i == 0:
-            img = render_frame(static_img, moving_lines, boost, args.width, args.height,
-                               cx, cy, 0.0, args.dash_count, args.dash_duty,
-                               args.radial_phase)
+            frame = render_frame(static_bgr, lines, 0.0, args.glow_blur)
         else:
             sub = []
             for k in range(2):
-                tt = t + k * (period / args.frames) * 0.5
-                ph = 2.0 * math.pi * turns * tt / period
-                sub.append(np.asarray(render_frame(
-                    static_img, moving_lines, boost, args.width, args.height,
-                    cx, cy, ph, args.dash_count, args.dash_duty,
-                    args.radial_phase)).astype(np.float32))
-            img = Image.fromarray(np.clip(np.mean(sub, axis=0), 0, 255).astype(np.uint8), "RGB")
+                tt = t + k * (T / args.frames) * 0.5
+                sub.append(render_frame(static_bgr, lines, tt, args.glow_blur).astype(np.float32))
+            frame = np.clip(np.mean(sub, axis=0), 0, 255).astype(np.uint8)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        img = Image.fromarray(rgb, "RGB").resize((args.width, args.height), Image.LANCZOS)
+        arr = np.asarray(img).astype(np.float32)
+        arr *= edge_vignette(args.width, args.height, 0.10, 0.075)
+        arr[arr < 1.5] = 0.0
+        img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
         img.save(os.path.join(args.out, f"frame_{i:03d}.png"))
         preview_frames.append(img)
 
@@ -123,7 +276,6 @@ def main():
         os.path.join(os.path.dirname(args.preview), "preview_first_small.png")
     )
     print(f"frames={args.frames} size={args.width}x{args.height} out={args.out}")
-    print(f"dash_count={args.dash_count} cells={cells} turns={turns:.4f}")
     print(f"preview={args.preview}")
 
 
