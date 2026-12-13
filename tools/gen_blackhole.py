@@ -5,21 +5,12 @@ import os
 
 import numpy as np
 from PIL import Image
-from scipy.ndimage import gaussian_filter, map_coordinates
+from scipy.ndimage import binary_erosion, gaussian_filter
 
 
 def smoothstep(edge0, edge1, x):
     t = np.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
-
-
-def sample_bilinear(img, xs, ys):
-    out = np.empty(xs.shape + (3,), dtype=np.float32)
-    for c in range(3):
-        out[..., c] = map_coordinates(
-            img[..., c], [ys, xs], order=1, mode="nearest"
-        )
-    return out
 
 
 def edge_vignette(w, h, fade_x, fade_y):
@@ -30,31 +21,18 @@ def edge_vignette(w, h, fade_x, fade_y):
     return (mx * my)[..., None]
 
 
-def render_frame(base, detail, moving, out_w, out_h, cx, cy, phase, swirl,
-                 inner, outer):
-    ch, cw, _ = base.shape
+def render_frame(static_img, lines, boost, out_w, out_h, cx, cy, phase,
+                 dash_count, dash_duty, radial_phase):
+    ch, cw, _ = static_img.shape
     ys, xs = np.mgrid[0:ch, 0:cw].astype(np.float32)
     dx = xs - cx
     dy = ys - cy
     r = np.sqrt(dx * dx + dy * dy) + 1e-4
     theta = np.arctan2(dy, dx)
-    gain = smoothstep(inner, outer, r)
-    rn = np.clip(r / 300.0, 0.0, 2.0)
-    dtheta = swirl * gain * (
-        0.10 * np.power(rn, 0.80) * (
-            np.sin(phase - 3.0 * theta + 0.7)
-            - np.sin(-3.0 * theta + 0.7)
-        )
-        + 0.050 * np.power(rn, 0.55) * (
-            np.sin(2.0 * phase - 1.0 * theta + 2.1)
-            - np.sin(-1.0 * theta + 2.1)
-        )
-    )
-    ts = theta - dtheta
-    xs_src = cx + r * np.cos(ts)
-    ys_src = cy + r * np.sin(ts)
-    warped = sample_bilinear(detail, xs_src, ys_src)
-    frame = base + detail * (1.0 - moving[..., None]) + warped * moving[..., None]
+    u = ((theta - phase + radial_phase * r) * dash_count / (2.0 * math.pi)) % 1.0
+    edge = 0.08
+    dash = smoothstep(0.0, edge, u) * (1.0 - smoothstep(dash_duty, dash_duty + edge, u))
+    frame = static_img + lines * boost * dash[..., None]
     frame = np.clip(frame, 0.0, 255.0)
     img = Image.fromarray(frame.astype(np.uint8), "RGB").resize(
         (out_w, out_h), Image.LANCZOS
@@ -76,12 +54,13 @@ def main():
     parser.add_argument("--crop-width", type=int, default=621)
     parser.add_argument("--center-x", type=float, default=484.0)
     parser.add_argument("--center-y", type=float, default=220.0)
-    parser.add_argument("--swirl", type=float, default=1.0)
     parser.add_argument("--base-sigma", type=float, default=7.0)
-    parser.add_argument("--move-low", type=float, default=10.0)
-    parser.add_argument("--move-high", type=float, default=40.0)
-    parser.add_argument("--inner", type=float, default=70.0)
-    parser.add_argument("--outer", type=float, default=130.0)
+    parser.add_argument("--faint", type=float, default=0.12)
+    parser.add_argument("--contour", type=int, default=6)
+    parser.add_argument("--dash-count", type=int, default=32)
+    parser.add_argument("--dash-duty", type=float, default=0.24)
+    parser.add_argument("--turns", type=float, default=0.5)
+    parser.add_argument("--radial-phase", type=float, default=0.004)
     parser.add_argument("--preview", default="build/anim/preview.gif")
     args = parser.parse_args()
 
@@ -96,26 +75,36 @@ def main():
     cy = args.center_y
 
     base = gaussian_filter(crop, sigma=(args.base_sigma, args.base_sigma, 0.0))
-    detail = crop - base
-    lum = crop.max(axis=2)
-    moving = smoothstep(args.move_low, args.move_high, lum)
+    lines = np.maximum(crop - base, 0.0)
+    object_mask = base.max(axis=2) > 5.0
+    inner = binary_erosion(object_mask, iterations=max(0, args.contour))
+    inner = inner.astype(np.float32)
+    moving_lines = lines * inner[..., None]
+    static_img = crop - moving_lines * (1.0 - args.faint)
+    boost = 1.0 - args.faint
+    print(f"line pixels={int((lines.max(axis=2) > 0).sum())} inner={int(inner.sum())}")
+
+    cells = max(1, int(round(args.turns * args.dash_count)))
+    turns = cells / float(args.dash_count)
 
     period = float(args.frames)
     preview_frames = []
     for i in range(args.frames):
         t = period * i / args.frames
-        phase = 2.0 * math.pi * t / period
+        phase = 2.0 * math.pi * turns * t / period
         if i == 0:
-            img = render_frame(base, detail, moving, args.width, args.height,
-                               cx, cy, 0.0, args.swirl, args.inner, args.outer)
+            img = render_frame(static_img, moving_lines, boost, args.width, args.height,
+                               cx, cy, 0.0, args.dash_count, args.dash_duty,
+                               args.radial_phase)
         else:
             sub = []
             for k in range(2):
                 tt = t + k * (period / args.frames) * 0.5
-                ph = 2.0 * math.pi * tt / period
+                ph = 2.0 * math.pi * turns * tt / period
                 sub.append(np.asarray(render_frame(
-                    base, detail, moving, args.width, args.height,
-                    cx, cy, ph, args.swirl, args.inner, args.outer)).astype(np.float32))
+                    static_img, moving_lines, boost, args.width, args.height,
+                    cx, cy, ph, args.dash_count, args.dash_duty,
+                    args.radial_phase)).astype(np.float32))
             img = Image.fromarray(np.clip(np.mean(sub, axis=0), 0, 255).astype(np.uint8), "RGB")
         img.save(os.path.join(args.out, f"frame_{i:03d}.png"))
         preview_frames.append(img)
@@ -134,6 +123,7 @@ def main():
         os.path.join(os.path.dirname(args.preview), "preview_first_small.png")
     )
     print(f"frames={args.frames} size={args.width}x{args.height} out={args.out}")
+    print(f"dash_count={args.dash_count} cells={cells} turns={turns:.4f}")
     print(f"preview={args.preview}")
 
 
