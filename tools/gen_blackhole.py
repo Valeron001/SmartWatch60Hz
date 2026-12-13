@@ -22,16 +22,28 @@ def edge_vignette(w, h, fade_x, fade_y):
     return (mx * my)[..., None]
 
 
-def hat_path(cx, cy, rx, ry, brim_top, brim_bot, x_left, x_right):
+def _bezier(p0, p1, p2, n):
+    out = []
+    for i in range(n):
+        t = i / float(n - 1)
+        x = (1.0 - t) ** 2 * p0[0] + 2.0 * (1.0 - t) * t * p1[0] + t * t * p2[0]
+        y = (1.0 - t) ** 2 * p0[1] + 2.0 * (1.0 - t) * t * p1[1] + t * t * p2[1]
+        out.append((x, y))
+    return out
+
+
+def hat_path(cx, cy, rx, ry, brim_top, brim_bot, x_left, x_right, join):
+    join_l = cx - rx - join
+    join_r = cx + rx + join
     pts = []
-    for x in np.linspace(x_left, cx - rx, 90):
+    for x in np.linspace(x_left, join_l, 90):
         pts.append((x, brim_top))
-    pts.append((cx - rx, cy))
+    pts += _bezier((join_l, brim_top), (cx - rx, brim_top), (cx - rx, cy), 40)[1:]
     theta = np.linspace(math.pi, 2.0 * math.pi, 361)[1:]
     for a in theta:
         pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
-    pts.append((cx + rx, brim_top))
-    for x in np.linspace(cx + rx, x_right, 90)[1:]:
+    pts += _bezier((cx + rx, cy), (cx + rx, brim_top), (join_r, brim_top), 40)[1:]
+    for x in np.linspace(join_r, x_right, 90)[1:]:
         pts.append((x, brim_top))
     pts.append((x_right, brim_bot))
     for x in np.linspace(x_right, x_left, 200)[1:]:
@@ -59,10 +71,11 @@ def main():
     parser.add_argument("--center-x", type=float, default=484.0)
     parser.add_argument("--center-y", type=float, default=220.0)
     parser.add_argument("--base-sigma", type=float, default=7.0)
-    parser.add_argument("--dome-rx", type=float, default=185.0)
-    parser.add_argument("--dome-ry", type=float, default=165.0)
-    parser.add_argument("--brim-top", type=float, default=3.0)
+    parser.add_argument("--dome-rx", type=float, default=125.0)
+    parser.add_argument("--dome-ry", type=float, default=118.0)
+    parser.add_argument("--brim-top", type=float, default=4.0)
     parser.add_argument("--brim-bot", type=float, default=36.0)
+    parser.add_argument("--branch-join", type=float, default=16.0)
     parser.add_argument("--x-left", type=float, default=15.0)
     parser.add_argument("--x-right", type=float, default=606.0)
     parser.add_argument("--wave-count", type=int, default=3)
@@ -89,7 +102,7 @@ def main():
 
     xy, length = hat_path(cx, cy, args.dome_rx, args.dome_ry,
                           cy + args.brim_top, cy + args.brim_bot,
-                          args.x_left, args.x_right)
+                          args.x_left, args.x_right, args.branch_join)
     print(f"hat loop length={length:.0f}px")
 
     blue = np.array([255, 140, 40], dtype=np.float32)
