@@ -134,10 +134,12 @@ def main():
     parser.add_argument("--contour", type=int, default=6)
     parser.add_argument("--line-thresh", type=float, default=0.04)
     parser.add_argument("--min-len", type=float, default=25.0)
-    parser.add_argument("--max-lines", type=int, default=48)
+    parser.add_argument("--max-lines", type=int, default=64)
     parser.add_argument("--vmin", type=float, default=56.0)
     parser.add_argument("--vmax", type=float, default=112.0)
-    parser.add_argument("--dash-duty", type=float, default=0.30)
+    parser.add_argument("--seg-len", type=float, default=6.0)
+    parser.add_argument("--gap-min", type=int, default=1)
+    parser.add_argument("--gap-max", type=int, default=3)
     parser.add_argument("--glow-blur", type=float, default=0.9)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--preview", default="build/anim/preview.gif")
@@ -188,17 +190,28 @@ def main():
         cols = crop[arr[:, 0].astype(np.int32), arr[:, 1].astype(np.int32)]
         color = cols.mean(axis=0)
         depth = edt[arr[:, 0].astype(np.int32), arr[:, 1].astype(np.int32)].mean()
+        radius = np.sqrt((arr[:, 1] - cx) ** 2 + (arr[:, 0] - cy) ** 2).mean()
         candidates.append({
             "xy": xy,
             "length": length,
             "color_rgb": color,
             "depth": depth,
+            "radius": float(radius),
         })
 
     candidates.sort(key=lambda c: c["length"], reverse=True)
-    candidates = candidates[:args.max_lines]
+    candidates = candidates[:args.max_lines + 1]
+    removed = None
+    if len(candidates) > args.max_lines:
+        rmin_idx = int(np.argmin([c["radius"] for c in candidates]))
+        removed = candidates.pop(rmin_idx)
+        print(f"removed min-radius line radius={removed['radius']:.1f}px "
+              f"length={removed['length']:.0f}px")
     if not candidates:
         raise SystemExit("no line trajectories found")
+    if removed is not None:
+        pts = removed["xy"].reshape(-1, 1, 2).astype(np.int32)
+        cv2.polylines(static_bgr, [pts], False, (0, 0, 0), 5, cv2.LINE_AA)
 
     depths = np.array([c["depth"] for c in candidates])
     dmin, dmax = float(depths.min()), float(depths.max())
@@ -208,16 +221,12 @@ def main():
     lines = []
     for idx, c in enumerate(candidates):
         norm = 0.5 if dmax - dmin < 1e-6 else (c["depth"] - dmin) / (dmax - dmin)
-        speed = args.vmin + (vmax - args.vmin) * (1.0 - norm)
-        desired = speed * T
-        max_period = max(8.0, c["length"] * 0.6)
-        period = min(desired, max_period)
-        k = max(1, int(round(desired / period)))
-        period = desired / k
-        if period < 6.0:
-            k = max(1, int(desired / 6.0))
-            period = desired / k
-        seg_len = max(5.0, args.dash_duty * period)
+        desired_speed = args.vmin + (vmax - args.vmin) * (1.0 - norm)
+        gap = int(rng.integers(args.gap_min, args.gap_max + 1))
+        period = args.seg_len + gap
+        k = max(1, int(round(desired_speed * T / period)))
+        speed = k * period / T
+        seg_len = args.seg_len
         rgb = np.clip(c["color_rgb"] * 1.20, 0, 255).astype(np.uint8)
         bgr = (int(rgb[2]), int(rgb[1]), int(rgb[0]))
         glow = (int(bgr[0] * 0.35), int(bgr[1] * 0.35), int(bgr[2] * 0.35))
@@ -230,16 +239,24 @@ def main():
             "speed": speed,
             "period": period,
             "seg_len": seg_len,
+            "k": k,
+            "gap": gap,
             "offset": float(rng.uniform(0.0, period)),
             "color": bgr,
             "glow": glow,
             "idx": idx,
         })
 
+    slowest = min(l["speed"] for l in lines)
+    for l in lines:
+        while l["k"] > 1 and l["speed"] > 2.0 * slowest:
+            l["k"] -= 1
+            l["speed"] = l["k"] * l["period"] / T
     speeds = np.array([l["speed"] for l in lines])
     print(f"lines={len(lines)} length={min(l['length'] for l in lines):.0f}"
           f"..{max(l['length'] for l in lines):.0f} "
-          f"speed={speeds.min():.1f}..{speeds.max():.1f}px/s")
+          f"speed={speeds.min():.1f}..{speeds.max():.1f}px/s "
+          f"gap={min(l['gap'] for l in lines)}..{max(l['gap'] for l in lines)}px")
 
     period = float(args.frames)
     preview_frames = []
