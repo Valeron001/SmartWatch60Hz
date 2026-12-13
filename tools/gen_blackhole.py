@@ -81,7 +81,7 @@ def main():
     parser.add_argument("--contour", type=int, default=6)
     parser.add_argument("--ridge-thresh", type=float, default=0.12)
     parser.add_argument("--min-len", type=float, default=30.0)
-    parser.add_argument("--max-lines", type=int, default=64)
+    parser.add_argument("--max-lines", type=int, default=24)
     parser.add_argument("--edge-margin", type=int, default=3)
     parser.add_argument("--seg-len", type=float, default=32.0)
     parser.add_argument("--gap-min", type=int, default=2)
