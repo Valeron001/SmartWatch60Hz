@@ -520,3 +520,28 @@ Wi-Fi OTA:
 - удаление последнего символа и возврат placeholder;
 - переключение раскладки/списка без изменения координат;
 - проверить, что за правой границей поля и строки нет остатков глифов.
+
+## 11. Black Hole на классическом циферблате
+
+- Чёрная дыра рисуется **вместо Galaxy** на CLASSIC face; Galaxy-код сохранён.
+- Переключатель: `UI_WATCH_BG` в `components/uni_ui/uni_ui.cpp`:
+  `UI_WATCH_BG_BLACKHOLE` (по умолчанию) или `UI_WATCH_BG_GALAXY`.
+- Ассет: `410×330`, indexed8, 34 кадра, 30 fps, `format 2`
+  (индексы + палитра 256×RGB565 LE), заголовок 4 КБ, magic `0x41484255`.
+- Ассет лежит в **хвосте app-раздела**, `ASSET_OFFSET = 0x340000`;
+  `partitions.csv` не меняется. Прошивка читает его через
+  `esp_partition_mmap(esp_ota_get_running_partition(), ...)`.
+- Сборка: `idf.py build` → `python tools\append_anim.py` →
+  `idf.py -p COM14 flash`; либо `tools/flash_anim.ps1`.
+  `append_anim.py` дополняет `build/smartwatch_60hz.bin` до offset и добавляет
+  `build/anim/blackhole.bin`. OTA-образ должен быть этим же дополненным `.bin`,
+  иначе BH-фон откатится на Galaxy.
+- Генерация: `python tools\gen_blackhole.py` (из `images/blackHole1.png`) →
+  `python tools\convert_anim.py --format indexed8`.
+- Координаты: изображение `(0, 0, 410, 330)`, neon-часы `y = 330`, дата
+  `y = 450`, батарея `y = 498`; статус-бар сверху. Отдельных hit-зон нет.
+- Redraw: item-diff по указателю кадра, damage только `410×330`, 30 fps;
+  полный redraw не нужен. В AOD анимация замирает.
+- Проверка: лог `blackhole: 410x330, 34 frames...`, `59.9 fps`, `missed 0`,
+  `full 0`, `max ≤ 16.5 мс`; при отсутствии/битом ассете — Galaxy fallback.
+- Подробности: `docs/BLACK_HOLE.md`, раздел 0.

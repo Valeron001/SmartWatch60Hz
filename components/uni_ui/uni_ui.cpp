@@ -44,6 +44,8 @@ extern "C" const uint8_t settings_icon_bin_start[] asm("_binary_settings_icon_bi
 #include "esp_log.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
@@ -62,6 +64,41 @@ static const char *UNI_UI_TAG = "UNI_UI";
 #define UI_SEND_ROWS UNI_DISPLAY_RAW_BAND_ROWS
 #define UI_BAND UNI_DISPLAY_RAW_BAND_ROWS
 #define UI_NBANDS ((UI_H + UI_BAND - 1) / UI_BAND)
+
+#define UI_WATCH_BG_GALAXY 0
+#define UI_WATCH_BG_BLACKHOLE 1
+#ifndef UI_WATCH_BG
+#define UI_WATCH_BG UI_WATCH_BG_BLACKHOLE
+#endif
+
+#define UI_BH_WIDTH 410
+#define UI_BH_HEIGHT 330
+#define UI_BH_FPS 30
+#define UI_BH_OFFSET 0x340000u
+#define UI_BH_MAX 0x4B0000u
+#define UI_BH_HEADER_SIZE 4096u
+#define UI_BH_MAGIC 0x41484255u
+#define UI_BH_PALETTE_BYTES 512u
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t format;
+    uint16_t width;
+    uint16_t height;
+    uint16_t frames;
+    uint16_t fps;
+    uint32_t frame_bytes;
+    uint32_t crc32;
+    uint32_t reserved[10];
+} ui_bh_header_t;
+
+static const uint8_t *ui_bh_data;
+static esp_partition_mmap_handle_t ui_bh_mmap_handle;
+static uint16_t ui_bh_frame_count;
+static uint32_t ui_bh_frame_bytes;
+static bool ui_bh_tried;
+static bool ui_bh_ready;
 
 /* Inactivity policy */
 static constexpr uint32_t UI_WATCH_DIM_MS = 10 * 1000;
@@ -652,6 +689,20 @@ static void ui_draw_image(ui_canvas_t *c, int x, int y, int w, int h,
                 }
                 p += 2;
                 dst++;
+            }
+        }
+    } else if (format == 2) {
+        const uint8_t *pal = data + (size_t)w * h;
+        for (int row = y0 - y; row <= y1 - y; row++) {
+            const uint8_t *p = data + (size_t)row * stride + col0;
+            uint16_t *dst = c->buf + (size_t)(y + row - c->y0) * c->stride +
+                            (x0 - c->buf_x0);
+            for (int col = col0; col <= col1; col++) {
+                const uint8_t idx = *p++;
+                const uint16_t rgb =
+                    (uint16_t)(pal[(size_t)idx * 2] |
+                               ((uint16_t)pal[(size_t)idx * 2 + 1] << 8));
+                *dst++ = __builtin_bswap16(rgb);
             }
         }
     } else {
@@ -4757,6 +4808,56 @@ static int ui_battery_anim_pct(int pct)
     return pct + (int)((float)(100 - pct) * phase + 0.5f);
 }
 
+static bool ui_bh_ensure(void)
+{
+    if (ui_bh_tried) {
+        return ui_bh_ready;
+    }
+    ui_bh_tried = true;
+
+    const esp_partition_t *part = esp_ota_get_running_partition();
+    if (!part) {
+        ESP_LOGW(UNI_UI_TAG, "blackhole: no running partition");
+        return false;
+    }
+    const void *ptr = nullptr;
+    esp_err_t err = esp_partition_mmap(part, UI_BH_OFFSET, UI_BH_MAX,
+                                       ESP_PARTITION_MMAP_DATA, &ptr,
+                                       &ui_bh_mmap_handle);
+    if (err != ESP_OK || !ptr) {
+        ESP_LOGW(UNI_UI_TAG, "blackhole: mmap failed %d", (int)err);
+        return false;
+    }
+
+    const ui_bh_header_t *h = (const ui_bh_header_t *)ptr;
+    const uint32_t need = (uint32_t)UI_BH_WIDTH * UI_BH_HEIGHT;
+    if (h->magic != UI_BH_MAGIC || h->version != 1 || h->format != 2 ||
+        h->width != UI_BH_WIDTH || h->height != UI_BH_HEIGHT ||
+        h->frames == 0 || h->frames > 128 ||
+        h->frame_bytes < need + UI_BH_PALETTE_BYTES ||
+        (uint64_t)UI_BH_HEADER_SIZE +
+                (uint64_t)h->frames * h->frame_bytes >
+            UI_BH_MAX) {
+        ESP_LOGW(UNI_UI_TAG, "blackhole: bad asset magic=%08lx v=%u f=%u %ux%u",
+                 (unsigned long)h->magic, h->version, h->format, h->width,
+                 h->height);
+        return false;
+    }
+
+    ui_bh_data = (const uint8_t *)ptr + UI_BH_HEADER_SIZE;
+    ui_bh_frame_count = h->frames;
+    ui_bh_frame_bytes = h->frame_bytes;
+    ui_bh_ready = true;
+    ESP_LOGI(UNI_UI_TAG, "blackhole: %ux%u, %u frames, %lu bytes/frame",
+             h->width, h->height, h->frames, (unsigned long)h->frame_bytes);
+    return true;
+}
+
+static inline const uint8_t *ui_bh_frame(uint32_t index)
+{
+    return ui_bh_data + (size_t)index * ui_bh_frame_bytes;
+}
+
 static void ui_watch_layout(void)
 {
     if (ui_watch_face == UI_WATCH_FACE_DIGITS) {
@@ -4766,9 +4867,23 @@ static void ui_watch_layout(void)
     ui_watch_item_count = 0;
     unitem_rect(ui_watch_items, &ui_watch_item_count, 0, 0, UI_W, UI_H, UI_COL_BG);
 
-    const uint32_t gtag = (ui_anim_us / UI_GALAXY_PERIOD_US) * UI_GALAXY_PERIOD_US;
-    unitem_galaxy(ui_watch_items, &ui_watch_item_count,
-                  0, 0, UI_W, UI_H, gtag);
+    bool bh_drawn = false;
+#if UI_WATCH_BG == UI_WATCH_BG_BLACKHOLE
+    if (ui_bh_ensure()) {
+        const uint32_t frame =
+            (ui_anim_us / (1000000u / UI_BH_FPS)) % ui_bh_frame_count;
+        unitem_image(ui_watch_items, &ui_watch_item_count, 0, 0,
+                     UI_BH_WIDTH, UI_BH_HEIGHT, ui_bh_frame(frame),
+                     UI_BH_WIDTH, 2);
+        bh_drawn = true;
+    }
+#endif
+    if (!bh_drawn) {
+        const uint32_t gtag =
+            (ui_anim_us / UI_GALAXY_PERIOD_US) * UI_GALAXY_PERIOD_US;
+        unitem_galaxy(ui_watch_items, &ui_watch_item_count,
+                      0, 0, UI_W, UI_H, gtag);
+    }
 
 #if UI_CLOCK_STYLE == UI_CLOCK_STYLE_NEON
     const uint32_t clock_tag = ui_constellation_tag();

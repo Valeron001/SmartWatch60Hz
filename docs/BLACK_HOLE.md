@@ -4,6 +4,47 @@
 Проект: `C:\dev\ESP32\ESP32S3_SmartWatch_60hz`  
 Референс: `docs/field_image_bh_visualization-768x432.jpg`
 
+> **Актуальная реализация (2026-12-13).** Чёрная дыра рисуется на классическом
+> циферблате вместо Galaxy; Galaxy сохранён и включается флагом. Кадры лежат в
+> хвосте app-раздела, `partitions.csv` не меняется, PSRAM под кадры не
+> расходуется. Разделы ниже, где предлагается отдельный data-раздел или 8
+> кадров в PSRAM, — исторические.
+
+## 0. Актуальная реализация
+
+- Ассет: `410×330`, indexed8, 34 кадра, 30 fps, 1.13 с, чёрный opaque-фон.
+- Источник: `images/blackHole1.png` (968×500) + flow-warp по эллиптическим
+  полярным координатам; яркая (доплеровская) сторона сохраняется.
+- Генератор: `tools/gen_blackhole.py`; упаковщик: `tools/convert_anim.py`.
+- Формат кадра: индексная плоскость `410×330` + палитра 256×RGB565 LE
+  (512 Б); `frame_bytes = 135812`; заголовок 4 КБ, magic `0x41484255`,
+  version 1, format 2, CRC32.
+- Хранение: `ASSET_OFFSET = 0x340000` в **хвосте текущего app-раздела**.
+  `tools/append_anim.py` дополняет `build/smartwatch_60hz.bin` до offset и
+  добавляет ассет; прошивка читает его через
+  `esp_partition_mmap(esp_ota_get_running_partition(), 0x340000, 0x4B0000)`.
+- Размер: app-образ 8 029 576 Б < app-раздел 8 323 072 Б (`0x7F0000`).
+  OTA-образ должен быть этим же дополненным `.bin`, иначе ассет пропадёт.
+- PSRAM: ассет не копируется; `PSRAM free after caches` ~2420 КБ.
+- Fallback: если magic/версия/размер не совпали, классический экран рисует
+  Galaxy.
+- Переключатель: `UI_WATCH_BG` в `components/uni_ui/uni_ui.cpp`;
+  `UI_WATCH_BG_BLACKHOLE` (по умолчанию) или `UI_WATCH_BG_GALAXY`.
+- Экран: изображение `(0, 0, 410, 330)`; neon-часы `y = 330` (sprite),
+  дата `y = 450`, батарея `y = 498`, статус-бар сверху. Z-order: чёрный фон →
+  BH-кадр (или Galaxy) → часы → дата → батарея → статус-бар. Отдельных
+  hit-зон нет; вертикальный свайп остаётся переключением faces.
+- Redraw: item-diff по указателю кадра; damage только `410×330`; 30 fps,
+  без full-screen перерисовки. В AOD `watch_anim` выключен, кадр замирает.
+- Проверено на устройстве: `59.9 fps`, `max ~11.7 мс`, `missed 0`,
+  `full 0`, `dirty 60/2 с`, среднее `~68 880 px/кадр`; в логе
+  `blackhole: 410x330, 34 frames, 135812 bytes/frame`.
+- Сборка/прошивка:
+  `idf.py build` → `python tools/append_anim.py ...` → `idf.py -p COM14 flash`;
+  либо `tools/flash_anim.ps1` (он делает append перед flash).
+  Повторная генерация: `python tools/gen_blackhole.py ...` →
+  `python tools/convert_anim.py ...`.
+
 ## 1. Текущее состояние
 
 На main watch добавлена анимированная чёрная дыра:
