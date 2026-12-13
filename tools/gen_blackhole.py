@@ -210,8 +210,12 @@ def main():
     if not candidates:
         raise SystemExit("no line trajectories found")
     if removed is not None:
+        mask = np.zeros(static_bgr.shape[:2], np.uint8)
         pts = removed["xy"].reshape(-1, 1, 2).astype(np.int32)
-        cv2.polylines(static_bgr, [pts], False, (0, 0, 0), 5, cv2.LINE_AA)
+        cv2.polylines(mask, [pts], False, 255, 5, cv2.LINE_AA)
+        base_bgr = cv2.cvtColor(np.clip(base, 0, 255).astype(np.uint8),
+                                cv2.COLOR_RGB2BGR)
+        static_bgr[mask > 0] = base_bgr[mask > 0]
 
     depths = np.array([c["depth"] for c in candidates])
     dmin, dmax = float(depths.min()), float(depths.max())
