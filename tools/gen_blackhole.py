@@ -6,7 +6,8 @@ import os
 import cv2
 import numpy as np
 from PIL import Image
-from scipy.ndimage import binary_erosion, gaussian_filter
+from scipy.ndimage import binary_erosion, distance_transform_edt, gaussian_filter
+from skimage.filters import sato
 
 
 def smoothstep(edge0, edge1, x):
@@ -22,25 +23,17 @@ def edge_vignette(w, h, fade_x, fade_y):
     return (mx * my)[..., None]
 
 
-def make_loop(cx, cy, rx, ry_top, ry_bottom, wave_amp, phase1, phase2):
-    theta = np.linspace(0.0, 2.0 * math.pi, 1440, endpoint=False)
-    wav = 1.0 + wave_amp * np.sin(7.0 * theta + phase1) \
-        + wave_amp * 0.65 * np.sin(11.0 * theta + phase2)
-    sin_t = np.sin(theta)
-    cos_t = np.cos(theta)
-    ry = np.where(sin_t >= 0.0, ry_bottom, ry_top)
-    x = cx + rx * wav * cos_t
-    y = cy + ry * wav * sin_t
-    pts = np.stack([x, y], axis=1)
-    pts = np.vstack([pts, pts[0]])
+def resample_closed(points):
+    pts = np.vstack([points, points[0]]).astype(np.float64)
     d = np.sqrt(((np.diff(pts, axis=0)) ** 2).sum(axis=1))
     cum = np.concatenate([[0.0], np.cumsum(d)])
     length = float(cum[-1])
+    if length <= 2.0:
+        return None, 0.0
     s = np.arange(0.0, length, 1.0)
     xs = np.interp(s, cum, pts[:, 0])
     ys = np.interp(s, cum, pts[:, 1])
-    xy = np.stack([xs, ys], axis=1)
-    return xy, length
+    return np.stack([xs, ys], axis=1), length
 
 
 def render_frame(static_bgr, lines, t, glow_blur):
@@ -86,14 +79,10 @@ def main():
     parser.add_argument("--base-sigma", type=float, default=7.0)
     parser.add_argument("--faint", type=float, default=0.08)
     parser.add_argument("--contour", type=int, default=6)
-    parser.add_argument("--loops", type=int, default=64)
-    parser.add_argument("--rx-min", type=float, default=112.0)
-    parser.add_argument("--rx-max", type=float, default=300.0)
-    parser.add_argument("--ry-top-min", type=float, default=105.0)
-    parser.add_argument("--ry-top-max", type=float, default=170.0)
-    parser.add_argument("--ry-bot-min", type=float, default=105.0)
-    parser.add_argument("--ry-bot-max", type=float, default=195.0)
-    parser.add_argument("--wave-amp", type=float, default=0.018)
+    parser.add_argument("--ridge-thresh", type=float, default=0.12)
+    parser.add_argument("--min-len", type=float, default=30.0)
+    parser.add_argument("--max-lines", type=int, default=64)
+    parser.add_argument("--edge-margin", type=int, default=3)
     parser.add_argument("--seg-len", type=float, default=32.0)
     parser.add_argument("--gap-min", type=int, default=2)
     parser.add_argument("--gap-max", type=int, default=3)
@@ -111,6 +100,7 @@ def main():
     x0 = int(round(args.center_x - cw / 2))
     x0 = max(0, min(sw - cw, x0))
     crop = np.asarray(src.crop((x0, 0, x0 + cw, sh))).astype(np.float32)
+    ch, cwid = crop.shape[:2]
     cx = args.center_x - x0
     cy = args.center_y
 
@@ -122,37 +112,72 @@ def main():
     static_img = crop - moving_lines * (1.0 - args.faint)
     static_bgr = cv2.cvtColor(np.clip(static_img, 0, 255).astype(np.uint8),
                               cv2.COLOR_RGB2BGR)
+    edt = distance_transform_edt(object_mask)
 
+    lum = (0.2126 * crop[:, :, 0] + 0.7152 * crop[:, :, 1] + 0.0722 * crop[:, :, 2]) / 255.0
+    ridge = sato(lum, sigmas=[1.0], black_ridges=False)
+    ridge = ridge / max(float(ridge.max()), 1e-6)
+    mask = (ridge > args.ridge_thresh).astype(np.uint8) * 255
+    contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+
+    candidates = []
+    for cnt in contours:
+        pts = cnt[:, 0, :].astype(np.float64)
+        if pts.shape[0] < 8:
+            continue
+        perimeter = float(cv2.arcLength(cnt, True))
+        if perimeter < args.min_len:
+            continue
+        near_edge = (
+            pts[:, 0].min() < args.edge_margin
+            or pts[:, 0].max() > cwid - 1 - args.edge_margin
+            or pts[:, 1].min() < args.edge_margin
+            or pts[:, 1].max() > ch - 1 - args.edge_margin
+        )
+        xy, length = resample_closed(pts)
+        if xy is None:
+            continue
+        xi = np.clip(pts[:, 0].astype(np.int32), 0, cwid - 1)
+        yi = np.clip(pts[:, 1].astype(np.int32), 0, ch - 1)
+        color = crop[yi, xi].mean(axis=0)
+        depth = edt[yi, xi].mean()
+        distinct = inner[yi, xi].mean()
+        candidates.append({
+            "xy": xy,
+            "length": length,
+            "color_rgb": color,
+            "depth": float(depth),
+            "inside": float(distinct),
+            "edge": near_edge,
+        })
+
+    candidates.sort(key=lambda c: (not c["edge"], c["length"]), reverse=True)
+    candidates = candidates[:args.max_lines]
+    if not candidates:
+        raise SystemExit("no closed line contours found")
+
+    depths = np.array([c["depth"] for c in candidates])
+    dmin, dmax = float(depths.min()), float(depths.max())
     rng = np.random.default_rng(args.seed)
     T = args.frames / float(args.fps)
     vmax = min(args.vmax, 2.0 * args.vmin)
     lines = []
-    for i in range(args.loops):
-        u = (i + 0.5) / args.loops
-        rx = args.rx_min + (args.rx_max - args.rx_min) * u
-        ry_top = args.ry_top_min + (args.ry_top_max - args.ry_top_min) * u
-        ry_bot = args.ry_bot_min + (args.ry_bot_max - args.ry_bot_min) * u
-        phase1 = float(rng.uniform(0.0, 2.0 * math.pi))
-        phase2 = float(rng.uniform(0.0, 2.0 * math.pi))
-        xy, length = make_loop(cx, cy, rx, ry_top, ry_bot,
-                               args.wave_amp, phase1, phase2)
-        xi = np.clip(xy[:, 0].astype(np.int32), 0, crop.shape[1] - 1)
-        yi = np.clip(xy[:, 1].astype(np.int32), 0, crop.shape[0] - 1)
-        color_rgb = crop[yi, xi].mean(axis=0)
-        desired = args.vmin + (vmax - args.vmin) * u
+    for i, c in enumerate(candidates):
+        norm = 0.5 if dmax - dmin < 1e-6 else (c["depth"] - dmin) / (dmax - dmin)
+        desired = args.vmin + (vmax - args.vmin) * (1.0 - norm)
         gap = int(rng.integers(args.gap_min, args.gap_max + 1))
         period = args.seg_len + gap
         k = max(1, int(round(desired * T / period)))
         speed = k * period / T
-        rgb = np.clip(color_rgb * 1.20, 0, 255).astype(np.uint8)
+        rgb = np.clip(c["color_rgb"] * 1.20, 0, 255).astype(np.uint8)
         bgr = (int(rgb[2]), int(rgb[1]), int(rgb[0]))
         glow = (int(bgr[0] * 0.35), int(bgr[1] * 0.35), int(bgr[2] * 0.35))
         faint = (int(bgr[0] * 0.30), int(bgr[1] * 0.30), int(bgr[2] * 0.30))
-        pts = xy.reshape(-1, 1, 2).astype(np.int32)
+        pts = c["xy"].reshape(-1, 1, 2).astype(np.int32)
         cv2.polylines(static_bgr, [pts], True, faint, 1, cv2.LINE_AA)
         lines.append({
-            "xy": xy,
-            "length": length,
+            "xy": c["xy"],
+            "length": c["length"],
             "speed": speed,
             "period": period,
             "seg_len": args.seg_len,
@@ -170,10 +195,11 @@ def main():
             l["k"] -= 1
             l["speed"] = l["k"] * l["period"] / T
     speeds = np.array([l["speed"] for l in lines])
-    print(f"loops={len(lines)} length={min(l['length'] for l in lines):.0f}"
+    print(f"lines={len(lines)} length={min(l['length'] for l in lines):.0f}"
           f"..{max(l['length'] for l in lines):.0f} "
           f"speed={speeds.min():.1f}..{speeds.max():.1f}px/s "
-          f"gap={min(l['gap'] for l in lines)}..{max(l['gap'] for l in lines)}px")
+          f"gap={min(l['gap'] for l in lines)}..{max(l['gap'] for l in lines)}px "
+          f"edge={sum(1 for c in candidates if c['edge'])}")
 
     preview_frames = []
     for i in range(args.frames):
