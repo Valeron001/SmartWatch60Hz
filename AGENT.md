@@ -63,7 +63,6 @@ Get-CimInstance Win32_Process |
 - `components/uni_ui/apps/app_settings.cpp` — настройки даты.
 - `components/uni_ui/apps/app_pong.cpp` — минимальный тест вложенных колёс.
 - `components/uni_display_raw/` — raw QSPI backend.
-- `components/uni_display_v2/` — `esp_lcd` fallback.
 - `components/uni_ui/assets/` — шрифты, Slipstream-глифы.
 - `FONTS.md` - ??????? ??????????? UI-??????? ? ???????? (Brookesia: cyr24/cyr36).
 
@@ -91,7 +90,7 @@ REF: [PopaSpinka/REFWatch](https://github.com/PopaSpinka/REFWatch), MIT.
 | PMU/IMU | AXP2101 / QMI8658 | AXP2101 / QMI8658 |
 | OS | ESP-IDF 5.4.4 | Arduino ESP32 core |
 | UI | собственный `unitem`, без LVGL | REF/Wear OS-подобный, без LVGL |
-| Backend | raw QSPI + `esp_lcd` fallback | raw QSPI |
+| Backend | raw QSPI | raw QSPI |
 | Полоса отправки | 16 строк | 16 строк |
 | X offset | 22 | 6 |
 | Frame task | core 1, prio 8; helper core 0 | core 1, prio 5; helper core 0 |

@@ -1,7 +1,7 @@
 /*
  * Uni UI shell.
  *
- * A small independent UI layer on top of uni_display_v2:
+ * A small independent UI layer on top of uni_display_raw:
  *   - band-based damage tracking and behind-scan presentation;
  *   - immediate-mode canvas (rects, circles, 5x7 bitmap font);
  *   - watch face, app launcher and placeholder app screens;
@@ -53,37 +53,14 @@ extern "C" const uint8_t settings_icon_bin_start[] asm("_binary_settings_icon_bi
 #include "driver/i2c_master.h"
 #include "sdkconfig.h"
 
-#if CONFIG_UNI_DISPLAY_RAW
 #include "uni_display_raw.h"
-#define UNI_DISPLAY_V2_WIDTH UNI_DISPLAY_RAW_WIDTH
-#define UNI_DISPLAY_V2_HEIGHT UNI_DISPLAY_RAW_HEIGHT
-#define UNI_DISPLAY_V2_BAND_ROWS UNI_DISPLAY_RAW_BAND_ROWS
-#define uni_display_v2_begin uni_display_raw_begin
-#define uni_display_v2_buffer uni_display_raw_buffer
-#define uni_display_v2_send uni_display_raw_send
-#define uni_display_v2_send_area uni_display_raw_send_area
-#define uni_display_v2_wait_idle uni_display_raw_wait_idle
-#define uni_display_v2_buffers uni_display_raw_buffers
-#define uni_display_v2_free_buffers uni_display_raw_free_buffers
-#define uni_display_v2_set_damage_cb uni_display_raw_set_damage_cb
-#define uni_display_v2_wait_te uni_display_raw_wait_te
-#define uni_display_v2_te_snapshot uni_display_raw_te_snapshot
-#define uni_display_v2_te_count uni_display_raw_te_count
-#define uni_display_v2_te_period uni_display_raw_te_period
-#define uni_display_v2_te_rise uni_display_raw_te_rise
-#define uni_display_v2_te_blank uni_display_raw_te_blank
-#define uni_display_v2_set_brightness uni_display_raw_set_brightness
-#define uni_display_v2_set_power uni_display_raw_set_power
-#else
-#include "uni_display_v2.h"
-#endif
 
 static const char *UNI_UI_TAG = "UNI_UI";
 
-#define UI_W UNI_DISPLAY_V2_WIDTH
-#define UI_H UNI_DISPLAY_V2_HEIGHT
-#define UI_SEND_ROWS UNI_DISPLAY_V2_BAND_ROWS
-#define UI_BAND UNI_DISPLAY_V2_BAND_ROWS
+#define UI_W UNI_DISPLAY_RAW_WIDTH
+#define UI_H UNI_DISPLAY_RAW_HEIGHT
+#define UI_SEND_ROWS UNI_DISPLAY_RAW_BAND_ROWS
+#define UI_BAND UNI_DISPLAY_RAW_BAND_ROWS
 #define UI_NBANDS ((UI_H + UI_BAND - 1) / UI_BAND)
 
 /* Inactivity policy */
@@ -1959,12 +1936,10 @@ static void ui_clear_damage(void)
 
 static void ui_mark_damage(int x0, int y0, int x1, int y1);
 
-#if CONFIG_UNI_DISPLAY_RAW
 static void ui_display_damage_cb(int y0, int y1)
 {
     ui_mark_damage(0, y0, UI_W - 1, y1);
 }
-#endif
 static void ui_mark_damage(int x0, int y0, int x1, int y1)
 {
     if (!ui_in_layout) {
@@ -2812,7 +2787,7 @@ void uni_settings_set_brightness_percent(int percent)
     if (percent < 20) percent = 20;
     if (percent > 100) percent = 100;
     ui_brightness_percent = percent;
-    uni_display_v2_set_brightness(ui_brightness_level());
+    uni_display_raw_set_brightness(ui_brightness_level());
 }
 
 void uni_settings_set_volume_percent(int percent)
@@ -2925,7 +2900,7 @@ static void ui_state_load(void)
     if (volume <= 100) {
         ui_volume_percent = volume;
     }
-    uni_display_v2_set_brightness(ui_brightness_level());
+    uni_display_raw_set_brightness(ui_brightness_level());
 
     if (face > UI_WATCH_FACE_DIGITS) {
         face = UI_WATCH_FACE_CLASSIC;
@@ -2962,8 +2937,8 @@ static void ui_power_off(void)
     }
     ui_boot_off = true;
     ui_state_save();
-    uni_display_v2_set_brightness(0);
-    uni_display_v2_set_power(false);
+    uni_display_raw_set_brightness(0);
+    uni_display_raw_set_power(false);
 
     ui_i2c_lock();
     uint8_t cfg = 0;
@@ -2983,10 +2958,10 @@ static void ui_power_off(void)
 void uni_ui_display_on(bool on)
 {
     if (on) {
-        uni_display_v2_set_brightness(ui_brightness_level());
+        uni_display_raw_set_brightness(ui_brightness_level());
         ui_mark_all();
     } else {
-        uni_display_v2_set_brightness(0);
+        uni_display_raw_set_brightness(0);
     }
 }
 
@@ -3572,7 +3547,7 @@ static void ui_touch_poll(void)
                     ui_aod = false;
                     ui_aod_since_ms = 0;
                     ui_touch_ignore = true;
-                    uni_display_v2_set_brightness(ui_brightness_level());
+                    uni_display_raw_set_brightness(ui_brightness_level());
                     ui_mark_all();
                     ESP_LOGI(UNI_UI_TAG, "AOD wake");
                 } else {
@@ -5176,12 +5151,12 @@ static void ui_face_draw_frame(uint32_t plan_te, bool *te_ok)
     if (!ui_face_active || !ui_back_snap || !ui_back_prev) {
         return;
     }
-    if (*te_ok && !uni_display_v2_wait_te(plan_te, 60)) {
+    if (*te_ok && !uni_display_raw_wait_te(plan_te, 60)) {
         *te_ok = false;
     }
-    const uint32_t period = uni_display_v2_te_period() ? uni_display_v2_te_period() : 16650;
-    const uint32_t blank = uni_display_v2_te_blank();
-    const uint32_t te_rise = uni_display_v2_te_rise();
+    const uint32_t period = uni_display_raw_te_period() ? uni_display_raw_te_period() : 16650;
+    const uint32_t blank = uni_display_raw_te_blank();
+    const uint32_t te_rise = uni_display_raw_te_rise();
     const float row_us = (float)(period - blank) / (float)UI_H;
     const uint32_t scan_start = te_rise + blank;
     const bool pace = *te_ok;
@@ -5192,7 +5167,7 @@ static void ui_face_draw_frame(uint32_t plan_te, bool *te_ok)
     for (int b = 0; b < UI_NBANDS; b++) {
         const int y = b * UI_BAND;
         const int rows = (UI_H - y) < UI_BAND ? (UI_H - y) : UI_BAND;
-        uint16_t *dst = uni_display_v2_buffer();
+        uint16_t *dst = uni_display_raw_buffer();
         for (int r = 0; r < rows; r++) {
             const int gy = y + r;
             const uint16_t *src;
@@ -5213,9 +5188,9 @@ static void ui_face_draw_frame(uint32_t plan_te, bool *te_ok)
             const uint32_t t = scan_start + (uint32_t)((float)(y + rows) * row_us) + 40u;
             ui_wait_until(t);
         }
-        uni_display_v2_send(y, rows);
+        uni_display_raw_send(y, rows);
     }
-    uni_display_v2_wait_idle();
+    uni_display_raw_wait_idle();
 }
 
 static void ui_back_start(bool vertical)
@@ -5364,7 +5339,7 @@ static void ui_log_stats(ui_stats_t *st, uint32_t elapsed_ms)
              (unsigned long)st->dirty_frames, (unsigned long)st->full_frames,
              (unsigned long)draw, (unsigned long)bwait, (unsigned long)idle,
              (unsigned long)ui_helper_wait_us, (unsigned long)st->bands,
-             (unsigned long)px, uni_display_v2_free_buffers());
+             (unsigned long)px, uni_display_raw_free_buffers());
     st->frames = 0;
     st->dirty_frames = 0;
     st->full_frames = 0;
@@ -5446,7 +5421,7 @@ static void ui_bench_step(void)
         ESP_LOGW(UNI_UI_TAG, "BENCH AOD wake");
         ui_aod = false;
         ui_last_interaction_ms = now;
-        uni_display_v2_set_brightness(ui_brightness_level());
+        uni_display_raw_set_brightness(ui_brightness_level());
         ui_mark_all();
         ui_bench_next_ms = now + 1500;
         ui_bench_state = 7;
@@ -5469,7 +5444,7 @@ static void ui_watch_idle_check(void)
         if ((int32_t)(now - ui_last_interaction_ms) >= (int32_t)UI_WATCH_DIM_MS) {
             ui_aod = true;
             ui_aod_since_ms = now;
-            uni_display_v2_set_brightness(60);
+            uni_display_raw_set_brightness(60);
             ESP_LOGI(UNI_UI_TAG, "watch idle: AOD dim");
         }
         return;
@@ -5517,7 +5492,7 @@ static void ui_launcher_light_sleep(void)
 {
     ESP_LOGI(UNI_UI_TAG, "launcher idle: light sleep (%lu ms)",
              (unsigned long)UI_LAUNCHER_OFF_MS);
-    uni_display_v2_set_brightness(0);
+    uni_display_raw_set_brightness(0);
 
     gpio_config_t io_conf = {};
     io_conf.pin_bit_mask = (1ULL << UI_BOOT_GPIO) | (1ULL << UI_POWER_GPIO);
@@ -5538,7 +5513,7 @@ static void ui_launcher_light_sleep(void)
         gpio_get_level(UI_POWER_GPIO) != 0 ||
         (ui_touch_ok && gpio_get_level(GPIO_NUM_38) == 0)) {
         ESP_LOGI(UNI_UI_TAG, "launcher sleep: input during entry, abort");
-        uni_display_v2_set_brightness(ui_brightness_level());
+        uni_display_raw_set_brightness(ui_brightness_level());
         ui_last_interaction_ms = ui_now_ms();
         return;
     }
@@ -5589,7 +5564,7 @@ static void ui_launcher_light_sleep(void)
     ui_touch_ignore = (ui_touch_ok && gpio_get_level(GPIO_NUM_38) == 0);
     (void)uni_ui_pwr_event();
     ui_last_interaction_ms = ui_now_ms();
-    uni_display_v2_set_brightness(ui_brightness_level());
+    uni_display_raw_set_brightness(ui_brightness_level());
     ui_layout_pending = true;
     ui_mark_all();
     ESP_LOGI(UNI_UI_TAG, "launcher wake, cause=%d", (int)cause);
@@ -5614,7 +5589,7 @@ static void ui_launcher_idle_check(void)
 static void ui_frame_task(void *arg)
 {
     (void)arg;
-    uint32_t plan_te = uni_display_v2_te_count() + 1;
+    uint32_t plan_te = uni_display_raw_te_count() + 1;
     bool te_ok = true;
     ui_stats_t st = {};
     st.last_ms = ui_now_ms();
@@ -5662,18 +5637,18 @@ static void ui_frame_task(void *arg)
             ui_face_step();
             if (ui_face_active) {
                 ui_face_draw_frame(plan_te, &te_ok);
-                plan_te = uni_display_v2_te_count() + 1;
+                plan_te = uni_display_raw_te_count() + 1;
                 continue;
             }
         }
 
         if (ui_back_active && ui_back_snap) {
-            if (te_ok && !uni_display_v2_wait_te(plan_te, 60)) {
+            if (te_ok && !uni_display_raw_wait_te(plan_te, 60)) {
                 te_ok = false;
             }
-            const uint32_t period = uni_display_v2_te_period() ? uni_display_v2_te_period() : 16650;
-            const uint32_t blank = uni_display_v2_te_blank();
-            const uint32_t te_rise = uni_display_v2_te_rise();
+            const uint32_t period = uni_display_raw_te_period() ? uni_display_raw_te_period() : 16650;
+            const uint32_t blank = uni_display_raw_te_blank();
+            const uint32_t te_rise = uni_display_raw_te_rise();
             const float row_us = (float)(period - blank) / (float)UI_H;
             const uint32_t scan_start = te_rise + blank;
             const bool vertical = ui_back_vertical;
@@ -5685,7 +5660,7 @@ static void ui_frame_task(void *arg)
             for (int b = 0; b < UI_NBANDS; b++) {
                 const int y = b * UI_BAND;
                 const int rows = (UI_H - y) < UI_BAND ? (UI_H - y) : UI_BAND;
-                uint16_t *dst = uni_display_v2_buffer();
+                uint16_t *dst = uni_display_raw_buffer();
                 for (int r = 0; r < rows; r++) {
                     uint16_t *d = dst + (size_t)r * UI_W;
                     const int gy = y + r;
@@ -5724,10 +5699,10 @@ static void ui_frame_task(void *arg)
                                        (uint32_t)((float)(y + rows) * row_us) + 40u;
                     ui_wait_until(t);
                 }
-                uni_display_v2_send(y, rows);
+                uni_display_raw_send(y, rows);
             }
-            uni_display_v2_wait_idle();
-            plan_te = uni_display_v2_te_count() + 1;
+            uni_display_raw_wait_idle();
+            plan_te = uni_display_raw_te_count() + 1;
             continue;
         }
 
@@ -5765,9 +5740,9 @@ static void ui_frame_task(void *arg)
             ui_full_redraw = false;
             ui_clear_damage();
 
-            const uint32_t period = uni_display_v2_te_period() ? uni_display_v2_te_period() : 16650;
-            const uint32_t blank = uni_display_v2_te_blank();
-            const uint32_t te_rise = uni_display_v2_te_rise();
+            const uint32_t period = uni_display_raw_te_period() ? uni_display_raw_te_period() : 16650;
+            const uint32_t blank = uni_display_raw_te_blank();
+            const uint32_t te_rise = uni_display_raw_te_rise();
             const float row_us = (float)(period - blank) / (float)UI_H;
             const uint32_t scan_start = te_rise + blank;
             const bool pace = te_ok && !watch_bg;
@@ -5776,15 +5751,15 @@ static void ui_frame_task(void *arg)
             for (int b = 0; b < UI_NBANDS; b++) {
                 const int y = b * UI_BAND;
                 const int rows = (UI_H - y) < UI_SEND_ROWS ? (UI_H - y) : UI_SEND_ROWS;
-                uint16_t *dst = uni_display_v2_buffer();
+                uint16_t *dst = uni_display_raw_buffer();
                 memcpy(dst, src + (size_t)y * UI_W, (size_t)rows * UI_W * 2);
                 if (pace) {
                     const uint32_t t = scan_start + (uint32_t)((float)(y + rows) * row_us) + 40u;
                     ui_wait_until(t);
                 }
-                uni_display_v2_send(y, rows);
+                uni_display_raw_send(y, rows);
             }
-            uni_display_v2_wait_idle();
+            uni_display_raw_wait_idle();
             if (watch_bg) {
                 ui_watch_mark_dynamic();
             }
@@ -5804,7 +5779,7 @@ static void ui_frame_task(void *arg)
             if ((int32_t)(ui_now_ms() - st.last_ms) >= 2000) {
                 ui_log_stats(&st, ui_now_ms() - st.last_ms);
             }
-            plan_te = uni_display_v2_te_count() + 1;
+            plan_te = uni_display_raw_te_count() + 1;
             continue;
         }
 
@@ -5814,7 +5789,7 @@ static void ui_frame_task(void *arg)
 
         if (!ui_any_dirty() && !watch_anim && !relayout_requested) {
             vTaskDelay(pdMS_TO_TICKS(10));
-            plan_te = uni_display_v2_te_count() + 1;
+            plan_te = uni_display_raw_te_count() + 1;
             if ((int32_t)(ui_now_ms() - st.last_ms) >= 10000) {
                 ui_log_stats(&st, ui_now_ms() - st.last_ms);
             }
@@ -5822,7 +5797,7 @@ static void ui_frame_task(void *arg)
         }
 
         if (te_ok) {
-            if (!uni_display_v2_wait_te(plan_te, 60)) {
+            if (!uni_display_raw_wait_te(plan_te, 60)) {
                 ESP_LOGW(UNI_UI_TAG, "TE timeout, timer pacing");
                 te_ok = false;
             }
@@ -5830,7 +5805,7 @@ static void ui_frame_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(16));
         }
 
-        const uint32_t te = uni_display_v2_te_count();
+        const uint32_t te = uni_display_raw_te_count();
         if (te_ok && (int32_t)(te - plan_te) > 0) {
             st.missed += te - plan_te;
         }
@@ -5838,9 +5813,9 @@ static void ui_frame_task(void *arg)
             st.late++;
         }
 
-        const uint32_t period = uni_display_v2_te_period() ? uni_display_v2_te_period() : 16650;
-        const uint32_t blank = uni_display_v2_te_blank();
-        const uint32_t te_rise = uni_display_v2_te_rise();
+        const uint32_t period = uni_display_raw_te_period() ? uni_display_raw_te_period() : 16650;
+        const uint32_t blank = uni_display_raw_te_blank();
+        const uint32_t te_rise = uni_display_raw_te_rise();
 
         if (watch_anim) {
             const uint32_t show_us = te_rise + period;
@@ -5893,7 +5868,7 @@ static void ui_frame_task(void *arg)
             const int y = b * UI_BAND;
             const int rows = (UI_H - y) < UI_SEND_ROWS ? (UI_H - y) : UI_SEND_ROWS;
             const uint32_t bwait_start = ui_now_us();
-            uint16_t *buf = uni_display_v2_buffer();
+            uint16_t *buf = uni_display_raw_buffer();
             bwait_accum += ui_now_us() - bwait_start;
             if (bg_black || !ui_bg_covers(x0, x1, y, y + rows - 1)) {
                 memset(buf, 0, (size_t)w * rows * 2);
@@ -5912,13 +5887,13 @@ static void ui_frame_task(void *arg)
                 const uint32_t t = scan_start + (uint32_t)((float)(y + rows) * row_us) + 40u;
                 ui_wait_until(t);
             }
-            uni_display_v2_send_area(x0, y, w, rows);
+            uni_display_raw_send_area(x0, y, w, rows);
             bands++;
             pixels += (uint32_t)w * rows;
         }
 
         const uint32_t idle_start = ui_now_us();
-        uni_display_v2_wait_idle();
+        uni_display_raw_wait_idle();
         const uint32_t idle_us = ui_now_us() - idle_start;
         const uint32_t frame_us = ui_now_us() - t0;
         st.frames++;
@@ -5943,7 +5918,7 @@ static void ui_frame_task(void *arg)
         }
 
         uint32_t te_now = 0;
-        uni_display_v2_te_snapshot(&te_now, NULL);
+        uni_display_raw_te_snapshot(&te_now, NULL);
         plan_te = (te_now != te) ? te_now : (te_now + 1);
     }
 }
@@ -5978,11 +5953,9 @@ bool uni_ui_begin(void)
     setenv("TZ", "MSK-3", 1);
     tzset();
 
-#if CONFIG_UNI_DISPLAY_RAW
-    uni_display_v2_set_damage_cb(ui_display_damage_cb);
-#endif
-    if (!uni_display_v2_begin(80000000, CONFIG_UNI_DISPLAY_DMA_BUFFERS, 180)) {
-        ESP_LOGE(UNI_UI_TAG, "display v2 init failed");
+    uni_display_raw_set_damage_cb(ui_display_damage_cb);
+    if (!uni_display_raw_begin(80000000, CONFIG_UNI_DISPLAY_DMA_BUFFERS, 180)) {
+        ESP_LOGE(UNI_UI_TAG, "display raw init failed");
         return false;
     }
 
