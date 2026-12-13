@@ -6,8 +6,7 @@ import os
 import cv2
 import numpy as np
 from PIL import Image
-from scipy.ndimage import binary_erosion, distance_transform_edt, gaussian_filter
-from skimage.morphology import skeletonize
+from scipy.ndimage import binary_erosion, gaussian_filter
 
 
 def smoothstep(edge0, edge1, x):
@@ -23,70 +22,25 @@ def edge_vignette(w, h, fade_x, fade_y):
     return (mx * my)[..., None]
 
 
-def skeleton_paths(skel):
-    ys, xs = np.where(skel)
-    nodes = set(zip(ys.tolist(), xs.tolist()))
-    if not nodes:
-        return []
-
-    def neigh(p):
-        y, x = p
-        out = []
-        for dy in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                if dy == 0 and dx == 0:
-                    continue
-                q = (y + dy, x + dx)
-                if q in nodes:
-                    out.append(q)
-        return out
-
-    deg = {p: len(neigh(p)) for p in nodes}
-    special = [p for p in nodes if deg[p] != 2]
-    visited = set()
-    paths = []
-
-    def walk(a, b):
-        path = [a, b]
-        prev, cur = a, b
-        while deg[cur] == 2:
-            nxt = [q for q in neigh(cur) if q != prev]
-            if not nxt:
-                break
-            prev, cur = cur, nxt[0]
-            path.append(cur)
-        return path
-
-    def add(path):
-        for i in range(len(path) - 1):
-            visited.add(tuple(sorted((path[i], path[i + 1]))))
-        paths.append(path)
-
-    for a in special:
-        for b in neigh(a):
-            if tuple(sorted((a, b))) in visited:
-                continue
-            add(walk(a, b))
-    for a in nodes:
-        if a in special:
-            continue
-        for b in neigh(a):
-            if tuple(sorted((a, b))) in visited:
-                continue
-            add(walk(a, b))
-    return paths
-
-
-def resample_path(arr):
-    d = np.sqrt(((np.diff(arr, axis=0)) ** 2).sum(axis=1))
+def make_loop(cx, cy, rx, ry_top, ry_bottom, wave_amp, phase1, phase2):
+    theta = np.linspace(0.0, 2.0 * math.pi, 1440, endpoint=False)
+    wav = 1.0 + wave_amp * np.sin(7.0 * theta + phase1) \
+        + wave_amp * 0.65 * np.sin(11.0 * theta + phase2)
+    sin_t = np.sin(theta)
+    cos_t = np.cos(theta)
+    ry = np.where(sin_t >= 0.0, ry_bottom, ry_top)
+    x = cx + rx * wav * cos_t
+    y = cy + ry * wav * sin_t
+    pts = np.stack([x, y], axis=1)
+    pts = np.vstack([pts, pts[0]])
+    d = np.sqrt(((np.diff(pts, axis=0)) ** 2).sum(axis=1))
     cum = np.concatenate([[0.0], np.cumsum(d)])
     length = float(cum[-1])
-    if length <= 0.5:
-        return None, 0.0
     s = np.arange(0.0, length, 1.0)
-    x = np.interp(s, cum, arr[:, 1])
-    y = np.interp(s, cum, arr[:, 0])
-    return np.stack([x, y], axis=1), length
+    xs = np.interp(s, cum, pts[:, 0])
+    ys = np.interp(s, cum, pts[:, 1])
+    xy = np.stack([xs, ys], axis=1)
+    return xy, length
 
 
 def render_frame(static_bgr, lines, t, glow_blur):
@@ -130,16 +84,21 @@ def main():
     parser.add_argument("--center-x", type=float, default=484.0)
     parser.add_argument("--center-y", type=float, default=220.0)
     parser.add_argument("--base-sigma", type=float, default=7.0)
-    parser.add_argument("--faint", type=float, default=0.22)
+    parser.add_argument("--faint", type=float, default=0.08)
     parser.add_argument("--contour", type=int, default=6)
-    parser.add_argument("--line-thresh", type=float, default=0.04)
-    parser.add_argument("--min-len", type=float, default=25.0)
-    parser.add_argument("--max-lines", type=int, default=64)
+    parser.add_argument("--loops", type=int, default=64)
+    parser.add_argument("--rx-min", type=float, default=112.0)
+    parser.add_argument("--rx-max", type=float, default=300.0)
+    parser.add_argument("--ry-top-min", type=float, default=105.0)
+    parser.add_argument("--ry-top-max", type=float, default=170.0)
+    parser.add_argument("--ry-bot-min", type=float, default=105.0)
+    parser.add_argument("--ry-bot-max", type=float, default=195.0)
+    parser.add_argument("--wave-amp", type=float, default=0.018)
+    parser.add_argument("--seg-len", type=float, default=32.0)
+    parser.add_argument("--gap-min", type=int, default=2)
+    parser.add_argument("--gap-max", type=int, default=3)
     parser.add_argument("--vmin", type=float, default=56.0)
     parser.add_argument("--vmax", type=float, default=112.0)
-    parser.add_argument("--seg-len", type=float, default=6.0)
-    parser.add_argument("--gap-min", type=int, default=1)
-    parser.add_argument("--gap-max", type=int, default=3)
     parser.add_argument("--glow-blur", type=float, default=0.9)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--preview", default="build/anim/preview.gif")
@@ -163,92 +122,46 @@ def main():
     static_img = crop - moving_lines * (1.0 - args.faint)
     static_bgr = cv2.cvtColor(np.clip(static_img, 0, 255).astype(np.uint8),
                               cv2.COLOR_RGB2BGR)
-    edt = distance_transform_edt(object_mask)
 
-    lum = (0.2126 * crop[:, :, 0] + 0.7152 * crop[:, :, 1] + 0.0722 * crop[:, :, 2]) / 255.0
-    hp = lum - gaussian_filter(lum, 3.0)
-    skel = skeletonize(hp > args.line_thresh)
-
-    raw_paths = skeleton_paths(skel)
-    candidates = []
-    for path in raw_paths:
-        arr = np.array(path, dtype=np.float64)
-        if arr.shape[0] < 5:
-            continue
-        inside = inner[arr[:, 0].astype(np.int32), arr[:, 1].astype(np.int32)].mean()
-        if inside < 0.85:
-            continue
-        seg = np.diff(arr, axis=0)
-        mid_y = (arr[1:, 0] + arr[:-1, 0]) * 0.5 - cy
-        mid_x = (arr[1:, 1] + arr[:-1, 1]) * 0.5 - cx
-        dot = np.sum(seg[:, 1] * (-mid_y) + seg[:, 0] * mid_x)
-        if dot < 0:
-            arr = arr[::-1]
-        xy, length = resample_path(arr)
-        if xy is None or length < args.min_len:
-            continue
-        cols = crop[arr[:, 0].astype(np.int32), arr[:, 1].astype(np.int32)]
-        color = cols.mean(axis=0)
-        depth = edt[arr[:, 0].astype(np.int32), arr[:, 1].astype(np.int32)].mean()
-        radius = np.sqrt((arr[:, 1] - cx) ** 2 + (arr[:, 0] - cy) ** 2).mean()
-        candidates.append({
-            "xy": xy,
-            "length": length,
-            "color_rgb": color,
-            "depth": depth,
-            "radius": float(radius),
-        })
-
-    candidates.sort(key=lambda c: c["length"], reverse=True)
-    candidates = candidates[:args.max_lines + 1]
-    removed = None
-    if len(candidates) > args.max_lines:
-        rmin_idx = int(np.argmin([c["radius"] for c in candidates]))
-        removed = candidates.pop(rmin_idx)
-        print(f"removed min-radius line radius={removed['radius']:.1f}px "
-              f"length={removed['length']:.0f}px")
-    if not candidates:
-        raise SystemExit("no line trajectories found")
-    if removed is not None:
-        mask = np.zeros(static_bgr.shape[:2], np.uint8)
-        pts = removed["xy"].reshape(-1, 1, 2).astype(np.int32)
-        cv2.polylines(mask, [pts], False, 255, 5, cv2.LINE_AA)
-        base_bgr = cv2.cvtColor(np.clip(base, 0, 255).astype(np.uint8),
-                                cv2.COLOR_RGB2BGR)
-        static_bgr[mask > 0] = base_bgr[mask > 0]
-
-    depths = np.array([c["depth"] for c in candidates])
-    dmin, dmax = float(depths.min()), float(depths.max())
     rng = np.random.default_rng(args.seed)
     T = args.frames / float(args.fps)
     vmax = min(args.vmax, 2.0 * args.vmin)
     lines = []
-    for idx, c in enumerate(candidates):
-        norm = 0.5 if dmax - dmin < 1e-6 else (c["depth"] - dmin) / (dmax - dmin)
-        desired_speed = args.vmin + (vmax - args.vmin) * (1.0 - norm)
+    for i in range(args.loops):
+        u = (i + 0.5) / args.loops
+        rx = args.rx_min + (args.rx_max - args.rx_min) * u
+        ry_top = args.ry_top_min + (args.ry_top_max - args.ry_top_min) * u
+        ry_bot = args.ry_bot_min + (args.ry_bot_max - args.ry_bot_min) * u
+        phase1 = float(rng.uniform(0.0, 2.0 * math.pi))
+        phase2 = float(rng.uniform(0.0, 2.0 * math.pi))
+        xy, length = make_loop(cx, cy, rx, ry_top, ry_bot,
+                               args.wave_amp, phase1, phase2)
+        xi = np.clip(xy[:, 0].astype(np.int32), 0, crop.shape[1] - 1)
+        yi = np.clip(xy[:, 1].astype(np.int32), 0, crop.shape[0] - 1)
+        color_rgb = crop[yi, xi].mean(axis=0)
+        desired = args.vmin + (vmax - args.vmin) * u
         gap = int(rng.integers(args.gap_min, args.gap_max + 1))
         period = args.seg_len + gap
-        k = max(1, int(round(desired_speed * T / period)))
+        k = max(1, int(round(desired * T / period)))
         speed = k * period / T
-        seg_len = args.seg_len
-        rgb = np.clip(c["color_rgb"] * 1.20, 0, 255).astype(np.uint8)
+        rgb = np.clip(color_rgb * 1.20, 0, 255).astype(np.uint8)
         bgr = (int(rgb[2]), int(rgb[1]), int(rgb[0]))
         glow = (int(bgr[0] * 0.35), int(bgr[1] * 0.35), int(bgr[2] * 0.35))
         faint = (int(bgr[0] * 0.30), int(bgr[1] * 0.30), int(bgr[2] * 0.30))
-        pts = c["xy"].reshape(-1, 1, 2).astype(np.int32)
-        cv2.polylines(static_bgr, [pts], False, faint, 1, cv2.LINE_AA)
+        pts = xy.reshape(-1, 1, 2).astype(np.int32)
+        cv2.polylines(static_bgr, [pts], True, faint, 1, cv2.LINE_AA)
         lines.append({
-            "xy": c["xy"],
-            "length": c["length"],
+            "xy": xy,
+            "length": length,
             "speed": speed,
             "period": period,
-            "seg_len": seg_len,
+            "seg_len": args.seg_len,
             "k": k,
             "gap": gap,
             "offset": float(rng.uniform(0.0, period)),
             "color": bgr,
             "glow": glow,
-            "idx": idx,
+            "idx": i,
         })
 
     slowest = min(l["speed"] for l in lines)
@@ -257,12 +170,11 @@ def main():
             l["k"] -= 1
             l["speed"] = l["k"] * l["period"] / T
     speeds = np.array([l["speed"] for l in lines])
-    print(f"lines={len(lines)} length={min(l['length'] for l in lines):.0f}"
+    print(f"loops={len(lines)} length={min(l['length'] for l in lines):.0f}"
           f"..{max(l['length'] for l in lines):.0f} "
           f"speed={speeds.min():.1f}..{speeds.max():.1f}px/s "
           f"gap={min(l['gap'] for l in lines)}..{max(l['gap'] for l in lines)}px")
 
-    period = float(args.frames)
     preview_frames = []
     for i in range(args.frames):
         t = T * i / args.frames
