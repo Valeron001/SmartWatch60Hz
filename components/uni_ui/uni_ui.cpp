@@ -72,9 +72,10 @@ static const char *UNI_UI_TAG = "UNI_UI";
 #endif
 
 #define UI_BH_WIDTH 410
-#define UI_BH_HEIGHT 502
-#define UI_BH_SRC_W 160
-#define UI_BH_SRC_H 196
+#define UI_BH_HEIGHT 228
+#define UI_BH_Y 51
+#define UI_BH_SRC_W 205
+#define UI_BH_SRC_H 114
 #define UI_BH_OFFSET 0x340000u
 #define UI_BH_MAX 0x4B0000u
 #define UI_BH_HEADER_SIZE 4096u
@@ -5049,9 +5050,10 @@ static void ui_watch_layout(void)
         if (ui_bh_mode == 0) {
             const uint32_t frame =
                 (uint32_t)(((uint64_t)t_ms * ui_bh_frame_count) / loop_ms);
-            unitem_image_scaled(ui_watch_items, &ui_watch_item_count, 0, 0,
-                                UI_BH_WIDTH, UI_BH_HEIGHT, UI_BH_SRC_W,
-                                UI_BH_SRC_H, ui_bh_frame(frame % ui_bh_frame_count),
+            unitem_image_scaled(ui_watch_items, &ui_watch_item_count, 0,
+                                UI_BH_Y, UI_BH_WIDTH, UI_BH_HEIGHT,
+                                UI_BH_SRC_W, UI_BH_SRC_H,
+                                ui_bh_frame(frame % ui_bh_frame_count),
                                 stride, ui_bh_format);
         } else {
             uint32_t key_ms = loop_ms / ui_bh_frame_count;
@@ -5063,9 +5065,10 @@ static void ui_watch_layout(void)
             const uint32_t k1 = (k0 + 1u) % ui_bh_frame_count;
             const uint32_t frac = t30 % key_ms;
             const uint8_t mix = (uint8_t)((frac * 255u) / key_ms);
-            unitem_image_mix(ui_watch_items, &ui_watch_item_count, 0, 0,
-                             UI_BH_WIDTH, UI_BH_HEIGHT, ui_bh_frame(k0),
-                             ui_bh_frame(k1), mix, stride, ui_bh_format);
+            unitem_image_mix(ui_watch_items, &ui_watch_item_count, 0,
+                             UI_BH_Y, UI_BH_WIDTH, UI_BH_HEIGHT,
+                             ui_bh_frame(k0), ui_bh_frame(k1), mix, stride,
+                             ui_bh_format);
         }
         bh_drawn = true;
     }
@@ -5075,11 +5078,6 @@ static void ui_watch_layout(void)
             (ui_anim_us / UI_GALAXY_PERIOD_US) * UI_GALAXY_PERIOD_US;
         unitem_galaxy(ui_watch_items, &ui_watch_item_count,
                       0, 0, UI_W, UI_H, gtag);
-    }
-
-    if (bh_drawn) {
-        unitem_rrect_alpha(ui_watch_items, &ui_watch_item_count, 0, 0,
-                           UI_W, 28, 0, UI_COL_BG, 110);
     }
 
 #if UI_CLOCK_STYLE == UI_CLOCK_STYLE_NEON
