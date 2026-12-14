@@ -526,8 +526,14 @@ Wi-Fi OTA:
 - Чёрная дыра рисуется **вместо Galaxy** на CLASSIC face; Galaxy-код сохранён.
 - Переключатель: `UI_WATCH_BG` в `components/uni_ui/uni_ui.cpp`:
   `UI_WATCH_BG_BLACKHOLE` (по умолчанию) или `UI_WATCH_BG_GALAXY`.
-- Ассет: `410×330`, indexed8, 34 кадра, 30 fps, `format 2`
+- Ассет: `410×330`, indexed8, **34 кадра, 30 fps**, `format 2`
   (индексы + палитра 256×RGB565 LE), заголовок 4 КБ, magic `0x41484255`.
+  Источник: `images/blackHoleVideo.mp4` (896×512, 24 fps, 5.04 с).
+- Схема «ключевые кадры + кроссфейд»: 16 ключевых кадров из видео →
+  предварительно посчитанные 34 кроссфейд-кадра (1.13 с) → ассет.
+  `reserved[0]` = loop_ms (1133), `reserved[1]` = mode (0 = sequence,
+  1 = runtime crossfade). Рабочий режим — `sequence`; runtime crossfade
+  тяжелее (28 fps) и оставлен опцией.
 - Ассет лежит в **хвосте app-раздела**, `ASSET_OFFSET = 0x340000`;
   `partitions.csv` не меняется. Прошивка читает его через
   `esp_partition_mmap(esp_ota_get_running_partition(), ...)`.
@@ -536,17 +542,16 @@ Wi-Fi OTA:
   `append_anim.py` дополняет `build/smartwatch_60hz.bin` до offset и добавляет
   `build/anim/blackhole.bin`. OTA-образ должен быть этим же дополненным `.bin`,
   иначе BH-фон откатится на Galaxy.
-- Генерация: `python tools\gen_blackhole.py` (из `images/blackHole1.png`) →
-  `python tools\convert_anim.py --format indexed8`.
-- Геометрия статична: базовый слой (сглаженная база без тонких линий) не
-  меняется. Осталась **одна синяя замкнутая траектория** «шляпа с полями»:
-  верхняя дуга проходит внутри верхней сферы, плавным коротким Bezier
-  переходит на горизонтальные поля до краёв. Контур замкнут, по нему бежит
-  волна яркости; других анимированных линий нет.
+- Генерация: `python tools\video_keyframes.py --video images/blackHoleVideo.mp4
+  --keyframes 16 --out-frames 34 --loop-ms 5042 --fit cover ...` →
+  `python tools\convert_anim.py --format indexed8 --loop-ms 1133
+  --mode sequence`.
+- Геометрия/фон статичны; анимируется сам видео-контент. В AOD кадр
+  замирает.
 - Координаты: изображение `(0, 0, 410, 330)`, neon-часы `y = 330`, дата
   `y = 450`, батарея `y = 498`; статус-бар сверху. Отдельных hit-зон нет.
-- Redraw: item-diff по указателю кадра, damage только `410×330`, 30 fps;
-  полный redraw не нужен. В AOD анимация замирает.
+- Redraw: item-diff по указателю кадра, damage только `410×330`, кадры
+  30 fps, UI 60 fps; полный redraw не нужен.
 - Проверка: лог `blackhole: 410x330, 34 frames...`, `59.9 fps`, `missed 0`,
   `full 0`, `max ≤ 16.5 мс`; при отсутствии/битом ассете — Galaxy fallback.
 - Подробности: `docs/BLACK_HOLE.md`, раздел 0.

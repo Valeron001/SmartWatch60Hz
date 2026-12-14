@@ -73,7 +73,6 @@ static const char *UNI_UI_TAG = "UNI_UI";
 
 #define UI_BH_WIDTH 410
 #define UI_BH_HEIGHT 330
-#define UI_BH_FPS 30
 #define UI_BH_OFFSET 0x340000u
 #define UI_BH_MAX 0x4B0000u
 #define UI_BH_HEADER_SIZE 4096u
@@ -97,6 +96,9 @@ static const uint8_t *ui_bh_data;
 static esp_partition_mmap_handle_t ui_bh_mmap_handle;
 static uint16_t ui_bh_frame_count;
 static uint32_t ui_bh_frame_bytes;
+static uint32_t ui_bh_loop_ms;
+static uint8_t ui_bh_format;
+static uint8_t ui_bh_mode;
 static bool ui_bh_tried;
 static bool ui_bh_ready;
 
@@ -720,6 +722,73 @@ static void ui_draw_image(ui_canvas_t *c, int x, int y, int w, int h,
     }
 }
 
+static inline uint32_t ui_div255(uint32_t x)
+{
+    return (x + 1u + (x >> 8)) >> 8;
+}
+
+static inline uint16_t ui_mix565(uint16_t a, uint16_t b, uint8_t t)
+{
+    const uint32_t it = 255u - t;
+    const uint32_t r = ui_div255(((a >> 11) & 0x1F) * it + ((b >> 11) & 0x1F) * t);
+    const uint32_t g = ui_div255(((a >> 5) & 0x3F) * it + ((b >> 5) & 0x3F) * t);
+    const uint32_t bl = ui_div255((a & 0x1F) * it + (b & 0x1F) * t);
+    return (uint16_t)((r << 11) | (g << 5) | bl);
+}
+
+static void ui_draw_image_mix(ui_canvas_t *c, int x, int y, int w, int h,
+                              const uint8_t *a, const uint8_t *b, uint8_t mix,
+                              int stride, uint8_t format)
+{
+    if (!a || !b || w <= 0 || h <= 0) {
+        return;
+    }
+    const int y0 = y > c->y0 ? y : c->y0;
+    const int y1 = (y + h - 1) < c->y1 ? (y + h - 1) : c->y1;
+    const int x0 = x > c->x0 ? x : c->x0;
+    const int x1 = (x + w - 1) < c->x1 ? (x + w - 1) : c->x1;
+    if (x0 > x1 || y0 > y1) {
+        return;
+    }
+    const int col0 = x0 - x;
+    const int col1 = x1 - x;
+    if (format == 2) {
+        const uint8_t *pal_a = a + (size_t)w * h;
+        const uint8_t *pal_b = b + (size_t)w * h;
+        for (int row = y0 - y; row <= y1 - y; row++) {
+            const uint8_t *pa = a + (size_t)row * stride + col0;
+            const uint8_t *pb = b + (size_t)row * stride + col0;
+            uint16_t *dst = c->buf + (size_t)(y + row - c->y0) * c->stride +
+                            (x0 - c->buf_x0);
+            for (int col = col0; col <= col1; col++) {
+                const uint8_t ia = *pa++;
+                const uint8_t ib = *pb++;
+                const uint16_t ca =
+                    (uint16_t)(pal_a[(size_t)ia * 2] |
+                               ((uint16_t)pal_a[(size_t)ia * 2 + 1] << 8));
+                const uint16_t cb =
+                    (uint16_t)(pal_b[(size_t)ib * 2] |
+                               ((uint16_t)pal_b[(size_t)ib * 2 + 1] << 8));
+                *dst++ = __builtin_bswap16(ui_mix565(ca, cb, mix));
+            }
+        }
+    } else {
+        for (int row = y0 - y; row <= y1 - y; row++) {
+            const uint8_t *pa = a + (size_t)row * stride + (size_t)col0 * 2;
+            const uint8_t *pb = b + (size_t)row * stride + (size_t)col0 * 2;
+            uint16_t *dst = c->buf + (size_t)(y + row - c->y0) * c->stride +
+                            (x0 - c->buf_x0);
+            for (int col = col0; col <= col1; col++) {
+                const uint16_t ca = (uint16_t)(pa[0] | ((uint16_t)pa[1] << 8));
+                const uint16_t cb = (uint16_t)(pb[0] | ((uint16_t)pb[1] << 8));
+                *dst++ = __builtin_bswap16(ui_mix565(ca, cb, mix));
+                pa += 2;
+                pb += 2;
+            }
+        }
+    }
+}
+
 static void ui_draw_mask(ui_canvas_t *c, int x, int y, int w, int h,
                          const uint8_t *mask, uint16_t color)
 {
@@ -883,6 +952,8 @@ typedef struct {
     int scale;
     const uni_font_t *font;
     const uint8_t *image;
+    const uint8_t *image2;
+    uint8_t mix;
     int image_stride;
     uint8_t image_format;
     const void *widget;
@@ -1040,6 +1111,8 @@ static void unitem_commit(unitem *it)
     h = unitem_mix(h, (uint32_t)it->scale);
     h = unitem_mix(h, (uint32_t)(uintptr_t)it->font);
     h = unitem_mix(h, (uint32_t)(uintptr_t)it->image);
+    h = unitem_mix(h, (uint32_t)(uintptr_t)it->image2);
+    h = unitem_mix(h, it->mix);
     h = unitem_mix(h, (uint32_t)it->image_stride);
     h = unitem_mix(h, it->image_format);
     h = unitem_mix(h, (uint32_t)(uintptr_t)it->widget);
@@ -1173,6 +1246,27 @@ static unitem *unitem_image(unitem *items, int *count, int x, int y, int w, int 
     it->w = w;
     it->h = h;
     it->image = image;
+    it->image_stride = stride;
+    it->image_format = format;
+    unitem_commit(it);
+    return it;
+}
+
+static unitem *unitem_image_mix(unitem *items, int *count, int x, int y,
+                                int w, int h, const uint8_t *image,
+                                const uint8_t *image2, uint8_t mix,
+                                int stride, uint8_t format)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_IMAGE;
+    it->x = x;
+    it->y = y;
+    it->w = w;
+    it->h = h;
+    it->image = image;
+    it->image2 = image2;
+    it->mix = mix;
     it->image_stride = stride;
     it->image_format = format;
     unitem_commit(it);
@@ -1360,7 +1454,14 @@ static void unitem_draw_impl(const unitem *it, ui_canvas_t *c)
         ui_draw_text(c, it->x, it->y, it->scale, it->color, it->text);
         break;
     case UNITEM_IMAGE:
-        ui_draw_image(c, it->x, it->y, it->w, it->h, it->image, it->image_stride, it->image_format);
+        if (it->image2) {
+            ui_draw_image_mix(c, it->x, it->y, it->w, it->h, it->image,
+                              it->image2, it->mix, it->image_stride,
+                              it->image_format);
+        } else {
+            ui_draw_image(c, it->x, it->y, it->w, it->h, it->image,
+                          it->image_stride, it->image_format);
+        }
         break;
     case UNITEM_MASK:
         ui_draw_mask(c, it->x, it->y, it->w, it->h, it->image, it->color);
@@ -4831,10 +4932,13 @@ static bool ui_bh_ensure(void)
 
     const ui_bh_header_t *h = (const ui_bh_header_t *)ptr;
     const uint32_t need = (uint32_t)UI_BH_WIDTH * UI_BH_HEIGHT;
-    if (h->magic != UI_BH_MAGIC || h->version != 1 || h->format != 2 ||
+    const uint32_t frame_need =
+        h->format == 2 ? need + UI_BH_PALETTE_BYTES : need * 2u;
+    if (h->magic != UI_BH_MAGIC || h->version != 1 ||
+        (h->format != 0 && h->format != 2) ||
         h->width != UI_BH_WIDTH || h->height != UI_BH_HEIGHT ||
         h->frames == 0 || h->frames > 128 ||
-        h->frame_bytes < need + UI_BH_PALETTE_BYTES ||
+        h->frame_bytes < frame_need ||
         (uint64_t)UI_BH_HEADER_SIZE +
                 (uint64_t)h->frames * h->frame_bytes >
             UI_BH_MAX) {
@@ -4847,9 +4951,14 @@ static bool ui_bh_ensure(void)
     ui_bh_data = (const uint8_t *)ptr + UI_BH_HEADER_SIZE;
     ui_bh_frame_count = h->frames;
     ui_bh_frame_bytes = h->frame_bytes;
+    ui_bh_format = h->format;
+    ui_bh_loop_ms = h->reserved[0] ? h->reserved[0] : 5000u;
+    ui_bh_mode = (uint8_t)(h->reserved[1] ? 1 : 0);
     ui_bh_ready = true;
-    ESP_LOGI(UNI_UI_TAG, "blackhole: %ux%u, %u frames, %lu bytes/frame",
-             h->width, h->height, h->frames, (unsigned long)h->frame_bytes);
+    ESP_LOGI(UNI_UI_TAG,
+             "blackhole: %ux%u, %u frames, %lu bytes/frame, fmt %u, loop %lu ms",
+             h->width, h->height, h->frames, (unsigned long)h->frame_bytes,
+             h->format, (unsigned long)ui_bh_loop_ms);
     return true;
 }
 
@@ -4870,11 +4979,29 @@ static void ui_watch_layout(void)
     bool bh_drawn = false;
 #if UI_WATCH_BG == UI_WATCH_BG_BLACKHOLE
     if (ui_bh_ensure()) {
-        const uint32_t frame =
-            (ui_anim_us / (1000000u / UI_BH_FPS)) % ui_bh_frame_count;
-        unitem_image(ui_watch_items, &ui_watch_item_count, 0, 0,
-                     UI_BH_WIDTH, UI_BH_HEIGHT, ui_bh_frame(frame),
-                     UI_BH_WIDTH, 2);
+        const uint32_t loop_ms = ui_bh_loop_ms ? ui_bh_loop_ms : 5000u;
+        const uint32_t t_ms = (ui_anim_us / 1000u) % loop_ms;
+        const int stride = ui_bh_format == 0 ? UI_BH_WIDTH * 2 : UI_BH_WIDTH;
+        if (ui_bh_mode == 0) {
+            const uint32_t frame =
+                (uint32_t)(((uint64_t)t_ms * ui_bh_frame_count) / loop_ms);
+            unitem_image(ui_watch_items, &ui_watch_item_count, 0, 0,
+                         UI_BH_WIDTH, UI_BH_HEIGHT,
+                         ui_bh_frame(frame % ui_bh_frame_count), stride,
+                         ui_bh_format);
+        } else {
+            uint32_t key_ms = loop_ms / ui_bh_frame_count;
+            if (key_ms == 0) {
+                key_ms = 1;
+            }
+            const uint32_t k0 = (t_ms / key_ms) % ui_bh_frame_count;
+            const uint32_t k1 = (k0 + 1u) % ui_bh_frame_count;
+            const uint32_t frac = t_ms % key_ms;
+            const uint8_t mix = (uint8_t)((frac * 255u) / key_ms);
+            unitem_image_mix(ui_watch_items, &ui_watch_item_count, 0, 0,
+                             UI_BH_WIDTH, UI_BH_HEIGHT, ui_bh_frame(k0),
+                             ui_bh_frame(k1), mix, stride, ui_bh_format);
+        }
         bh_drawn = true;
     }
 #endif
