@@ -35,7 +35,22 @@ def load_frames(path):
     return frames
 
 
-def build_palette(ref):
+def build_palette(frames):
+    samples = []
+    max_pixels = 400000
+    per = max(1, max_pixels // max(1, len(frames)))
+    for frame in frames:
+        arr = np.asarray(frame, dtype=np.uint8)
+        h, w = arr.shape[:2]
+        step = max(1, int(round((h * w / float(per)) ** 0.5)))
+        samples.append(arr[::step, ::step].reshape(-1, 3))
+    pixels = np.concatenate(samples, axis=0)
+    n = pixels.shape[0]
+    wq = 512
+    hq = (n + wq - 1) // wq
+    padded = np.zeros((hq * wq, 3), dtype=np.uint8)
+    padded[:n] = pixels
+    ref = Image.fromarray(padded.reshape(hq, wq, 3), "RGB")
     q = ref.quantize(colors=256, method=Image.Quantize.MEDIANCUT)
     pal = q.getpalette()
     if pal is None:
@@ -51,8 +66,8 @@ def build_palette(ref):
     return pal_img, pal_list, black_idx
 
 
-def frame_indexed(frame, pal_img, black_idx):
-    q = frame.quantize(palette=pal_img, dither=Image.Dither.FLOYDSTEINBERG)
+def frame_indexed(frame, pal_img, black_idx, dither):
+    q = frame.quantize(palette=pal_img, dither=dither)
     idx = np.asarray(q, dtype=np.uint8).copy()
     src = np.asarray(frame, dtype=np.uint8)
     black = src.max(axis=2) <= 2
@@ -78,6 +93,7 @@ def main():
     fps = 30
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
 
+    dither = Image.Dither.NONE if args.no_dither else Image.Dither.FLOYDSTEINBERG
     if args.format == "rgb565":
         pal_img = None
         pal_bytes = b""
@@ -85,7 +101,7 @@ def main():
         frame_bytes = w * h * 2
         format_id = FORMAT_RGB565
     else:
-        pal_img, pal_list, black_idx = build_palette(frames[0])
+        pal_img, pal_list, black_idx = build_palette(frames)
         pal_rgb = np.array(pal_list, dtype=np.uint16).reshape(256, 3)
         pal_bytes = rgb565_bytes(pal_rgb.reshape(-1).tolist())
         frame_bytes = w * h + len(pal_bytes)
@@ -105,7 +121,7 @@ def main():
             payload += data
             preview.append(frame)
         else:
-            idx = frame_indexed(frame, pal_img, black_idx)
+            idx = frame_indexed(frame, pal_img, black_idx, dither)
             data = idx.tobytes() + pal_bytes
             if len(data) < frame_bytes:
                 data += b"\x00" * (frame_bytes - len(data))

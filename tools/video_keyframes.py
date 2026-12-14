@@ -28,6 +28,32 @@ def fit_frame(frame, out_w, out_h, mode):
     return canvas
 
 
+def parse_aspect(text):
+    if not text:
+        return None
+    parts = text.replace("/", ":").split(":")
+    if len(parts) != 2:
+        raise SystemExit(f"bad crop aspect: {text}")
+    aw, ah = float(parts[0]), float(parts[1])
+    if aw <= 0 or ah <= 0:
+        raise SystemExit(f"bad crop aspect: {text}")
+    return aw / ah
+
+
+def crop_aspect(frame, aspect):
+    h, w = frame.shape[:2]
+    cur = w / float(h)
+    if abs(cur - aspect) < 1e-3:
+        return frame
+    if cur > aspect:
+        nw = max(1, int(round(h * aspect)))
+        x0 = (w - nw) // 2
+        return frame[:, x0:x0 + nw]
+    nh = max(1, int(round(w / aspect)))
+    y0 = (h - nh) // 2
+    return frame[y0:y0 + nh, :]
+
+
 def composite_frame(frame, out_w, out_h, blur_sigma, dark):
     bg = fit_frame(frame, out_w, out_h, "cover").astype(np.float32)
     if blur_sigma > 0:
@@ -59,12 +85,14 @@ def main():
     parser.add_argument("--out-frames", type=int, default=0)
     parser.add_argument("--loop-ms", type=int, default=0)
     parser.add_argument("--fit", choices=["cover", "contain"], default="cover")
+    parser.add_argument("--crop-aspect", default="")
     parser.add_argument("--direct", action="store_true")
     parser.add_argument("--composite", action="store_true")
     parser.add_argument("--blur-sigma", type=float, default=6.0)
     parser.add_argument("--bg-dark", type=float, default=0.6)
     parser.add_argument("--preview", default="build/anim/preview_keyframes.gif")
     args = parser.parse_args()
+    crop = parse_aspect(args.crop_aspect)
 
     cap = cv2.VideoCapture(args.video)
     if not cap.isOpened():
@@ -77,7 +105,8 @@ def main():
         raise SystemExit("bad video duration")
     print(f"video: {count} frames, {fps:.3f} fps, {duration_ms} ms; "
           f"loop={loop_ms} ms; keyframes={args.keyframes}; "
-          f"direct={args.direct}; composite={args.composite}")
+          f"direct={args.direct}; composite={args.composite}; "
+          f"crop={args.crop_aspect or 'none'}")
 
     os.makedirs(args.out, exist_ok=True)
     for name in os.listdir(args.out):
@@ -93,6 +122,8 @@ def main():
             ok, frame = cap.read()
             if not ok:
                 raise SystemExit(f"cannot read frame at {t_ms:.0f} ms")
+            if crop:
+                frame = crop_aspect(frame, crop)
             if args.composite:
                 frame = composite_frame(frame, args.width, args.height,
                                         args.blur_sigma, args.bg_dark)
@@ -110,6 +141,8 @@ def main():
             ok, frame = cap.read()
             if not ok:
                 raise SystemExit(f"cannot read frame at {t_ms:.0f} ms")
+            if crop:
+                frame = crop_aspect(frame, crop)
             if args.composite:
                 frame = composite_frame(frame, args.width, args.height,
                                         args.blur_sigma, args.bg_dark)
@@ -143,7 +176,7 @@ def main():
         args.preview,
         save_all=True,
         append_images=pv[1:],
-        duration=int(1000 / 15),
+        duration=int(round(loop_ms / max(1, len(pv)))),
         loop=0,
         optimize=True,
     )
@@ -154,6 +187,7 @@ def main():
         f.write(f"keyframes={args.keyframes}\n")
         f.write(f"size={args.width}x{args.height}\n")
         f.write(f"fit={args.fit}\n")
+        f.write(f"crop_aspect={args.crop_aspect}\n")
         f.write(f"direct={args.direct}\n")
         f.write(f"composite={args.composite}\n")
     print(f"frames saved to {args.out}")

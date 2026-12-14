@@ -526,15 +526,16 @@ Wi-Fi OTA:
 - Чёрная дыра рисуется **вместо Galaxy** на CLASSIC face; Galaxy-код сохранён.
 - Переключатель: `UI_WATCH_BG` в `components/uni_ui/uni_ui.cpp`:
   `UI_WATCH_BG_BLACKHOLE` (по умолчанию) или `UI_WATCH_BG_GALAXY`.
-- Ассет: **160×196**, indexed8, **120 кадров, 15 fps, 8.0 с**, `format 2`
+- Ассет: **205×251**, indexed8, **94 кадра, ~11.75 fps, 8.0 с**, `format 2`
   (индексы + палитра 256×RGB565 LE), заголовок 4 КБ, magic `0x41484255`.
-  На экран выводится с nearest upscale до **410×502** (full-screen), позиция
-  `(0, 0)`. Источник: `images/catHat.mp4` (1280×720, 24 fps, 8.0 с). Ассет
-  3.65 МиБ (3 828 736 Б), в app-слоте свободно ~1.04 МиБ (13%).
-- Схема `--direct --composite`: 120 кадров берутся напрямую из видео; для
-  каждого кадра фон — cover-кадр 160×196 (Gaussian blur sigma 5, яркость ×0.55),
-  поверх по центру — полный кадр 16:9 (160×90, contain, без кропа). Так видео
-  целиком и заполняет весь экран. `reserved[0]` = loop_ms (8000),
+  На экран выводится с ровным 2× nearest upscale до **410×502** (full-screen),
+  позиция `(0, 0)`. Источник: `images/catHat.mp4` (1280×720, 24 fps, 8.0 с).
+  Ассет 4 889 088 Б (4.66 МиБ), в app-слоте свободно 26 112 Б (0.3%).
+- Схема `--direct --composite --crop-aspect 4:3`: исходник кропается по
+  центру до 960×720 (кот целиком, без обрезки), фон кадра — cover 205×251
+  (Gaussian blur sigma 2, яркость ×0.45), поверх по центру — полный кадр 4:3
+  (205×154, contain). Палитра из 256 цветов строится по всем 94 кадрам;
+  дизеринг отключён (`--no-dither`). `reserved[0]` = loop_ms (8000),
   `reserved[1]` = mode (0 = sequence, 1 = runtime crossfade). Рабочий режим —
   `sequence`; runtime crossfade тяжёлый (21–28 fps) и оставлен опцией.
 - Ассет лежит в **хвосте app-раздела**, `ASSET_OFFSET = 0x340000`;
@@ -546,21 +547,22 @@ Wi-Fi OTA:
   `build/anim/blackhole.bin`. OTA-образ должен быть этим же дополненным `.bin`,
   иначе BH-фон откатится на Galaxy.
 - Генерация: `python tools\video_keyframes.py --video images/catHat.mp4
-  --direct --composite --out-frames 120 --loop-ms 8000 --width 160 --height 196
-  --blur-sigma 5 --bg-dark 0.55 --out build\anim\png` →
+  --direct --composite --crop-aspect 4:3 --out-frames 94 --loop-ms 8000
+  --width 205 --height 251 --blur-sigma 2 --bg-dark 0.45 --out build\anim\png` →
   `python tools\convert_anim.py --in build\anim\png --format indexed8
-  --out build\anim\blackhole.bin --loop-ms 8000 --mode sequence`.
+  --out build\anim\blackhole.bin --loop-ms 8000 --mode sequence --no-dither`.
 - Геометрия/фон статичны; анимируется сам видео-контент. В AOD кадр
   замирает.
-- Координаты: видео `(0, 0, 410, 502)` на весь экран; поверх него neon-часы
-  `y = 330`, дата `y = 450`, батарея `y = 498`; статус-бар сверху. Верхняя
-  подложка статус-бара `(0, 0, 410, 28)` alpha 110 только при `bh_drawn`; нижней
-  затемняющей подложки нет. Отдельных hit-зон нет.
-- Размер: app-образ 7 236 608 Б < app-раздел 8 323 072 Б (`0x7F0000`);
-  свободно 1 086 464 Б (13%).
+- Координаты: видео `(0, 0, 410, 502)` на весь экран (резкая полоса 4:3
+  занимает `y ≈ 96..404`); поверх него neon-часы `y = 330`, дата `y = 450`,
+  батарея `y = 498`; статус-бар сверху. Верхняя подложка статус-бара
+  `(0, 0, 410, 28)` alpha 110 только при `bh_drawn`; нижней затемняющей
+  подложки нет. Отдельных hit-зон нет.
+- Размер: app-образ 8 296 960 Б < app-раздел 8 323 072 Б (`0x7F0000`);
+  свободно 26 112 Б (0.3%).
 - Redraw: item-diff по указателю кадра, damage на весь экран `410×502`
-  (full-frame при смене кадра), кадры 15 fps (120 кадров / 8 с), UI 60 fps.
-- Проверка: лог `blackhole: 160x196, 120 frames, 31872 bytes/frame, fmt 2,
-  loop 8000 ms`, `59.8 fps`, `missed 0`, `full 30/2 с`, `max ~21.4 мс`;
-  при отсутствии/битом ассете — Galaxy fallback.
+  (full-frame при смене кадра), кадры ~11.75 fps (94 кадра / 8 с), UI 60 fps.
+- Проверка: лог `blackhole: 205x251, 94 frames, 51968 bytes/frame, fmt 2,
+  loop 8000 ms`, `59.8 fps`, `missed 0`, `full 24/2 с`, `max ~21.2 мс`,
+  `draw ~4.0 мс`; при отсутствии/битом ассете — Galaxy fallback.
 - Подробности: `docs/BLACK_HOLE.md`, раздел 0.
