@@ -72,9 +72,9 @@ static const char *UNI_UI_TAG = "UNI_UI";
 #endif
 
 #define UI_BH_WIDTH 410
-#define UI_BH_HEIGHT 330
+#define UI_BH_HEIGHT 502
 #define UI_BH_SRC_W 205
-#define UI_BH_SRC_H 165
+#define UI_BH_SRC_H 251
 #define UI_BH_OFFSET 0x340000u
 #define UI_BH_MAX 0x4B0000u
 #define UI_BH_HEADER_SIZE 4096u
@@ -5075,6 +5075,11 @@ static void ui_watch_layout(void)
             (ui_anim_us / UI_GALAXY_PERIOD_US) * UI_GALAXY_PERIOD_US;
         unitem_galaxy(ui_watch_items, &ui_watch_item_count,
                       0, 0, UI_W, UI_H, gtag);
+    }
+
+    if (bh_drawn) {
+        unitem_rrect_alpha(ui_watch_items, &ui_watch_item_count, 0, 0,
+                           UI_W, 28, 0, UI_COL_BG, 110);
     }
 
 #if UI_CLOCK_STYLE == UI_CLOCK_STYLE_NEON

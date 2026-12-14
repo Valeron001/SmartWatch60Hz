@@ -526,12 +526,12 @@ Wi-Fi OTA:
 - Чёрная дыра рисуется **вместо Galaxy** на CLASSIC face; Galaxy-код сохранён.
 - Переключатель: `UI_WATCH_BG` в `components/uni_ui/uni_ui.cpp`:
   `UI_WATCH_BG_BLACKHOLE` (по умолчанию) или `UI_WATCH_BG_GALAXY`.
-- Ассет: **205×165**, indexed8, **120 кадров, 24 fps, 5.04 с**, `format 2`
+- Ассет: **205×251**, indexed8, **90 кадров, ~18 fps, 5.04 с**, `format 2`
   (индексы + палитра 256×RGB565 LE), заголовок 4 КБ, magic `0x41484255`.
-  На экран выводится с 2× nearest upscale до 410×330.
+  На экран выводится с 2× nearest upscale до **410×502** (full-screen).
   Источник: `images/blackHoleVideo.mp4` (896×512, 24 fps, 5.04 с).
 - Схема «ключевые кадры + кроссфейд»: 16 ключевых кадров из видео →
-  предварительно посчитанные 120 кроссфейд-кадров 205×165 (5.04 с) → ассет.
+  предварительно посчитанные 90 кроссфейд-кадров 205×251 (5.04 с) → ассет.
   `reserved[0]` = loop_ms (5042), `reserved[1]` = mode (0 = sequence,
   1 = runtime crossfade). Рабочий режим — `sequence`; runtime crossfade
   тяжёлый (21–28 fps) и оставлен опцией.
@@ -544,16 +544,19 @@ Wi-Fi OTA:
   `build/anim/blackhole.bin`. OTA-образ должен быть этим же дополненным `.bin`,
   иначе BH-фон откатится на Galaxy.
 - Генерация: `python tools\video_keyframes.py --video images/blackHoleVideo.mp4
-  --keyframes 16 --out-frames 120 --width 205 --height 165 --loop-ms 5042
+  --keyframes 16 --out-frames 90 --width 205 --height 251 --loop-ms 5042
   --fit cover ...` →
   `python tools\convert_anim.py --format indexed8 --loop-ms 5042
   --mode sequence`.
 - Геометрия/фон статичны; анимируется сам видео-контент. В AOD кадр
   замирает.
-- Координаты: изображение `(0, 0, 410, 330)`, neon-часы `y = 330`, дата
-  `y = 450`, батарея `y = 498`; статус-бар сверху. Отдельных hit-зон нет.
-- Redraw: item-diff по указателю кадра, damage только `410×330`, кадры
-  24 fps (120 кадров / 5.04 с), UI 60 fps; полный redraw не нужен.
-- Проверка: лог `blackhole: 205x165, 120 frames...`, `59.8 fps`, `missed 0`,
-  `full 0`, `max ≤ 16.5 мс`; при отсутствии/битом ассете — Galaxy fallback.
+- Координаты: видео на весь экран `(0, 0, 410, 502)`; поверх — только
+  верхний scrim `0..28` под статус-бар, без нижнего затемнения; neon-часы
+  `y = 330`, дата `y = 450`, батарея `y = 498` рисуются прямо поверх видео.
+  Отдельных hit-зон нет.
+- Redraw: item-diff по указателю кадра, damage на весь экран `410×502`
+  (full-frame при смене кадра), кадры ~18 fps (90 кадров / 5.04 с), UI 60 fps.
+- Проверка: лог `blackhole: 205x251, 90 frames...`, `59.8 fps`, `missed 0`,
+  `full 36/2 с`, `max` на полных кадрах до ~28.8 мс; при отсутствии/битом
+  ассете — Galaxy fallback.
 - Подробности: `docs/BLACK_HOLE.md`, раздел 0.
