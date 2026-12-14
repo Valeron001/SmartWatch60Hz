@@ -526,17 +526,17 @@ Wi-Fi OTA:
 - Чёрная дыра рисуется **вместо Galaxy** на CLASSIC face; Galaxy-код сохранён.
 - Переключатель: `UI_WATCH_BG` в `components/uni_ui/uni_ui.cpp`:
   `UI_WATCH_BG_BLACKHOLE` (по умолчанию) или `UI_WATCH_BG_GALAXY`.
-- Ассет: **205×114**, indexed8, **75 кадров, ~14.5 fps, 5.17 с**, `format 2`
+- Ассет: **160×196**, indexed8, **120 кадров, 15 fps, 8.0 с**, `format 2`
   (индексы + палитра 256×RGB565 LE), заголовок 4 КБ, magic `0x41484255`.
-  На экран выводится с 2× nearest upscale до **410×228** в верхней части,
-  позиция `(0, 51)`, полный кадр contain (пропорции оригинала).
-  Источник: `images/blackHole2.mp4` (864×480, 24 fps, 5.17 с). Ассет 1.80 МБ,
-  в app-слоте ~3.1 МБ свободно.
-- Схема «ключевые кадры + кроссфейд»: 16 ключевых кадров из видео →
-  предварительно посчитанные 75 кроссфейд-кадров 205×114 (5.17 с) → ассет.
-  `reserved[0]` = loop_ms (5167), `reserved[1]` = mode (0 = sequence,
-  1 = runtime crossfade). Рабочий режим — `sequence`; runtime crossfade
-  тяжёлый (21–28 fps) и оставлен опцией.
+  На экран выводится с nearest upscale до **410×502** (full-screen), позиция
+  `(0, 0)`. Источник: `images/catHat.mp4` (1280×720, 24 fps, 8.0 с). Ассет
+  3.65 МиБ (3 828 736 Б), в app-слоте свободно ~1.04 МиБ (13%).
+- Схема `--direct --composite`: 120 кадров берутся напрямую из видео; для
+  каждого кадра фон — cover-кадр 160×196 (Gaussian blur sigma 5, яркость ×0.55),
+  поверх по центру — полный кадр 16:9 (160×90, contain, без кропа). Так видео
+  целиком и заполняет весь экран. `reserved[0]` = loop_ms (8000),
+  `reserved[1]` = mode (0 = sequence, 1 = runtime crossfade). Рабочий режим —
+  `sequence`; runtime crossfade тяжёлый (21–28 fps) и оставлен опцией.
 - Ассет лежит в **хвосте app-раздела**, `ASSET_OFFSET = 0x340000`;
   `partitions.csv` не меняется. Прошивка читает его через
   `esp_partition_mmap(esp_ota_get_running_partition(), ...)`.
@@ -545,20 +545,22 @@ Wi-Fi OTA:
   `append_anim.py` дополняет `build/smartwatch_60hz.bin` до offset и добавляет
   `build/anim/blackhole.bin`. OTA-образ должен быть этим же дополненным `.bin`,
   иначе BH-фон откатится на Galaxy.
-- Генерация: `python tools\video_keyframes.py --video images/blackHole2.mp4
-  --keyframes 16 --out-frames 75 --width 205 --height 114 --loop-ms 5167
-  --fit contain ...` →
-  `python tools\convert_anim.py --format indexed8 --loop-ms 5167
-  --mode sequence`.
+- Генерация: `python tools\video_keyframes.py --video images/catHat.mp4
+  --direct --composite --out-frames 120 --loop-ms 8000 --width 160 --height 196
+  --blur-sigma 5 --bg-dark 0.55 --out build\anim\png` →
+  `python tools\convert_anim.py --in build\anim\png --format indexed8
+  --out build\anim\blackhole.bin --loop-ms 8000 --mode sequence`.
 - Геометрия/фон статичны; анимируется сам видео-контент. В AOD кадр
   замирает.
-- Координаты: видео `(0, 51, 410, 228)`, только верхняя часть над часами;
-  под ним чёрный фон и neon-часы `y = 330`, дата `y = 450`, батарея
-  `y = 498`; статус-бар сверху. Затемняющих подложек нет. Отдельных hit-зон
-  нет.
-- Redraw: item-diff по указателю кадра, damage только `410×228` (full 0),
-  кадры ~14.5 fps (75 кадров / 5.17 с), UI 60 fps.
-- Проверка: лог `blackhole: 205x114, 75 frames, 23884 bytes/frame, loop 5167 ms`,
-  `59.9 fps`, `missed 0`, `full 0`, `max ~16.9 мс`; при отсутствии/битом
-  ассете — Galaxy fallback.
+- Координаты: видео `(0, 0, 410, 502)` на весь экран; поверх него neon-часы
+  `y = 330`, дата `y = 450`, батарея `y = 498`; статус-бар сверху. Верхняя
+  подложка статус-бара `(0, 0, 410, 28)` alpha 110 только при `bh_drawn`; нижней
+  затемняющей подложки нет. Отдельных hit-зон нет.
+- Размер: app-образ 7 236 608 Б < app-раздел 8 323 072 Б (`0x7F0000`);
+  свободно 1 086 464 Б (13%).
+- Redraw: item-diff по указателю кадра, damage на весь экран `410×502`
+  (full-frame при смене кадра), кадры 15 fps (120 кадров / 8 с), UI 60 fps.
+- Проверка: лог `blackhole: 160x196, 120 frames, 31872 bytes/frame, fmt 2,
+  loop 8000 ms`, `59.8 fps`, `missed 0`, `full 30/2 с`, `max ~21.4 мс`;
+  при отсутствии/битом ассете — Galaxy fallback.
 - Подробности: `docs/BLACK_HOLE.md`, раздел 0.

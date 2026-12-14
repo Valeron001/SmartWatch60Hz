@@ -28,6 +28,27 @@ def fit_frame(frame, out_w, out_h, mode):
     return canvas
 
 
+def composite_frame(frame, out_w, out_h, blur_sigma, dark):
+    bg = fit_frame(frame, out_w, out_h, "cover").astype(np.float32)
+    if blur_sigma > 0:
+        bg = cv2.GaussianBlur(bg, (0, 0), blur_sigma)
+    bg = np.clip(bg * dark, 0, 255).astype(np.uint8)
+    h, w = frame.shape[:2]
+    scale = min(out_w / w, out_h / h)
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    resized = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LANCZOS4)
+    x0 = (out_w - nw) // 2
+    y0 = (out_h - nh) // 2
+    out = bg.copy()
+    out[y0:y0 + nh, x0:x0 + nw] = resized
+    return out
+
+
+def to_image(bgr):
+    return Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), "RGB")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--video", default="images/blackHoleVideo.mp4")
@@ -38,6 +59,10 @@ def main():
     parser.add_argument("--out-frames", type=int, default=0)
     parser.add_argument("--loop-ms", type=int, default=0)
     parser.add_argument("--fit", choices=["cover", "contain"], default="cover")
+    parser.add_argument("--direct", action="store_true")
+    parser.add_argument("--composite", action="store_true")
+    parser.add_argument("--blur-sigma", type=float, default=6.0)
+    parser.add_argument("--bg-dark", type=float, default=0.6)
     parser.add_argument("--preview", default="build/anim/preview_keyframes.gif")
     args = parser.parse_args()
 
@@ -51,60 +76,74 @@ def main():
     if loop_ms <= 0:
         raise SystemExit("bad video duration")
     print(f"video: {count} frames, {fps:.3f} fps, {duration_ms} ms; "
-          f"loop={loop_ms} ms; keyframes={args.keyframes}")
+          f"loop={loop_ms} ms; keyframes={args.keyframes}; "
+          f"direct={args.direct}; composite={args.composite}")
 
     os.makedirs(args.out, exist_ok=True)
     for name in os.listdir(args.out):
         if name.lower().endswith(".png"):
             os.remove(os.path.join(args.out, name))
-    keyframes = []
-    for k in range(args.keyframes):
-        t_ms = loop_ms * k / args.keyframes
-        cap.set(cv2.CAP_PROP_POS_MSEC, t_ms)
-        ok, frame = cap.read()
-        if not ok:
-            raise SystemExit(f"cannot read frame at {t_ms:.0f} ms")
-        frame = fit_frame(frame, args.width, args.height, args.fit)
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        img = Image.fromarray(rgb, "RGB")
-        if args.out_frames <= 0:
-            img.save(os.path.join(args.out, f"key_{k:03d}.png"))
-        keyframes.append(img)
-    cap.release()
 
-    if args.out_frames > 0:
-        for i in range(args.out_frames):
-            u = i / float(args.out_frames) * args.keyframes
-            k0 = int(u) % args.keyframes
-            k1 = (k0 + 1) % args.keyframes
-            frac = u - int(u)
-            a = np.asarray(keyframes[k0], dtype=np.float32)
-            b = np.asarray(keyframes[k1], dtype=np.float32)
-            mix = np.clip(a * (1.0 - frac) + b * frac, 0, 255).astype(np.uint8)
-            Image.fromarray(mix, "RGB").save(
-                os.path.join(args.out, f"frame_{i:03d}.png")
-            )
+    preview_images = []
+    if args.direct:
+        total = args.out_frames if args.out_frames > 0 else args.keyframes
+        for i in range(total):
+            t_ms = loop_ms * i / total
+            cap.set(cv2.CAP_PROP_POS_MSEC, t_ms)
+            ok, frame = cap.read()
+            if not ok:
+                raise SystemExit(f"cannot read frame at {t_ms:.0f} ms")
+            if args.composite:
+                frame = composite_frame(frame, args.width, args.height,
+                                        args.blur_sigma, args.bg_dark)
+            else:
+                frame = fit_frame(frame, args.width, args.height, args.fit)
+            img = to_image(frame)
+            img.save(os.path.join(args.out, f"frame_{i:03d}.png"))
+            preview_images.append(img)
+        cap.release()
+    else:
+        keyframes = []
+        for k in range(args.keyframes):
+            t_ms = loop_ms * k / args.keyframes
+            cap.set(cv2.CAP_PROP_POS_MSEC, t_ms)
+            ok, frame = cap.read()
+            if not ok:
+                raise SystemExit(f"cannot read frame at {t_ms:.0f} ms")
+            if args.composite:
+                frame = composite_frame(frame, args.width, args.height,
+                                        args.blur_sigma, args.bg_dark)
+            else:
+                frame = fit_frame(frame, args.width, args.height, args.fit)
+            img = to_image(frame)
+            if args.out_frames <= 0:
+                img.save(os.path.join(args.out, f"key_{k:03d}.png"))
+            keyframes.append(img)
+        cap.release()
+        if args.out_frames > 0:
+            for i in range(args.out_frames):
+                u = i / float(args.out_frames) * args.keyframes
+                k0 = int(u) % args.keyframes
+                k1 = (k0 + 1) % args.keyframes
+                frac = u - int(u)
+                a = np.asarray(keyframes[k0], dtype=np.float32)
+                b = np.asarray(keyframes[k1], dtype=np.float32)
+                mix = np.clip(a * (1.0 - frac) + b * frac, 0, 255).astype(np.uint8)
+                img = Image.fromarray(mix, "RGB")
+                img.save(os.path.join(args.out, f"frame_{i:03d}.png"))
+                preview_images.append(img)
+        else:
+            preview_images = keyframes
 
     os.makedirs(os.path.dirname(args.preview) or ".", exist_ok=True)
-    preview = []
-    total = max(args.keyframes, int(round(loop_ms / 1000.0 * 15.0)))
-    for i in range(total):
-        u = i / float(total) * args.keyframes
-        k0 = int(u) % args.keyframes
-        k1 = (k0 + 1) % args.keyframes
-        frac = u - int(u)
-        a = np.asarray(keyframes[k0], dtype=np.float32)
-        b = np.asarray(keyframes[k1], dtype=np.float32)
-        mix = np.clip(a * (1.0 - frac) + b * frac, 0, 255).astype(np.uint8)
-        img = Image.fromarray(mix, "RGB").resize(
-            (args.width // 2, args.height // 2), Image.LANCZOS
-        )
-        preview.append(img)
-    preview[0].save(
+    pw = max(1, args.width // 2)
+    ph = max(1, args.height // 2)
+    pv = [im.resize((pw, ph), Image.LANCZOS) for im in preview_images]
+    pv[0].save(
         args.preview,
         save_all=True,
-        append_images=preview[1:],
-        duration=66,
+        append_images=pv[1:],
+        duration=int(1000 / 15),
         loop=0,
         optimize=True,
     )
@@ -115,7 +154,9 @@ def main():
         f.write(f"keyframes={args.keyframes}\n")
         f.write(f"size={args.width}x{args.height}\n")
         f.write(f"fit={args.fit}\n")
-    print(f"keyframes saved to {args.out}")
+        f.write(f"direct={args.direct}\n")
+        f.write(f"composite={args.composite}\n")
+    print(f"frames saved to {args.out}")
     print(f"preview={args.preview}")
 
 
