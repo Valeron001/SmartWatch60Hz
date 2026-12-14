@@ -523,46 +523,67 @@ Wi-Fi OTA:
 
 ## 11. Black Hole на классическом циферблате
 
-- Чёрная дыра рисуется **вместо Galaxy** на CLASSIC face; Galaxy-код сохранён.
-- Переключатель: `UI_WATCH_BG` в `components/uni_ui/uni_ui.cpp`:
-  `UI_WATCH_BG_BLACKHOLE` (по умолчанию) или `UI_WATCH_BG_GALAXY`.
-- Ассет: **205×251**, indexed8, **94 кадра, ~11.75 fps, 8.0 с**, `format 2`
-  (индексы + палитра 256×RGB565 LE), заголовок 4 КБ, magic `0x41484255`.
-  На экран выводится с ровным 2× nearest upscale до **410×502** (full-screen),
-  позиция `(0, 0)`. Источник: `images/catHat.mp4` (1280×720, 24 fps, 8.0 с).
-  Ассет 4 889 088 Б (4.66 МиБ), в app-слоте свободно 26 112 Б (0.3%).
-- Схема `--direct --composite --crop-aspect 4:3`: исходник кропается по
-  центру до 960×720 (кот целиком, без обрезки), фон кадра — cover 205×251
-  (Gaussian blur sigma 2, яркость ×0.45), поверх по центру — полный кадр 4:3
-  (205×154, contain). Палитра из 256 цветов строится по всем 94 кадрам;
-  дизеринг отключён (`--no-dither`). `reserved[0]` = loop_ms (8000),
-  `reserved[1]` = mode (0 = sequence, 1 = runtime crossfade). Рабочий режим —
-  `sequence`; runtime crossfade тяжёлый (21–28 fps) и оставлен опцией.
-- Ассет лежит в **хвосте app-раздела**, `ASSET_OFFSET = 0x340000`;
-  `partitions.csv` не меняется. Прошивка читает его через
-  `esp_partition_mmap(esp_ota_get_running_partition(), ...)`.
-- Сборка: `idf.py build` → `python tools\append_anim.py` →
-  `idf.py -p COM14 flash`; либо `tools/flash_anim.ps1`.
-  `append_anim.py` дополняет `build/smartwatch_60hz.bin` до offset и добавляет
-  `build/anim/blackhole.bin`. OTA-образ должен быть этим же дополненным `.bin`,
-  иначе BH-фон откатится на Galaxy.
+- Чёрная дыра (кот в шляпе) рисуется **вместо Galaxy** на CLASSIC face;
+  Galaxy-код сохранён и используется как fallback. Переключатель:
+  `UI_WATCH_BG` в `components/uni_ui/uni_ui.cpp` (`UI_WATCH_BG_BLACKHOLE` по
+  умолчанию, `UI_WATCH_BG_GALAXY`).
+- **Ассет хранится на SD-карте** (FAT32): `/sdcard/blackhole.bin`. Заголовок
+  и формат прежние: **205×251**, indexed8, **94 кадра, ~11.75 fps, 8.0 с**,
+  `format 2` (индексы + палитра 256×RGB565 LE), заголовок 4 КБ, magic
+  `0x41484255`, `frame_bytes = 51968`, `reserved[0]` = loop_ms (8000),
+  `reserved[1]` = mode. На экран выводится с ровным 2× nearest upscale до
+  **410×502** (full-screen), позиция `(0, 0)`. Источник: `images/catHat.mp4`
+  (1280×720, 24 fps, 8.0 с). Ассет 4 889 088 Б.
+- SD-слот (плата Waveshare 2.06, `docs/SD_Card.png`) подключён как SPI:
+  MOSI=GPIO1, SCK=GPIO2, MISO=GPIO3, CS=GPIO17; CD/D1/D2 не разведены.
+  Реализация по образцу Brookesia
+  (`C:\dev\ESP32\ESP32S3_brookesia_SMART_TTCReferree\components\sd_service`):
+  - основной путь — **SDMMC 1-bit** (`CLK=GPIO2`, `CMD=GPIO1`, `D0=GPIO3`,
+    GPIO17 подтянут вверх как D3), 40 МГц High Speed;
+  - fallback — **SDSPI** (`SPI3_HOST`, CS=GPIO17, 400 кГц init → 20 МГц);
+  - `esp_vfs_fat_sdmmc_mount` / `esp_vfs_fat_sdspi_mount` в `/sdcard`,
+    `format_if_mount_failed=false`; поддерживается только FAT32 (exFAT в
+    IDF 5.4.4 не включён). В `sdkconfig.defaults`:
+    `CONFIG_FATFS_LFN_HEAP=y`, `CONFIG_FATFS_MAX_LFN=255`,
+    `CONFIG_FATFS_ALLOC_PREFER_EXTRAM` выключен (DMA-буферы FATFS во
+    внутренней RAM).
+- Потоковое чтение (`ui_bh_task`, core 0, приоритет 5, стек 8192):
+  заголовок читается из файла и валидируется динамически (размеры, формат,
+  `frames` до 4096); кадры читаются в **кольцевой буфер из PSRAM** (до 8
+  слотов × `frame_bytes`, лимит ~700 КБ, минимум 2 слота). UI не блокируется:
+  `ui_bh_pick()` берёт последний готовый кадр ≤ текущего времени анимации,
+  `item->tag` = абсолютный номер кадра (item-diff по нему срабатывает даже при
+  повторе указателя слота). В AOD чтение останавливается; при ошибке
+  чтения/вынимании карты — **Galaxy fallback** и повторный mount раз в 3–5 с.
+- Миграция: если `/sdcard/blackhole.bin` отсутствует, но в хвосте текущего
+  app-раздела на offset `0x340000` ещё лежит старый ассет (до `0x4B0000`),
+  прошивка при старте копирует его на SD (`sd: migrated legacy flash asset`)
+  и дальше играет с SD. `tools/append_anim.py` оставлен только для старой
+  схемы app-tail.
+- Размер: app-образ 3 104 928 Б < app-раздел 8 323 072 Б (`0x7F0000`);
+  свободно ~63%. OTA-образ — обычный `build/smartwatch_60hz.bin` без
+  дополнения ассетом. PSRAM: свободно ~2402 КБ после кэш-буферов, кольцо
+  кадров занимает ~416 КБ (8×51968).
 - Генерация: `python tools\video_keyframes.py --video images/catHat.mp4
   --direct --composite --crop-aspect 4:3 --out-frames 94 --loop-ms 8000
   --width 205 --height 251 --blur-sigma 2 --bg-dark 0.45 --out build\anim\png` →
   `python tools\convert_anim.py --in build\anim\png --format indexed8
   --out build\anim\blackhole.bin --loop-ms 8000 --mode sequence --no-dither`.
-- Геометрия/фон статичны; анимируется сам видео-контент. В AOD кадр
-  замирает.
+  Готовый файл — `build/anim/blackhole.bin` (копия `build/sd/blackhole.bin`);
+  положить в корень FAT32-карты как `BLACKHOLE.BIN`/`blackhole.bin`.
+- Сборка/прошивка: `idf.py build` → `idf.py -p COM14 flash`; либо
+  `tools/flash_anim.ps1` (без append).
 - Координаты: видео `(0, 0, 410, 502)` на весь экран (резкая полоса 4:3
   занимает `y ≈ 96..404`); поверх него neon-часы `y = 330`, дата `y = 450`,
   батарея `y = 498`; статус-бар сверху. Верхняя подложка статус-бара
   `(0, 0, 410, 28)` alpha 110 только при `bh_drawn`; нижней затемняющей
   подложки нет. Отдельных hit-зон нет.
-- Размер: app-образ 8 296 960 Б < app-раздел 8 323 072 Б (`0x7F0000`);
-  свободно 26 112 Б (0.3%).
-- Redraw: item-diff по указателю кадра, damage на весь экран `410×502`
-  (full-frame при смене кадра), кадры ~11.75 fps (94 кадра / 8 с), UI 60 fps.
-- Проверка: лог `blackhole: 205x251, 94 frames, 51968 bytes/frame, fmt 2,
-  loop 8000 ms`, `59.8 fps`, `missed 0`, `full 24/2 с`, `max ~21.2 мс`,
-  `draw ~4.0 мс`; при отсутствии/битом ассете — Galaxy fallback.
+- Redraw: кадры ~11.75 fps (94 кадра / 8 с), damage на весь экран `410×502`
+  при смене кадра, UI 60 fps; в AOD кадр замирает.
+- Проверка на устройстве: лог `sd: mounted SD16G via sdmmc 1-bit, 29818 MB`,
+  `sd: asset /sdcard/blackhole.bin 205x251, 94 frames, 51968 bytes/frame,
+  fmt 2, loop 8000 ms, slots 8, start 0`;
+  `sd: read 58 frames, avg 52323 us, max 53529 us` (40 МГц HS; на 20 МГц
+  avg ~61 мс); UI `60.0 fps`, `missed 0`, `full 24/2 с`, `max ~21.9 мс`,
+  `draw ~4.1 мс`. При отсутствии/SD/битом ассете — Galaxy fallback.
 - Подробности: `docs/BLACK_HOLE.md`, раздел 0.

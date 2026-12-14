@@ -46,14 +46,23 @@ extern "C" const uint8_t settings_icon_bin_start[] asm("_binary_settings_icon_bi
 #include "esp_timer.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
+#include "esp_vfs_fat.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "sdmmc_cmd.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "driver/sdmmc_host.h"
+#include "driver/sdspi_host.h"
+#include "driver/spi_master.h"
 #include "sdkconfig.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "uni_display_raw.h"
 
@@ -74,13 +83,15 @@ static const char *UNI_UI_TAG = "UNI_UI";
 #define UI_BH_WIDTH 410
 #define UI_BH_HEIGHT 502
 #define UI_BH_Y 0
-#define UI_BH_SRC_W 205
-#define UI_BH_SRC_H 251
 #define UI_BH_OFFSET 0x340000u
 #define UI_BH_MAX 0x4B0000u
 #define UI_BH_HEADER_SIZE 4096u
 #define UI_BH_MAGIC 0x41484255u
 #define UI_BH_PALETTE_BYTES 512u
+#define UI_BH_SD_PATH "/sdcard/blackhole.bin"
+#define UI_BH_MOUNT_POINT "/sdcard"
+#define UI_BH_SLOTS_MAX 8
+#define UI_BH_SLOTS_MIN 2
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -95,15 +106,27 @@ typedef struct __attribute__((packed)) {
     uint32_t reserved[10];
 } ui_bh_header_t;
 
-static const uint8_t *ui_bh_data;
-static esp_partition_mmap_handle_t ui_bh_mmap_handle;
+static TaskHandle_t ui_bh_task_handle;
+static sdmmc_card_t *ui_bh_card;
+static bool ui_bh_spi3_ready;
+static uint8_t *ui_bh_slots[UI_BH_SLOTS_MAX];
+static int ui_bh_slot_count;
+static uint32_t ui_bh_slot_seq[UI_BH_SLOTS_MAX];
+static uint16_t ui_bh_src_w;
+static uint16_t ui_bh_src_h;
 static uint16_t ui_bh_frame_count;
 static uint32_t ui_bh_frame_bytes;
 static uint32_t ui_bh_loop_ms;
 static uint8_t ui_bh_format;
 static uint8_t ui_bh_mode;
-static bool ui_bh_tried;
-static bool ui_bh_ready;
+static uint32_t ui_bh_ready;
+static uint32_t ui_bh_display_seq;
+static uint32_t ui_bh_want_seq;
+static bool ui_bh_display_valid;
+static uint64_t ui_bh_total_us;
+static uint32_t ui_bh_last_anim_us;
+static bool ui_bh_time_init;
+static uint8_t ui_bh_hdr_buf[UI_BH_HEADER_SIZE];
 
 /* Inactivity policy */
 static constexpr uint32_t UI_WATCH_DIM_MS = 10 * 1000;
@@ -4974,62 +4997,535 @@ static int ui_battery_anim_pct(int pct)
     return pct + (int)((float)(100 - pct) * phase + 0.5f);
 }
 
-static bool ui_bh_ensure(void)
+static inline uint32_t ui_bh_atomic_load(uint32_t *p)
 {
-    if (ui_bh_tried) {
-        return ui_bh_ready;
-    }
-    ui_bh_tried = true;
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
 
-    const esp_partition_t *part = esp_ota_get_running_partition();
-    if (!part) {
-        ESP_LOGW(UNI_UI_TAG, "blackhole: no running partition");
+static inline void ui_bh_atomic_store(uint32_t *p, uint32_t v)
+{
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+
+static void ui_bh_notify(void)
+{
+    if (ui_bh_task_handle) {
+        xTaskNotifyGive(ui_bh_task_handle);
+    }
+}
+
+static bool ui_bh_header_valid(const ui_bh_header_t *h, uint64_t max_size)
+{
+    if (h->magic != UI_BH_MAGIC || h->version != 1) {
         return false;
     }
-    const void *ptr = nullptr;
-    esp_err_t err = esp_partition_mmap(part, UI_BH_OFFSET, UI_BH_MAX,
-                                       ESP_PARTITION_MMAP_DATA, &ptr,
-                                       &ui_bh_mmap_handle);
-    if (err != ESP_OK || !ptr) {
-        ESP_LOGW(UNI_UI_TAG, "blackhole: mmap failed %d", (int)err);
+    if (h->format != 0 && h->format != 2) {
         return false;
     }
-
-    const ui_bh_header_t *h = (const ui_bh_header_t *)ptr;
-    const uint32_t need = (uint32_t)UI_BH_SRC_W * UI_BH_SRC_H;
-    const uint32_t frame_need =
-        h->format == 2 ? need + UI_BH_PALETTE_BYTES : need * 2u;
-    if (h->magic != UI_BH_MAGIC || h->version != 1 ||
-        (h->format != 0 && h->format != 2) ||
-        h->width != UI_BH_SRC_W || h->height != UI_BH_SRC_H ||
-        h->frames == 0 || h->frames > 128 ||
-        h->frame_bytes < frame_need ||
-        (uint64_t)UI_BH_HEADER_SIZE +
-                (uint64_t)h->frames * h->frame_bytes >
-            UI_BH_MAX) {
-        ESP_LOGW(UNI_UI_TAG, "blackhole: bad asset magic=%08lx v=%u f=%u %ux%u",
-                 (unsigned long)h->magic, h->version, h->format, h->width,
-                 h->height);
+    if (h->width == 0 || h->height == 0 || h->width > 1024 || h->height > 1024) {
         return false;
     }
+    if (h->frames == 0 || h->frames > 4096) {
+        return false;
+    }
+    uint64_t need = (uint64_t)h->width * h->height;
+    if (h->format == 2) {
+        need += UI_BH_PALETTE_BYTES;
+    } else {
+        need *= 2u;
+    }
+    if (h->frame_bytes < need || h->frame_bytes > (1024u * 1024u)) {
+        return false;
+    }
+    const uint64_t total = (uint64_t)UI_BH_HEADER_SIZE +
+                           (uint64_t)h->frames * h->frame_bytes;
+    return total <= max_size;
+}
 
-    ui_bh_data = (const uint8_t *)ptr + UI_BH_HEADER_SIZE;
-    ui_bh_frame_count = h->frames;
-    ui_bh_frame_bytes = h->frame_bytes;
-    ui_bh_format = h->format;
-    ui_bh_loop_ms = h->reserved[0] ? h->reserved[0] : 5000u;
-    ui_bh_mode = (uint8_t)(h->reserved[1] ? 1 : 0);
-    ui_bh_ready = true;
-    ESP_LOGI(UNI_UI_TAG,
-             "blackhole: %ux%u, %u frames, %lu bytes/frame, fmt %u, loop %lu ms",
-             h->width, h->height, h->frames, (unsigned long)h->frame_bytes,
-             h->format, (unsigned long)ui_bh_loop_ms);
+static void ui_bh_free_slots(void)
+{
+    for (int i = 0; i < UI_BH_SLOTS_MAX; i++) {
+        if (ui_bh_slots[i]) {
+            heap_caps_free(ui_bh_slots[i]);
+            ui_bh_slots[i] = NULL;
+        }
+    }
+    ui_bh_slot_count = 0;
+}
+
+static bool ui_bh_alloc_slots(uint32_t frame_bytes)
+{
+    ui_bh_free_slots();
+    int target = (int)((700u * 1024u) / frame_bytes);
+    if (target > UI_BH_SLOTS_MAX) {
+        target = UI_BH_SLOTS_MAX;
+    }
+    if (target < UI_BH_SLOTS_MIN) {
+        target = UI_BH_SLOTS_MIN;
+    }
+    for (int attempt = target; attempt >= UI_BH_SLOTS_MIN; attempt--) {
+        int got = 0;
+        for (int i = 0; i < attempt; i++) {
+            uint8_t *p = (uint8_t *)heap_caps_malloc(
+                frame_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!p) {
+                break;
+            }
+            ui_bh_slots[i] = p;
+            got++;
+        }
+        if (got == attempt) {
+            ui_bh_slot_count = attempt;
+            for (int i = 0; i < UI_BH_SLOTS_MAX; i++) {
+                ui_bh_atomic_store(&ui_bh_slot_seq[i], 0xFFFFFFFFu);
+            }
+            return true;
+        }
+        for (int i = 0; i < got; i++) {
+            heap_caps_free(ui_bh_slots[i]);
+            ui_bh_slots[i] = NULL;
+        }
+    }
+    return false;
+}
+
+static bool ui_bh_read_full(int fd, void *buf, size_t len)
+{
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        const ssize_t r = read(fd, p + got, len - got);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (r == 0) {
+            return false;
+        }
+        got += (size_t)r;
+    }
     return true;
 }
 
-static inline const uint8_t *ui_bh_frame(uint32_t index)
+static bool ui_bh_migrate_from_flash(void)
 {
-    return ui_bh_data + (size_t)index * ui_bh_frame_bytes;
+    const esp_partition_t *part = esp_ota_get_running_partition();
+    if (!part) {
+        return false;
+    }
+    ui_bh_header_t h;
+    if (esp_partition_read(part, UI_BH_OFFSET, &h, sizeof(h)) != ESP_OK) {
+        return false;
+    }
+    if (!ui_bh_header_valid(&h, UI_BH_MAX)) {
+        return false;
+    }
+    const uint64_t total = (uint64_t)UI_BH_HEADER_SIZE +
+                           (uint64_t)h.frames * h.frame_bytes;
+    if ((uint64_t)UI_BH_OFFSET + total > (uint64_t)part->size) {
+        return false;
+    }
+    FILE *f = fopen(UI_BH_SD_PATH, "wb");
+    if (!f) {
+        return false;
+    }
+    const size_t chunk = 16u * 1024u;
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(
+        chunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) {
+        buf = (uint8_t *)heap_caps_malloc(
+            chunk, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (!buf) {
+        fclose(f);
+        remove(UI_BH_SD_PATH);
+        return false;
+    }
+    bool ok = true;
+    uint64_t pos = 0;
+    while (pos < total) {
+        const size_t n =
+            (total - pos) > chunk ? chunk : (size_t)(total - pos);
+        if (esp_partition_read(part, (size_t)(UI_BH_OFFSET + pos), buf, n) !=
+                ESP_OK ||
+            fwrite(buf, 1, n, f) != n) {
+            ok = false;
+            break;
+        }
+        pos += n;
+    }
+    heap_caps_free(buf);
+    if (fclose(f) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        remove(UI_BH_SD_PATH);
+        return false;
+    }
+    ESP_LOGI(UNI_UI_TAG, "sd: migrated legacy flash asset (%llu bytes) to %s",
+             (unsigned long long)total, UI_BH_SD_PATH);
+    return true;
+}
+
+static int ui_bh_open_asset(ui_bh_header_t *hdr, uint64_t *out_size)
+{
+    int fd = open(UI_BH_SD_PATH, O_RDONLY);
+    if (fd < 0 && errno == ENOENT) {
+        if (ui_bh_migrate_from_flash()) {
+            fd = open(UI_BH_SD_PATH, O_RDONLY);
+        }
+    }
+    if (fd < 0) {
+        ESP_LOGW(UNI_UI_TAG, "sd: open %s failed (%d)", UI_BH_SD_PATH, errno);
+        return -1;
+    }
+    const off_t end = lseek(fd, 0, SEEK_END);
+    if (end < 0 || lseek(fd, 0, SEEK_SET) < 0) {
+        close(fd);
+        return -1;
+    }
+    if (!ui_bh_read_full(fd, ui_bh_hdr_buf, UI_BH_HEADER_SIZE)) {
+        ESP_LOGW(UNI_UI_TAG, "sd: cannot read asset header");
+        close(fd);
+        return -1;
+    }
+    memcpy(hdr, ui_bh_hdr_buf, sizeof(*hdr));
+    if (!ui_bh_header_valid(hdr, (uint64_t)end)) {
+        ESP_LOGW(UNI_UI_TAG,
+                 "sd: bad asset magic=%08lx v=%u f=%u %ux%u frames=%u "
+                 "frame_bytes=%lu size=%llu",
+                 (unsigned long)hdr->magic, hdr->version, hdr->format,
+                 hdr->width, hdr->height, hdr->frames,
+                 (unsigned long)hdr->frame_bytes, (unsigned long long)end);
+        close(fd);
+        return -1;
+    }
+    *out_size = (uint64_t)end;
+    return fd;
+}
+
+static bool ui_bh_mount_sd(void)
+{
+    if (ui_bh_card) {
+        return true;
+    }
+
+    gpio_config_t d3 = {};
+    d3.pin_bit_mask = 1ULL << 17;
+    d3.mode = GPIO_MODE_INPUT;
+    d3.pull_up_en = GPIO_PULLUP_ENABLE;
+    d3.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    d3.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&d3);
+
+    esp_vfs_fat_mount_config_t mcfg = {};
+    mcfg.format_if_mount_failed = false;
+    mcfg.max_files = 4;
+    mcfg.allocation_unit_size = 16 * 1024;
+
+    sdmmc_card_t *card = NULL;
+    {
+        sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+        host.slot = SDMMC_HOST_SLOT_1;
+        host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
+        sdmmc_slot_config_t slot = {};
+        slot.clk = GPIO_NUM_2;
+        slot.cmd = GPIO_NUM_1;
+        slot.d0 = GPIO_NUM_3;
+        slot.d1 = GPIO_NUM_NC;
+        slot.d2 = GPIO_NUM_NC;
+        slot.d3 = GPIO_NUM_NC;
+        slot.d4 = GPIO_NUM_NC;
+        slot.d5 = GPIO_NUM_NC;
+        slot.d6 = GPIO_NUM_NC;
+        slot.d7 = GPIO_NUM_NC;
+        slot.cd = SDMMC_SLOT_NO_CD;
+        slot.wp = SDMMC_SLOT_NO_WP;
+        slot.width = 1;
+        slot.flags = 0;
+        const esp_err_t err = esp_vfs_fat_sdmmc_mount(
+            UI_BH_MOUNT_POINT, &host, &slot, &mcfg, &card);
+        if (err == ESP_OK) {
+            ui_bh_card = card;
+            ESP_LOGI(UNI_UI_TAG, "sd: mounted %.8s via sdmmc 1-bit, %llu MB",
+                     card->cid.name,
+                     (unsigned long long)(((uint64_t)card->csd.capacity *
+                                           card->csd.sector_size) >>
+                                          20));
+            return true;
+        }
+        ESP_LOGW(UNI_UI_TAG, "sd: sdmmc mount failed: %s",
+                 esp_err_to_name(err));
+    }
+
+    if (!ui_bh_spi3_ready) {
+        spi_bus_config_t bus = {};
+        bus.mosi_io_num = GPIO_NUM_1;
+        bus.miso_io_num = GPIO_NUM_3;
+        bus.sclk_io_num = GPIO_NUM_2;
+        bus.quadwp_io_num = GPIO_NUM_NC;
+        bus.quadhd_io_num = GPIO_NUM_NC;
+        bus.max_transfer_sz = 4096;
+        const esp_err_t err =
+            spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(UNI_UI_TAG, "sd: spi3 init failed: %s",
+                     esp_err_to_name(err));
+            return false;
+        }
+        ui_bh_spi3_ready = true;
+    }
+    {
+        sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+        host.slot = SPI3_HOST;
+        host.max_freq_khz = 400;
+        sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
+        slot.gpio_cs = GPIO_NUM_17;
+        slot.gpio_cd = SDSPI_SLOT_NO_CD;
+        slot.gpio_wp = SDSPI_SLOT_NO_WP;
+        slot.host_id = SPI3_HOST;
+        const esp_err_t err = esp_vfs_fat_sdspi_mount(
+            UI_BH_MOUNT_POINT, &host, &slot, &mcfg, &card);
+        if (err == ESP_OK) {
+            const esp_err_t cerr =
+                card->host.set_card_clk(card->host.slot, 20000);
+            if (cerr != ESP_OK) {
+                ESP_LOGW(UNI_UI_TAG, "sd: cannot raise spi clock: %s",
+                         esp_err_to_name(cerr));
+            }
+            ui_bh_card = card;
+            ESP_LOGI(UNI_UI_TAG, "sd: mounted %.8s via sdspi, %llu MB",
+                     card->cid.name,
+                     (unsigned long long)(((uint64_t)card->csd.capacity *
+                                           card->csd.sector_size) >>
+                                          20));
+            return true;
+        }
+        ESP_LOGW(UNI_UI_TAG, "sd: sdspi mount failed: %s",
+                 esp_err_to_name(err));
+    }
+    return false;
+}
+
+static void ui_bh_unmount_sd(void)
+{
+    if (!ui_bh_card) {
+        return;
+    }
+    const esp_err_t err =
+        esp_vfs_fat_sdcard_unmount(UI_BH_MOUNT_POINT, ui_bh_card);
+    if (err != ESP_OK) {
+        ESP_LOGW(UNI_UI_TAG, "sd: unmount failed: %s", esp_err_to_name(err));
+    }
+    ui_bh_card = NULL;
+}
+
+static void ui_bh_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        if (!ui_bh_mount_sd()) {
+            vTaskDelay(pdMS_TO_TICKS(3000));
+            continue;
+        }
+        ui_bh_header_t hdr;
+        uint64_t file_size = 0;
+        const int fd = ui_bh_open_asset(&hdr, &file_size);
+        if (fd < 0) {
+            ESP_LOGW(UNI_UI_TAG, "sd: no usable asset -> galaxy fallback");
+            ui_bh_unmount_sd();
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            continue;
+        }
+        if (!ui_bh_alloc_slots(hdr.frame_bytes)) {
+            ESP_LOGW(UNI_UI_TAG,
+                     "sd: cannot allocate frame buffers (%lu bytes/frame)",
+                     (unsigned long)hdr.frame_bytes);
+            close(fd);
+            ui_bh_unmount_sd();
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            continue;
+        }
+        ui_bh_src_w = hdr.width;
+        ui_bh_src_h = hdr.height;
+        ui_bh_frame_count = hdr.frames;
+        ui_bh_frame_bytes = hdr.frame_bytes;
+        ui_bh_format = (uint8_t)hdr.format;
+        ui_bh_mode = (uint8_t)(hdr.reserved[1] ? 1 : 0);
+        ui_bh_loop_ms = hdr.reserved[0] ? hdr.reserved[0] : 5000u;
+        if (ui_bh_mode != 0) {
+            ESP_LOGW(UNI_UI_TAG, "sd: asset mode %u played as sequence",
+                     (unsigned)ui_bh_mode);
+        }
+
+        uint32_t next_seq = ui_bh_atomic_load(&ui_bh_want_seq);
+        ui_bh_atomic_store(&ui_bh_display_seq, next_seq);
+        for (int i = 0; i < UI_BH_SLOTS_MAX; i++) {
+            ui_bh_atomic_store(&ui_bh_slot_seq[i], 0xFFFFFFFFu);
+        }
+
+        off_t cur_pos = UI_BH_HEADER_SIZE;
+        uint32_t read_frames = 0;
+        uint32_t read_avg_us = 0;
+        uint32_t read_max_us = 0;
+        int64_t stats_t0 = esp_timer_get_time();
+        bool first = true;
+        bool failed = false;
+
+        for (;;) {
+            const uint32_t disp = ui_bh_atomic_load(&ui_bh_display_seq);
+            if ((int32_t)(next_seq - disp) >= ui_bh_slot_count) {
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+                continue;
+            }
+            const uint32_t idx = next_seq % ui_bh_frame_count;
+            const off_t off = (off_t)UI_BH_HEADER_SIZE +
+                              (off_t)idx * (off_t)ui_bh_frame_bytes;
+            if (off != cur_pos) {
+                if (lseek(fd, off, SEEK_SET) < 0) {
+                    failed = true;
+                    break;
+                }
+                cur_pos = off;
+            }
+            const int slot = (int)(next_seq % (uint32_t)ui_bh_slot_count);
+            ui_bh_atomic_store(&ui_bh_slot_seq[slot], 0xFFFFFFFFu);
+            const int64_t t0 = esp_timer_get_time();
+            if (!ui_bh_read_full(fd, ui_bh_slots[slot], ui_bh_frame_bytes)) {
+                failed = true;
+                break;
+            }
+            const int64_t t1 = esp_timer_get_time();
+            cur_pos += (off_t)ui_bh_frame_bytes;
+            ui_bh_atomic_store(&ui_bh_slot_seq[slot], next_seq);
+
+            if (first) {
+                first = false;
+                ui_bh_atomic_store(&ui_bh_ready, 1);
+                ESP_LOGI(UNI_UI_TAG,
+                         "sd: asset %s %ux%u, %u frames, %lu bytes/frame, "
+                         "fmt %u, loop %lu ms, slots %d, start %lu",
+                         UI_BH_SD_PATH, ui_bh_src_w, ui_bh_src_h,
+                         ui_bh_frame_count, (unsigned long)ui_bh_frame_bytes,
+                         ui_bh_format, (unsigned long)ui_bh_loop_ms,
+                         ui_bh_slot_count, (unsigned long)next_seq);
+            }
+
+            const uint32_t us = (uint32_t)(t1 - t0);
+            read_frames++;
+            read_avg_us += us;
+            if (us > read_max_us) {
+                read_max_us = us;
+            }
+            if (t1 - stats_t0 >= 5000000) {
+                ESP_LOGI(UNI_UI_TAG,
+                         "sd: read %lu frames, avg %lu us, max %lu us",
+                         (unsigned long)read_frames,
+                         (unsigned long)(read_avg_us / read_frames),
+                         (unsigned long)read_max_us);
+                stats_t0 = t1;
+                read_frames = 0;
+                read_avg_us = 0;
+                read_max_us = 0;
+            }
+            next_seq++;
+        }
+
+        if (failed) {
+            ESP_LOGW(UNI_UI_TAG, "sd: read failed -> galaxy fallback");
+        }
+        ui_bh_atomic_store(&ui_bh_ready, 0);
+        close(fd);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        ui_bh_free_slots();
+        ui_bh_unmount_sd();
+        vTaskDelay(pdMS_TO_TICKS(3000));
+    }
+}
+
+static const uint8_t *ui_bh_pick(uint32_t *out_seq)
+{
+    const uint32_t us = ui_anim_us;
+    if (!ui_bh_time_init) {
+        ui_bh_time_init = true;
+        ui_bh_total_us = us;
+        ui_bh_last_anim_us = us;
+    } else {
+        const uint32_t d = us - ui_bh_last_anim_us;
+        ui_bh_last_anim_us = us;
+        if (d < 1000000u) {
+            ui_bh_total_us += d;
+        } else {
+            ui_bh_total_us = us;
+        }
+    }
+
+    if (!ui_bh_atomic_load(&ui_bh_ready)) {
+        ui_bh_display_valid = false;
+        return NULL;
+    }
+
+    const uint16_t frames = ui_bh_frame_count;
+    const uint32_t loop_ms = ui_bh_loop_ms ? ui_bh_loop_ms : 5000u;
+    const uint32_t want =
+        (uint32_t)((ui_bh_total_us * frames) / ((uint64_t)loop_ms * 1000ull));
+    ui_bh_atomic_store(&ui_bh_want_seq, want);
+
+    const int n = ui_bh_slot_count;
+    if (n <= 0) {
+        ui_bh_display_valid = false;
+        return NULL;
+    }
+
+    uint32_t disp = ui_bh_atomic_load(&ui_bh_display_seq);
+    if (ui_bh_display_valid) {
+        const int dslot = (int)(disp % (uint32_t)n);
+        if (ui_bh_atomic_load(&ui_bh_slot_seq[dslot]) != disp) {
+            ui_bh_display_valid = false;
+        }
+    }
+
+    uint32_t best_seq = 0;
+    bool have_best = false;
+    for (int i = 0; i < n; i++) {
+        const uint32_t s = ui_bh_atomic_load(&ui_bh_slot_seq[i]);
+        if (s == 0xFFFFFFFFu) {
+            continue;
+        }
+        if (ui_bh_display_valid && (int32_t)(s - disp) <= 0) {
+            continue;
+        }
+        if ((int32_t)(s - want) > 0) {
+            continue;
+        }
+        if (!have_best || (int32_t)(s - best_seq) > 0) {
+            best_seq = s;
+            have_best = true;
+        }
+    }
+
+    uint32_t use_seq;
+    if (have_best) {
+        use_seq = best_seq;
+    } else if (ui_bh_display_valid) {
+        use_seq = disp;
+    } else {
+        return NULL;
+    }
+    const int slot = (int)(use_seq % (uint32_t)n);
+    if (ui_bh_atomic_load(&ui_bh_slot_seq[slot]) != use_seq) {
+        ui_bh_display_valid = false;
+        return NULL;
+    }
+    if (!ui_bh_display_valid || use_seq != disp) {
+        ui_bh_atomic_store(&ui_bh_display_seq, use_seq);
+        ui_bh_display_valid = true;
+        ui_bh_notify();
+    }
+    *out_seq = use_seq;
+    return ui_bh_slots[slot];
 }
 
 static void ui_watch_layout(void)
@@ -5043,34 +5539,22 @@ static void ui_watch_layout(void)
 
     bool bh_drawn = false;
 #if UI_WATCH_BG == UI_WATCH_BG_BLACKHOLE
-    if (ui_bh_ensure()) {
-        const uint32_t loop_ms = ui_bh_loop_ms ? ui_bh_loop_ms : 5000u;
-        const uint32_t t_ms = (ui_anim_us / 1000u) % loop_ms;
-        const int stride = ui_bh_format == 0 ? UI_BH_SRC_W * 2 : UI_BH_SRC_W;
-        if (ui_bh_mode == 0) {
-            const uint32_t frame =
-                (uint32_t)(((uint64_t)t_ms * ui_bh_frame_count) / loop_ms);
-            unitem_image_scaled(ui_watch_items, &ui_watch_item_count, 0,
-                                UI_BH_Y, UI_BH_WIDTH, UI_BH_HEIGHT,
-                                UI_BH_SRC_W, UI_BH_SRC_H,
-                                ui_bh_frame(frame % ui_bh_frame_count),
-                                stride, ui_bh_format);
-        } else {
-            uint32_t key_ms = loop_ms / ui_bh_frame_count;
-            if (key_ms == 0) {
-                key_ms = 1;
+    {
+        uint32_t frame_seq = 0;
+        const uint8_t *frame = ui_bh_pick(&frame_seq);
+        if (frame) {
+            const int stride =
+                ui_bh_format == 0 ? (int)ui_bh_src_w * 2 : (int)ui_bh_src_w;
+            unitem *it = unitem_image_scaled(
+                ui_watch_items, &ui_watch_item_count, 0, UI_BH_Y,
+                UI_BH_WIDTH, UI_BH_HEIGHT, ui_bh_src_w, ui_bh_src_h, frame,
+                stride, ui_bh_format);
+            if (it) {
+                it->tag = frame_seq;
+                unitem_commit(it);
+                bh_drawn = true;
             }
-            const uint32_t t30 = (t_ms / 33u) * 33u;
-            const uint32_t k0 = (t30 / key_ms) % ui_bh_frame_count;
-            const uint32_t k1 = (k0 + 1u) % ui_bh_frame_count;
-            const uint32_t frac = t30 % key_ms;
-            const uint8_t mix = (uint8_t)((frac * 255u) / key_ms);
-            unitem_image_mix(ui_watch_items, &ui_watch_item_count, 0,
-                             UI_BH_Y, UI_BH_WIDTH, UI_BH_HEIGHT,
-                             ui_bh_frame(k0), ui_bh_frame(k1), mix, stride,
-                             ui_bh_format);
         }
-        bh_drawn = true;
     }
 #endif
     if (!bh_drawn) {
@@ -6364,6 +6848,11 @@ bool uni_ui_begin(void)
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
 
     xTaskCreatePinnedToCore(ui_helper_task, "uni_helper", 4096, NULL, 10, NULL, 0);
+    if (xTaskCreatePinnedToCore(ui_bh_task, "uni_bh", 8192, NULL, 5,
+                                &ui_bh_task_handle, 0) != pdPASS) {
+        ESP_LOGW(UNI_UI_TAG, "background video task creation failed");
+        ui_bh_task_handle = NULL;
+    }
 
     for (int i = 0; i < UI_CACHE_MAX; i++) {
         if (!ui_cache[i]) {

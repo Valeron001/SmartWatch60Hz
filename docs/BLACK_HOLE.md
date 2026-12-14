@@ -4,46 +4,62 @@
 Проект: `C:\dev\ESP32\ESP32S3_SmartWatch_60hz`  
 Референс: `docs/field_image_bh_visualization-768x432.jpg`
 
-> **Актуальная реализация (2026-12-14).** Видео-фон (кот в шляпе) рисуется на
-> классическом циферблате вместо Galaxy; Galaxy сохранён и включается флагом.
-> Кадры лежат в хвосте app-раздела, `partitions.csv` не меняется, PSRAM под
-> кадры не расходуется. Разделы ниже, где предлагается отдельный data-раздел
-> или 8 кадров в PSRAM, — исторические.
+> **Актуальная реализация (2026-12-15).** Видео-фон (кот в шляпе) рисуется на
+> классическом циферблате вместо Galaxy; Galaxy сохранён и используется как
+> fallback. Ассет хранится на **SD-карте** (FAT32, `/sdcard/blackhole.bin`),
+> `partitions.csv` не меняется; при отсутствии карты/файла/ошибке чтения
+> рисуется Galaxy. Разделы ниже про app-tail/data-раздел — исторические.
 
 ## 0. Актуальная реализация
 
 - Ассет: **205×251**, indexed8, **94 кадра, ~11.75 fps, 8.0 с**, на экран
   выводится с ровным 2× nearest upscale до **410×502** (full-screen), позиция
-  `(0, 0)`. Ассет 4 889 088 Б (4.66 МиБ), в app-слоте свободно 26 112 Б
-  (0.3%).
+  `(0, 0)`. Файл `blackhole.bin` 4 889 088 Б (4.66 МиБ) в корне FAT32-карты.
 - Источник: `images/catHat.mp4` (1280×720, 24 fps, 192 кадра, 8.0 с).
   Схема `--direct --composite --crop-aspect 4:3`: из видео берутся 94 кадра
   напрямую; исходник кропается по центру до 960×720 (кот целиком, без
   обрезки); фон кадра — cover 205×251, размытый Gaussian blur (sigma 2) и
   затемнённый (×0.45); поверх по центру — полный кадр 4:3 (205×154, contain).
   Резкая полоса занимает ~61% высоты экрана, поля сверху/снизу узкие (по ~19%).
-- Режим ассета `sequence` (заголовок `reserved[1] = 0`): прошивка играет
-  94 кадра на ~11.75 fps. Есть и режим `crossfade` (`reserved[1] = 1`) для
-  runtime-смешивания ключевых кадров, но он тяжёлый (21–28 fps) и оставлен
-  опцией.
 - Генератор: `tools/video_keyframes.py` (`--crop-aspect`, `--composite`);
   упаковщик: `tools/convert_anim.py` (палитра по всем кадрам, `--no-dither`).
 - Формат кадра: индексная плоскость `205×251` + палитра 256×RGB565 LE
   (512 Б); `frame_bytes = 51968`; заголовок 4 КБ, magic `0x41484255`,
   version 1, format 2, CRC32 `0xBD0872A9`; `reserved[0]` — loop_ms (8000),
-  `reserved[1]` — mode. Палитра 256 цветов строится по сэмплам всех 94 кадров
-  (MEDIANCUT), дизеринг отключён (`--no-dither`).
-- Хранение: `ASSET_OFFSET = 0x340000` в **хвосте текущего app-раздела**.
-  `tools/append_anim.py` дополняет `build/smartwatch_60hz.bin` до offset и
-  добавляет ассет; прошивка читает его через
-  `esp_partition_mmap(esp_ota_get_running_partition(), 0x340000, 0x4B0000)`.
-- Размер: app-образ 8 296 960 Б < app-раздел 8 323 072 Б (`0x7F0000`);
-  свободно 26 112 Б (0.3%). OTA-образ должен быть этим же дополненным
-  `.bin`, иначе ассет пропадёт. Запас почти исчерпан: дальнейшее увеличение
-  ассета потребует уменьшить app или освободить раздел.
-- PSRAM: ассет не копируется; `PSRAM free after caches` ~2417 КБ.
-- Fallback: если magic/версия/размер не совпали, классический экран рисует
-  Galaxy.
+  `reserved[1]` — mode (0 = sequence; mode 1 играется как sequence). Палитра
+  256 цветов строится по сэмплам всех 94 кадров (MEDIANCUT), дизеринг
+  отключён (`--no-dither`).
+- SD-железо (`docs/SD_Card.png`): слот разведён под SPI — MOSI=GPIO1,
+  SCK=GPIO2, MISO=GPIO3, CS/D3=GPIO17 (подтяжки 10к), CD/D1/D2 не
+  используются. Реализация портирована по образцу Brookesia
+  (`components/sd_service/sd_service.c` и BSP):
+  - основной путь: **SDMMC 1-bit** (`CLK=GPIO2`, `CMD=GPIO1`, `D0=GPIO3`,
+    GPIO17 — input pull-up для D3), 40 МГц High Speed (`SDMMC_FREQ_HIGHSPEED`);
+  - fallback: **SDSPI** (`SPI3_HOST`, CS=GPIO17, init 400 кГц, затем 20 МГц);
+  - монтаж FATFS в `/sdcard`, `format_if_mount_failed=false`; формат только
+    **FAT32** (exFAT в IDF 5.4.4 не включён). В `sdkconfig.defaults`:
+    `CONFIG_FATFS_LFN_HEAP=y`, `CONFIG_FATFS_MAX_LFN=255`,
+    `CONFIG_FATFS_ALLOC_PREFER_EXTRAM` выключен — буферы FATFS во внутренней
+    RAM, чтобы SDMMC DMA работал напрямую.
+- Потоковое чтение (`ui_bh_task`, core 0, prio 5, stack 8192): заголовок
+  читается и валидируется динамически (размеры, формат 0/2, `frames` до 4096,
+  размер файла); кадры читаются в кольцо из PSRAM — до 8 слотов по
+  `frame_bytes` (лимит ~700 КБ, минимум 2 слота; для текущего ассета 8 слотов
+  = 415 744 Б). `ui_bh_pick()` выбирает последний готовый кадр ≤ текущего
+  времени анимации; `item->tag` = абсолютный номер кадра, чтобы item-diff
+  срабатывал даже при повторе указателя слота. В AOD чтение останавливается;
+  при ошибке чтения/вынимании карты — Galaxy fallback и повторный mount.
+- Миграция: если `/sdcard/blackhole.bin` нет, но в хвосте текущего
+  app-раздела на offset `0x340000` ещё есть старый ассет (до `0x4B0000`),
+  прошивка копирует его на SD чанками по 16 КБ (`sd: migrated legacy flash
+  asset`) и играет уже с SD. `tools/append_anim.py` оставлен для старой схемы
+  app-tail.
+- Размер: app-образ 3 104 928 Б < app-раздел 8 323 072 Б (`0x7F0000`);
+  свободно ~63%. OTA-образ — обычный `build/smartwatch_60hz.bin` без ассета.
+  PSRAM: `PSRAM free after caches` ~2402 КБ; кольцо кадров ~416 КБ.
+- Fallback: нет SD / mount failed / нет файла / битый заголовок / ошибка
+  чтения → классический экран рисует Galaxy; задача периодически пытается
+  смонтировать карту заново.
 - Переключатель: `UI_WATCH_BG` в `components/uni_ui/uni_ui.cpp`;
   `UI_WATCH_BG_BLACKHOLE` (по умолчанию) или `UI_WATCH_BG_GALAXY`.
 - Экран: видео `(0, 0, 410, 502)` на весь экран (резкая полоса 4:3 занимает
@@ -53,17 +69,18 @@
   фон → видео (или Galaxy) → верхняя подложка → часы → дата → батарея →
   статус-бар. Отдельных hit-зон нет; вертикальный свайп остаётся
   переключением faces.
-- Redraw: item-diff по указателю кадра; damage на весь экран `410×502`
-  (full-frame при смене кадра); кадры ассета идут на ~11.75 fps, UI 60 fps,
-  `missed 0`, `full 24/2 с`, `max_us ~21.2 мс`, `draw ~4.0 мс`. В AOD
-  `watch_anim` выключен, кадр замирает.
-- Проверено на устройстве: `59.8 fps`, `max ~21.2 мс`, `missed 0`,
-  `full 24/2 с`; в логе
-  `blackhole: 205x251, 94 frames, 51968 bytes/frame, fmt 2, loop 8000 ms`.
-- Сборка/прошивка:
-  `idf.py build` → `python tools/append_anim.py ...` → `idf.py -p COM14 flash`;
-  либо `tools/flash_anim.ps1` (он делает append перед flash).
-  Повторная генерация:
+- Redraw: damage на весь экран `410×502` при смене кадра; кадры ассета идут
+  на ~11.75 fps, UI 60 fps, `missed 0`, `full 24/2 с`, `max_us ~21.9 мс`,
+  `draw ~4.1 мс`. В AOD `watch_anim` выключен, кадр замирает.
+- Проверено на устройстве: `sd: mounted SD16G via sdmmc 1-bit, 29818 MB`;
+  `sd: asset /sdcard/blackhole.bin 205x251, 94 frames, 51968 bytes/frame,
+  fmt 2, loop 8000 ms, slots 8, start 0`;
+  `sd: read 58 frames, avg 52323 us, max 53529 us` (40 МГц HS; на 20 МГц
+  ~61 мс); UI `60.0 fps`, `max ~21.9 мс`, `missed 0`, `full 24/2 с`.
+- Сборка/прошивка: `idf.py build` → `idf.py -p COM14 flash`; либо
+  `tools/flash_anim.ps1` (без append). Для чистой платы/новой карты скопировать
+  `build/anim/blackhole.bin` (или `build/sd/blackhole.bin`) в корень
+  FAT32-карты как `blackhole.bin`. Повторная генерация:
   `python tools/video_keyframes.py --video images/catHat.mp4
   --direct --composite --crop-aspect 4:3 --out-frames 94 --loop-ms 8000
   --width 205 --height 251 --blur-sigma 2 --bg-dark 0.45 --out build/anim/png ...` →

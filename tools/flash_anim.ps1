@@ -14,9 +14,7 @@ if (-not $SkipBuild) {
     idf.py build
 }
 
-python tools\append_anim.py --app build\smartwatch_60hz.bin --asset build\anim\blackhole.bin --offset 0x340000 --slot-size 0x7F0000
-if ($LASTEXITCODE -ne 0) {
-    throw "append_anim failed"
-}
+# Watch-face asset is stored on the FAT32 SD card as /sdcard/blackhole.bin.
+# Use tools\append_anim.py only for the legacy app-tail layout.
 
 idf.py -p $Port flash
