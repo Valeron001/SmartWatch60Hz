@@ -73,8 +73,8 @@ static const char *UNI_UI_TAG = "UNI_UI";
 
 #define UI_BH_WIDTH 410
 #define UI_BH_HEIGHT 502
-#define UI_BH_SRC_W 205
-#define UI_BH_SRC_H 251
+#define UI_BH_SRC_W 160
+#define UI_BH_SRC_H 196
 #define UI_BH_OFFSET 0x340000u
 #define UI_BH_MAX 0x4B0000u
 #define UI_BH_HEADER_SIZE 4096u

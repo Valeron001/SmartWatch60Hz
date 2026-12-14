@@ -526,13 +526,14 @@ Wi-Fi OTA:
 - Чёрная дыра рисуется **вместо Galaxy** на CLASSIC face; Galaxy-код сохранён.
 - Переключатель: `UI_WATCH_BG` в `components/uni_ui/uni_ui.cpp`:
   `UI_WATCH_BG_BLACKHOLE` (по умолчанию) или `UI_WATCH_BG_GALAXY`.
-- Ассет: **205×251**, indexed8, **90 кадров, ~18 fps, 5.04 с**, `format 2`
+- Ассет: **160×196**, indexed8, **75 кадров, ~14.5 fps, 5.17 с**, `format 2`
   (индексы + палитра 256×RGB565 LE), заголовок 4 КБ, magic `0x41484255`.
-  На экран выводится с 2× nearest upscale до **410×502** (full-screen).
-  Источник: `images/blackHoleVideo.mp4` (896×512, 24 fps, 5.04 с).
+  На экран выводится с nearest upscale до **410×502** (full-screen).
+  Источник: `images/blackHole2.mp4` (864×480, 24 fps, 5.17 с). Уменьшенный
+  по памяти вариант: ассет 2.39 МБ, в app-слоте ~2.4 МБ свободно.
 - Схема «ключевые кадры + кроссфейд»: 16 ключевых кадров из видео →
-  предварительно посчитанные 90 кроссфейд-кадров 205×251 (5.04 с) → ассет.
-  `reserved[0]` = loop_ms (5042), `reserved[1]` = mode (0 = sequence,
+  предварительно посчитанные 75 кроссфейд-кадров 160×196 (5.17 с) → ассет.
+  `reserved[0]` = loop_ms (5167), `reserved[1]` = mode (0 = sequence,
   1 = runtime crossfade). Рабочий режим — `sequence`; runtime crossfade
   тяжёлый (21–28 fps) и оставлен опцией.
 - Ассет лежит в **хвосте app-раздела**, `ASSET_OFFSET = 0x340000`;
@@ -543,10 +544,10 @@ Wi-Fi OTA:
   `append_anim.py` дополняет `build/smartwatch_60hz.bin` до offset и добавляет
   `build/anim/blackhole.bin`. OTA-образ должен быть этим же дополненным `.bin`,
   иначе BH-фон откатится на Galaxy.
-- Генерация: `python tools\video_keyframes.py --video images/blackHoleVideo.mp4
-  --keyframes 16 --out-frames 90 --width 205 --height 251 --loop-ms 5042
+- Генерация: `python tools\video_keyframes.py --video images/blackHole2.mp4
+  --keyframes 16 --out-frames 75 --width 160 --height 196 --loop-ms 5167
   --fit cover ...` →
-  `python tools\convert_anim.py --format indexed8 --loop-ms 5042
+  `python tools\convert_anim.py --format indexed8 --loop-ms 5167
   --mode sequence`.
 - Геометрия/фон статичны; анимируется сам видео-контент. В AOD кадр
   замирает.
@@ -555,8 +556,8 @@ Wi-Fi OTA:
   `y = 330`, дата `y = 450`, батарея `y = 498` рисуются прямо поверх видео.
   Отдельных hit-зон нет.
 - Redraw: item-diff по указателю кадра, damage на весь экран `410×502`
-  (full-frame при смене кадра), кадры ~18 fps (90 кадров / 5.04 с), UI 60 fps.
-- Проверка: лог `blackhole: 205x251, 90 frames...`, `59.8 fps`, `missed 0`,
-  `full 36/2 с`, `max` на полных кадрах до ~28.8 мс; при отсутствии/битом
+  (full-frame при смене кадра), кадры ~14.5 fps (75 кадров / 5.17 с), UI 60 fps.
+- Проверка: лог `blackhole: 160x196, 75 frames, 31872 bytes/frame, loop 5167 ms`,
+  `missed 0`; `max` на полных кадрах до ~28.8 мс; при отсутствии/битом
   ассете — Galaxy fallback.
 - Подробности: `docs/BLACK_HOLE.md`, раздел 0.
