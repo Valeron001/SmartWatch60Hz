@@ -73,6 +73,8 @@ static const char *UNI_UI_TAG = "UNI_UI";
 
 #define UI_BH_WIDTH 410
 #define UI_BH_HEIGHT 330
+#define UI_BH_SRC_W 205
+#define UI_BH_SRC_H 165
 #define UI_BH_OFFSET 0x340000u
 #define UI_BH_MAX 0x4B0000u
 #define UI_BH_HEADER_SIZE 4096u
@@ -789,6 +791,39 @@ static void ui_draw_image_mix(ui_canvas_t *c, int x, int y, int w, int h,
     }
 }
 
+static void ui_draw_image_scaled(ui_canvas_t *c, int x, int y, int w, int h,
+                                 const uint8_t *data, int src_w, int src_h,
+                                 int stride, uint8_t format)
+{
+    if (!data || w <= 0 || h <= 0 || src_w <= 0 || src_h <= 0) {
+        return;
+    }
+    const int y0 = y > c->y0 ? y : c->y0;
+    const int y1 = (y + h - 1) < c->y1 ? (y + h - 1) : c->y1;
+    const int x0 = x > c->x0 ? x : c->x0;
+    const int x1 = (x + w - 1) < c->x1 ? (x + w - 1) : c->x1;
+    if (x0 > x1 || y0 > y1) {
+        return;
+    }
+    const int col0 = x0 - x;
+    const int col1 = x1 - x;
+    const uint8_t *pal = data + (size_t)src_w * src_h;
+    for (int row = y0 - y; row <= y1 - y; row++) {
+        const int sy = (row * src_h) / h;
+        const uint8_t *p = data + (size_t)sy * stride;
+        uint16_t *dst = c->buf + (size_t)(y + row - c->y0) * c->stride +
+                        (x0 - c->buf_x0);
+        for (int col = col0; col <= col1; col++) {
+            const int sx = (col * src_w) / w;
+            const uint8_t idx = p[sx];
+            const uint16_t rgb =
+                (uint16_t)(pal[(size_t)idx * 2] |
+                           ((uint16_t)pal[(size_t)idx * 2 + 1] << 8));
+            *dst++ = __builtin_bswap16(rgb);
+        }
+    }
+}
+
 static void ui_draw_mask(ui_canvas_t *c, int x, int y, int w, int h,
                          const uint8_t *mask, uint16_t color)
 {
@@ -944,6 +979,8 @@ typedef struct {
     int y;
     int w;
     int h;
+    int src_w;
+    int src_h;
     int r;
     uint16_t color;
     uint16_t fill_color;
@@ -1104,6 +1141,8 @@ static void unitem_commit(unitem *it)
     h = unitem_mix(h, (uint32_t)it->y);
     h = unitem_mix(h, (uint32_t)it->w);
     h = unitem_mix(h, (uint32_t)it->h);
+    h = unitem_mix(h, (uint32_t)it->src_w);
+    h = unitem_mix(h, (uint32_t)it->src_h);
     h = unitem_mix(h, (uint32_t)it->r);
     h = unitem_mix(h, it->color);
     h = unitem_mix(h, it->fill_color);
@@ -1267,6 +1306,27 @@ static unitem *unitem_image_mix(unitem *items, int *count, int x, int y,
     it->image = image;
     it->image2 = image2;
     it->mix = mix;
+    it->image_stride = stride;
+    it->image_format = format;
+    unitem_commit(it);
+    return it;
+}
+
+static unitem *unitem_image_scaled(unitem *items, int *count, int x, int y,
+                                   int w, int h, int src_w, int src_h,
+                                   const uint8_t *image, int stride,
+                                   uint8_t format)
+{
+    unitem *it = unitem_alloc(items, count);
+    if (!it) return NULL;
+    it->kind = UNITEM_IMAGE;
+    it->x = x;
+    it->y = y;
+    it->w = w;
+    it->h = h;
+    it->src_w = src_w;
+    it->src_h = src_h;
+    it->image = image;
     it->image_stride = stride;
     it->image_format = format;
     unitem_commit(it);
@@ -1454,7 +1514,11 @@ static void unitem_draw_impl(const unitem *it, ui_canvas_t *c)
         ui_draw_text(c, it->x, it->y, it->scale, it->color, it->text);
         break;
     case UNITEM_IMAGE:
-        if (it->image2) {
+        if (it->src_w > 0 && it->src_h > 0) {
+            ui_draw_image_scaled(c, it->x, it->y, it->w, it->h, it->image,
+                                 it->src_w, it->src_h, it->image_stride,
+                                 it->image_format);
+        } else if (it->image2) {
             ui_draw_image_mix(c, it->x, it->y, it->w, it->h, it->image,
                               it->image2, it->mix, it->image_stride,
                               it->image_format);
@@ -4931,12 +4995,12 @@ static bool ui_bh_ensure(void)
     }
 
     const ui_bh_header_t *h = (const ui_bh_header_t *)ptr;
-    const uint32_t need = (uint32_t)UI_BH_WIDTH * UI_BH_HEIGHT;
+    const uint32_t need = (uint32_t)UI_BH_SRC_W * UI_BH_SRC_H;
     const uint32_t frame_need =
         h->format == 2 ? need + UI_BH_PALETTE_BYTES : need * 2u;
     if (h->magic != UI_BH_MAGIC || h->version != 1 ||
         (h->format != 0 && h->format != 2) ||
-        h->width != UI_BH_WIDTH || h->height != UI_BH_HEIGHT ||
+        h->width != UI_BH_SRC_W || h->height != UI_BH_SRC_H ||
         h->frames == 0 || h->frames > 128 ||
         h->frame_bytes < frame_need ||
         (uint64_t)UI_BH_HEADER_SIZE +
@@ -4981,22 +5045,23 @@ static void ui_watch_layout(void)
     if (ui_bh_ensure()) {
         const uint32_t loop_ms = ui_bh_loop_ms ? ui_bh_loop_ms : 5000u;
         const uint32_t t_ms = (ui_anim_us / 1000u) % loop_ms;
-        const int stride = ui_bh_format == 0 ? UI_BH_WIDTH * 2 : UI_BH_WIDTH;
+        const int stride = ui_bh_format == 0 ? UI_BH_SRC_W * 2 : UI_BH_SRC_W;
         if (ui_bh_mode == 0) {
             const uint32_t frame =
                 (uint32_t)(((uint64_t)t_ms * ui_bh_frame_count) / loop_ms);
-            unitem_image(ui_watch_items, &ui_watch_item_count, 0, 0,
-                         UI_BH_WIDTH, UI_BH_HEIGHT,
-                         ui_bh_frame(frame % ui_bh_frame_count), stride,
-                         ui_bh_format);
+            unitem_image_scaled(ui_watch_items, &ui_watch_item_count, 0, 0,
+                                UI_BH_WIDTH, UI_BH_HEIGHT, UI_BH_SRC_W,
+                                UI_BH_SRC_H, ui_bh_frame(frame % ui_bh_frame_count),
+                                stride, ui_bh_format);
         } else {
             uint32_t key_ms = loop_ms / ui_bh_frame_count;
             if (key_ms == 0) {
                 key_ms = 1;
             }
-            const uint32_t k0 = (t_ms / key_ms) % ui_bh_frame_count;
+            const uint32_t t30 = (t_ms / 33u) * 33u;
+            const uint32_t k0 = (t30 / key_ms) % ui_bh_frame_count;
             const uint32_t k1 = (k0 + 1u) % ui_bh_frame_count;
-            const uint32_t frac = t_ms % key_ms;
+            const uint32_t frac = t30 % key_ms;
             const uint8_t mix = (uint8_t)((frac * 255u) / key_ms);
             unitem_image_mix(ui_watch_items, &ui_watch_item_count, 0, 0,
                              UI_BH_WIDTH, UI_BH_HEIGHT, ui_bh_frame(k0),

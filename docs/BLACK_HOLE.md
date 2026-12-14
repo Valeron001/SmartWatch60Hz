@@ -12,27 +12,28 @@
 
 ## 0. Актуальная реализация
 
-- Ассет: `410×330`, indexed8, **34 кадра, 30 fps, 1.13 с**, чёрный opaque-фон.
+- Ассет: **205×165**, indexed8, **120 кадров, 24 fps, 5.04 с**, чёрный
+  opaque-фон; на экран выводится с 2× nearest upscale до 410×330.
 - Источник: `images/blackHoleVideo.mp4` (896×512, 24 fps, 5.04 с).
   Схема «ключевые кадры + кроссфейд»: из видео берутся **16 ключевых кадров**,
-  из них предварительно считаются 34 выходных кадра (линейный кроссфейд,
-  cover-кроп под 410×330), которые идут в ассет. 5-секундное видео сжато
-  в 1.13-секундный бесшовный цикл.
-- Режим ассета `sequence` (заголовок `reserved[1] = 0`): прошивка просто
-  играет 34 кадра на 30 fps. Есть и режим `crossfade` (`reserved[1] = 1`) для
-  runtime-смешивания 16 кадров, но он тяжелее (28 fps) — оставлен как опция.
+  из них предварительно считаются 120 кроссфейд-кадров 205×165 (cover-кроп),
+  которые идут в ассет. Полный 5-секундный тайминг сохранён.
+- Режим ассета `sequence` (заголовок `reserved[1] = 0`): прошивка играет
+  120 кадров на 24 fps. Есть и режим `crossfade` (`reserved[1] = 1`) для
+  runtime-смешивания 16 кадров, но он тяжёлый (21–28 fps) и оставлен опцией.
 - Генератор: `tools/video_keyframes.py`; упаковщик: `tools/convert_anim.py`.
-- Формат кадра: индексная плоскость `410×330` + палитра 256×RGB565 LE
-  (512 Б); `frame_bytes = 135812`; заголовок 4 КБ, magic `0x41484255`,
-  version 1, format 2, CRC32; `reserved[0]` — loop_ms (1133),
+- Формат кадра: индексная плоскость `205×165` + палитра 256×RGB565 LE
+  (512 Б); `frame_bytes = 34340`; заголовок 4 КБ, magic `0x41484255`,
+  version 1, format 2, CRC32; `reserved[0]` — loop_ms (5042),
   `reserved[1]` — mode.
 - Хранение: `ASSET_OFFSET = 0x340000` в **хвосте текущего app-раздела**.
   `tools/append_anim.py` дополняет `build/smartwatch_60hz.bin` до offset и
   добавляет ассет; прошивка читает его через
   `esp_partition_mmap(esp_ota_get_running_partition(), 0x340000, 0x4B0000)`.
-- Размер: app-образ 8 029 576 Б < app-раздел 8 323 072 Б (`0x7F0000`).
-  OTA-образ должен быть этим же дополненным `.bin`, иначе ассет пропадёт.
-- PSRAM: ассет не копируется; `PSRAM free after caches` ~2420 КБ.
+- Размер: app-образ 7 532 768 Б < app-раздел 8 323 072 Б (`0x7F0000`);
+  свободно ~790 КБ. OTA-образ должен быть этим же дополненным `.bin`,
+  иначе ассет пропадёт.
+- PSRAM: ассет не копируется; `PSRAM free after caches` ~2417 КБ.
 - Fallback: если magic/версия/размер не совпали, классический экран рисует
   Galaxy.
 - Переключатель: `UI_WATCH_BG` в `components/uni_ui/uni_ui.cpp`;
@@ -42,18 +43,20 @@
   BH-кадр (или Galaxy) → часы → дата → батарея → статус-бар. Отдельных
   hit-зон нет; вертикальный свайп остаётся переключением faces.
 - Redraw: item-diff по указателю кадра; damage только `410×330`; кадры ассета
-  идут на 30 fps, UI остаётся 60 fps, `max_us ≤ 16.5 мс`, `missed 0`, `full 0`.
-  В AOD `watch_anim` выключен, кадр замирает.
+  идут на 24 fps (120 кадров / 5.04 с), UI остаётся 60 fps,
+  `max_us ≤ 16.5 мс`, `missed 0`, `full 0`. В AOD `watch_anim` выключен,
+  кадр замирает.
 - Проверено на устройстве: `59.8 fps`, `max ~11.7 мс`, `missed 0`,
-  `full 0`, `dirty 60/2 с`, среднее `~68 880 px/кадр`; в логе
-  `blackhole: 410x330, 34 frames, 135812 bytes/frame, fmt 2, loop 1133 ms`.
+  `full 0`, `dirty 48/2 с`, среднее `~54 648 px/кадр`; в логе
+  `blackhole: 205x165, 120 frames, 34340 bytes/frame, fmt 2, loop 5042 ms`.
 - Сборка/прошивка:
   `idf.py build` → `python tools/append_anim.py ...` → `idf.py -p COM14 flash`;
   либо `tools/flash_anim.ps1` (он делает append перед flash).
   Повторная генерация:
   `python tools/video_keyframes.py --video images/blackHoleVideo.mp4
-  --keyframes 16 --out-frames 34 --loop-ms 5042 --fit cover ...` →
-  `python tools/convert_anim.py --format indexed8 --loop-ms 1133
+  --keyframes 16 --out-frames 120 --width 205 --height 165
+  --loop-ms 5042 --fit cover ...` →
+  `python tools/convert_anim.py --format indexed8 --loop-ms 5042
   --mode sequence ...`.
 
 ## 1. Текущее состояние
