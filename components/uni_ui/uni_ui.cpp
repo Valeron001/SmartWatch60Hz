@@ -88,10 +88,11 @@ static const char *UNI_UI_TAG = "UNI_UI";
 #define UI_BH_PALETTE_BYTES 512u
 #define UI_BH_SD_PATH "/sdcard/blackhole.bin"
 #define UI_BH_FACES_DIR "/sdcard/faces"
+#define UI_FACE_GALAXY_PATH "@galaxy"
 #define UI_BH_MOUNT_POINT "/sdcard"
 #define UI_BH_SLOTS_MAX 8
 #define UI_BH_SLOTS_MIN 2
-#define UI_FACES_MAX 24
+#define UI_FACES_MAX 25
 #define UI_FACE_NAME_MAX 36
 #define UI_FACE_PATH_MAX 288
 
@@ -132,6 +133,9 @@ static uint8_t ui_bh_hdr_buf[UI_BH_HEADER_SIZE];
 static portMUX_TYPE ui_bh_time_mux = portMUX_INITIALIZER_UNLOCKED;
 static char ui_bh_active_path[UI_FACE_PATH_MAX] = UI_BH_SD_PATH;
 static uint32_t ui_bh_reload_gen;
+static uint32_t ui_bh_pp_gen = 0xFFFFFFFFu;
+static uint32_t ui_bh_pp_cycle;
+static bool ui_bh_pp_wake_pending;
 static char ui_faces_paths[UI_FACES_MAX][UI_FACE_PATH_MAX];
 static char ui_faces_names[UI_FACES_MAX][UI_FACE_NAME_MAX];
 static int ui_faces_count;
@@ -3797,6 +3801,7 @@ static void ui_touch_poll(void)
                     ui_aod = false;
                     ui_aod_since_ms = 0;
                     ui_touch_ignore = true;
+                    ui_bh_pp_wake_pending = true;
                     uni_display_raw_set_brightness(ui_brightness_level());
                     ui_mark_all();
                     ESP_LOGI(UNI_UI_TAG, "AOD wake");
@@ -5271,8 +5276,18 @@ static void ui_faces_fix_active_locked(void)
     }
     if (found < 0 && ui_faces_count > 0) {
         found = 0;
-        ESP_LOGW(UNI_UI_TAG, "faces: selected asset missing, using %s",
-                 ui_faces_paths[0]);
+        for (int i = 0; i < ui_faces_count; i++) {
+            if (strcmp(ui_faces_paths[i], UI_FACE_GALAXY_PATH) != 0) {
+                found = i;
+                break;
+            }
+        }
+        if (strcmp(ui_faces_paths[found], UI_FACE_GALAXY_PATH) != 0) {
+            ESP_LOGW(UNI_UI_TAG, "faces: selected asset missing, using %s",
+                     ui_faces_paths[found]);
+        } else {
+            ESP_LOGI(UNI_UI_TAG, "faces: no SD assets, using Галактика");
+        }
     }
     ui_faces_active = found;
     if (found >= 0) {
@@ -5287,7 +5302,7 @@ static void ui_faces_scan_locked(void)
     DIR *dir = opendir(UI_BH_FACES_DIR);
     if (dir) {
         struct dirent *de;
-        while (count < UI_FACES_MAX && (de = readdir(dir)) != nullptr) {
+        while (count < UI_FACES_MAX - 1 && (de = readdir(dir)) != nullptr) {
             const char *name = de->d_name;
             if (!name || name[0] == '.' || !ui_faces_has_bin_ext(name)) {
                 continue;
@@ -5317,7 +5332,7 @@ static void ui_faces_scan_locked(void)
         }
         closedir(dir);
     }
-    if (count < UI_FACES_MAX && ui_faces_validate_file(UI_BH_SD_PATH)) {
+    if (count < UI_FACES_MAX - 1 && ui_faces_validate_file(UI_BH_SD_PATH)) {
         ui_faces_strcpy(ui_faces_paths[count],
                         sizeof(ui_faces_paths[count]), UI_BH_SD_PATH);
         ui_faces_strcpy(ui_faces_names[count],
@@ -5350,6 +5365,13 @@ static void ui_faces_scan_locked(void)
                         sizeof(ui_faces_paths[j + 1]), key_path);
         ui_faces_strcpy(ui_faces_names[j + 1],
                         sizeof(ui_faces_names[j + 1]), key_name);
+    }
+    if (count < UI_FACES_MAX) {
+        ui_faces_strcpy(ui_faces_paths[count],
+                        sizeof(ui_faces_paths[count]), UI_FACE_GALAXY_PATH);
+        ui_faces_strcpy(ui_faces_names[count],
+                        sizeof(ui_faces_names[count]), "Галактика");
+        count++;
     }
     ui_faces_count = count;
     ui_faces_fix_active_locked();
@@ -5624,6 +5646,15 @@ static void ui_bh_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
+        if (strcmp(path, UI_FACE_GALAXY_PATH) == 0) {
+            ui_bh_atomic_store(&ui_bh_ready, 0);
+            ESP_LOGI(UNI_UI_TAG, "sd: galaxy background selected");
+            while (__atomic_load_n(&ui_bh_reload_gen, __ATOMIC_ACQUIRE) ==
+                   load_gen) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            continue;
+        }
         ui_bh_header_t hdr;
         uint64_t file_size = 0;
         const int fd = ui_bh_open_asset(path, &hdr, &file_size);
@@ -5659,13 +5690,18 @@ static void ui_bh_task(void *arg)
             ESP_LOGI(UNI_UI_TAG, "sd: ping-pong mode");
         }
 
-        uint64_t total_us;
-        portENTER_CRITICAL(&ui_bh_time_mux);
-        total_us = ui_bh_total_us;
-        portEXIT_CRITICAL(&ui_bh_time_mux);
-        uint32_t next_seq = (uint32_t)(
-            (total_us * ui_bh_frame_count) /
-            ((uint64_t)ui_bh_loop_ms * 1000ull));
+        uint32_t next_seq;
+        if (ui_bh_mode == 2 && ui_bh_frame_count > 1) {
+            next_seq = 0;
+        } else {
+            uint64_t total_us;
+            portENTER_CRITICAL(&ui_bh_time_mux);
+            total_us = ui_bh_total_us;
+            portEXIT_CRITICAL(&ui_bh_time_mux);
+            next_seq =
+                (uint32_t)((total_us * ui_bh_frame_count) /
+                           ((uint64_t)ui_bh_loop_ms * 1000ull));
+        }
         ui_bh_atomic_store(&ui_bh_want_seq, next_seq);
         ui_bh_atomic_store(&ui_bh_display_seq, next_seq);
         for (int i = 0; i < UI_BH_SLOTS_MAX; i++) {
@@ -5789,8 +5825,36 @@ static const uint8_t *ui_bh_pick(uint32_t *out_seq)
 
     const uint16_t frames = ui_bh_frame_count;
     const uint32_t loop_ms = ui_bh_loop_ms ? ui_bh_loop_ms : 5000u;
-    const uint32_t want =
-        (uint32_t)((total_us * frames) / ((uint64_t)loop_ms * 1000ull));
+    uint32_t want;
+    if (ui_bh_mode == 2 && frames > 1) {
+        const uint32_t gen =
+            __atomic_load_n(&ui_bh_reload_gen, __ATOMIC_ACQUIRE);
+        if (gen != ui_bh_pp_gen) {
+            ui_bh_pp_gen = gen;
+            ui_bh_pp_cycle = 0;
+            ui_bh_pp_wake_pending = false;
+            if (!ui_aod && ui_screen == UI_SCREEN_WATCH) {
+                ui_last_interaction_ms = ui_now_ms();
+            }
+        }
+        if (ui_bh_pp_wake_pending) {
+            ui_bh_pp_wake_pending = false;
+            ui_bh_pp_cycle++;
+        }
+        uint32_t elapsed = ui_now_ms() - ui_last_interaction_ms;
+        if (elapsed > UI_WATCH_DIM_MS) {
+            elapsed = UI_WATCH_DIM_MS;
+        }
+        uint32_t idx = (uint32_t)(
+            ((uint64_t)elapsed * frames) / UI_WATCH_DIM_MS);
+        if (idx >= frames) {
+            idx = frames - 1u;
+        }
+        want = ui_bh_pp_cycle * (uint32_t)(frames - 1u) + idx;
+    } else {
+        want =
+            (uint32_t)((total_us * frames) / ((uint64_t)loop_ms * 1000ull));
+    }
     ui_bh_atomic_store(&ui_bh_want_seq, want);
 
     const int n = ui_bh_slot_count;

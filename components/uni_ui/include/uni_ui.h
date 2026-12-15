@@ -37,9 +37,10 @@ bool uni_ui_touch_at(uint32_t t_us, int *x, int *y, bool *down);
 uint8_t uni_ui_pwr_event(void);
 uint8_t uni_ui_boot_event(void);
 
-/* Watch face video assets on the FAT32 SD card: bin files in /sdcard/faces
- * plus legacy /sdcard/blackhole.bin. Returned strings are copied into caller
- * buffers so they stay valid across face reloads. */
+/* Watch face options: video assets on the FAT32 SD card (bin files in
+ * /sdcard/faces plus legacy /sdcard/blackhole.bin) and the built-in Галактика
+ * background. Returned strings are copied into caller buffers so they stay
+ * valid across face reloads. */
 int uni_faces_refresh(void);
 int uni_faces_count(void);
 bool uni_faces_get_name(int index, char *name, int name_len);
