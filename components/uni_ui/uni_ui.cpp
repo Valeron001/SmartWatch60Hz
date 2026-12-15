@@ -5884,11 +5884,6 @@ static void ui_watch_layout(void)
                       0, 0, UI_W, UI_H, gtag);
     }
 
-    if (bh_drawn) {
-        unitem_rrect_alpha(ui_watch_items, &ui_watch_item_count, 0, 0,
-                           UI_W, 28, 0, UI_COL_BG, 110);
-    }
-
 #if UI_CLOCK_STYLE == UI_CLOCK_STYLE_NEON
     const uint32_t clock_tag = ui_constellation_tag();
     ui_neon_cache_update(clock_tag);
