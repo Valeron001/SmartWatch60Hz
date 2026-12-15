@@ -46,7 +46,8 @@
     RAM, чтобы SDMMC DMA работал напрямую.
 - Несколько ассетов: `/sdcard/faces/*.bin` (до 24) + `/sdcard/blackhole.bin`;
   каждый файл проверяется по заголовку, список сортируется по имени; имя в
-  dropdown = имя файла без `.bin` (до 28 байт UTF-8, обрезается с `...`).
+  dropdown = имя файла без `.bin` (до 28 байт UTF-8, обрезается с `...`), а
+  legacy `/sdcard/blackhole.bin` показывается как **«Кот в шляпе»**.
   Активный путь хранится в NVS `uni_ui/face_path`; если выбранный файл пропал —
   берётся первый валидный ассет, если список пуст / SD нет — Galaxy.
 - Переключение: `uni_faces_select()` (API `uni_faces_refresh/count/get_name/
@@ -62,7 +63,11 @@
   раскрывается вверх поверх слайдеров; при пустом списке поле показывает
   «НЕТ ФАЙЛОВ» и не нажимается). При входе в `SET` вызывается
   `uni_faces_refresh()`; при изменении списка `display_scene` пересоздаётся
-  (`destroy_psram_scene`), Back и свайп страницы закрывают список.
+  (`destroy_psram_scene`), Back и свайп страницы закрывают список. Тапы по
+  полю dropdown и строкам открытого списка перехватываются до `Pager`
+  (`ui_settings_app_touch` возвращает false на Down, затем release вызывает
+  `dispatch_tap`), включая список без прокрутки — иначе `Pager` забирал
+  касание и dropdown не работал.
 - Потоковое чтение (`ui_bh_task`, core 0, prio 5, stack 8192): заголовок
   читается и валидируется динамически (размеры, формат 0/2, `frames` до 4096,
   размер файла); кадры читаются в кольцо из PSRAM — до 8 слотов по
@@ -71,11 +76,9 @@
   времени анимации; `item->tag` = абсолютный номер кадра, чтобы item-diff
   срабатывал даже при повторе указателя слота. В AOD чтение останавливается;
   при ошибке чтения/вынимании карты — Galaxy fallback и повторный mount.
-- Миграция: если `/sdcard/blackhole.bin` нет, но в хвосте текущего
-  app-раздела на offset `0x340000` ещё есть старый ассет (до `0x4B0000`),
-  прошивка копирует его на SD чанками по 16 КБ (`sd: copied flash asset`)
-  и играет уже с SD. `tools/append_anim.py` оставлен для старой схемы
-  app-tail.
+- Авто-копирование legacy flash-ассета из хвоста app-раздела удалено:
+  прошивка играет только файлы с SD и не восстанавливает `blackhole.bin` из
+  flash. `tools/append_anim.py` оставлен для старой схемы app-tail.
 - Размер: app-образ 3 104 928 Б < app-раздел 8 323 072 Б (`0x7F0000`);
   свободно ~63%. OTA-образ — обычный `build/smartwatch_60hz.bin` без ассета.
   PSRAM: `PSRAM free after caches` ~2402 КБ; кольцо кадров ~416 КБ.
@@ -95,7 +98,8 @@
   на ~11.75 fps, UI 60 fps, `missed 0`, `full 24/2 с`, `max_us ~21.9 мс`,
   `draw ~4.1 мс`. В AOD `watch_anim` выключен, кадр замирает.
 - Проверено на устройстве: `sd: mounted SD16G via sdmmc 1-bit, 29818 MB`;
-  `faces: 1 assets, active 0 (/sdcard/blackhole.bin)`;
+  `faces: 4 assets, active 1 (/sdcard/blackhole.bin)` («Кот в шляпе»,
+  «Черная дыра 1/2», `mermaid1`);
   `sd: asset /sdcard/blackhole.bin 205x251, 94 frames, 51968 bytes/frame,
   fmt 2, loop 8000 ms, slots 8, start 0`;
   `sd: read 58 frames, avg 52323 us, max 53529 us` (40 МГц HS; на 20 МГц

@@ -552,9 +552,10 @@ Wi-Fi OTA:
 - Выбор ассета: при входе в `SET` и после mount `ui_bh_task` сканирует
   `/sdcard/faces/*.bin` (проверка заголовка `ui_bh_header_valid`) и
   `/sdcard/blackhole.bin`, сортирует по имени; имя в списке = имя файла без
-  `.bin` (до 28 байт UTF-8, длинное обрезается с `...`). Активный путь хранится
-  в NVS `uni_ui/face_path`; если он пропал — берётся первый валидный ассет;
-  если список пуст / SD нет — Galaxy fallback. API для UI:
+  `.bin` (до 28 байт UTF-8, длинное обрезается с `...`), а legacy
+  `/sdcard/blackhole.bin` показывается как **«Кот в шляпе»**. Активный путь
+  хранится в NVS `uni_ui/face_path`; если он пропал — берётся первый валидный
+  ассет; если список пуст / SD нет — Galaxy fallback. API для UI:
   `uni_faces_refresh/count/get_name/active/select` (`include/uni_ui.h`).
 - Переключение: `uni_faces_select()` обновляет путь, пишет NVS, инкрементит
   `ui_bh_reload_gen` и будит задачу. `ui_bh_task` прерывает потоковое чтение,
@@ -571,11 +572,10 @@ Wi-Fi OTA:
   `item->tag` = абсолютный номер кадра (item-diff по нему срабатывает даже при
   повторе указателя слота). В AOD чтение останавливается; при ошибке
   чтения/вынимании карты — **Galaxy fallback** и повторный mount раз в 3–5 с.
-- Миграция: если `/sdcard/blackhole.bin` отсутствует, но в хвосте текущего
-  app-раздела на offset `0x340000` ещё лежит старый ассет (до `0x4B0000`),
-  прошивка при старте копирует его на SD (`sd: copied flash asset`)
-  и дальше играет с SD. `tools/append_anim.py` оставлен только для старой
-  схемы app-tail.
+- Авто-копирование legacy flash-ассета из хвоста app-раздела удалено:
+  прошивка играет только файлы с SD и не восстанавливает `blackhole.bin` из
+  flash (иначе при удалении файла появлялся дубль из старого хвоста).
+  `tools/append_anim.py` оставлен только для старой схемы app-tail.
 - Размер: app-образ 3 104 928 Б < app-раздел 8 323 072 Б (`0x7F0000`);
   свободно ~63%. OTA-образ — обычный `build/smartwatch_60hz.bin` без
   дополнения ассетом. PSRAM: свободно ~2402 КБ после кэш-буферов, кольцо
@@ -594,7 +594,11 @@ Wi-Fi OTA:
   раскрывается вверх поверх слайдеров; пустой список → поле «НЕТ ФАЙЛОВ»,
   hit выключен). При входе в SET вызывается `uni_faces_refresh()`; если список
   изменился — `display_scene` пересоздаётся (`destroy_psram_scene` + сброс
-  `face_dropdown`). Back и свайп страницы закрывают список.
+  `face_dropdown`). Back и свайп страницы закрывают список. Тапы по полю
+  dropdown и по строкам открытого списка обрабатываются до `Pager`
+  (`ui_settings_app_touch` возвращает false на Down → release вызывает
+  `dispatch_tap`), включая не-scrollable список; иначе `Pager` забирал
+  касание и dropdown не открывался/не выбирал.
 - Сборка/прошивка: `idf.py build` → `idf.py -p COM14 flash`; либо
   `tools/flash_anim.ps1` (без append).
 - Координаты: видео `(0, 0, 410, 502)` на весь экран (резкая полоса 4:3
@@ -605,7 +609,8 @@ Wi-Fi OTA:
 - Redraw: кадры ~11.75 fps (94 кадра / 8 с), damage на весь экран `410×502`
   при смене кадра, UI 60 fps; в AOD кадр замирает.
 - Проверка на устройстве: лог `sd: mounted SD16G via sdmmc 1-bit, 29818 MB`,
-  `faces: 1 assets, active 0 (/sdcard/blackhole.bin)`,
+  `faces: 4 assets, active 1 (/sdcard/blackhole.bin)` (каталог: «Кот в шляпе»,
+  «Черная дыра 1/2», `mermaid1`),
   `sd: asset /sdcard/blackhole.bin 205x251, 94 frames, 51968 bytes/frame,
   fmt 2, loop 8000 ms, slots 8, start 0`;
   `sd: read 58 frames, avg 52323 us, max 53529 us` (40 МГц HS; на 20 МГц

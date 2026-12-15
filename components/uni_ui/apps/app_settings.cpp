@@ -1220,6 +1220,20 @@ bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
             tz_scene->hit_test(x, y) == tz_dropdown.field_node()) {
             return false;
         }
+        if (display_scene) {
+            const uni_scene::Node hit = display_scene->hit_test(x, y);
+            if (face_dropdown.field_node() && hit == face_dropdown.field_node()) {
+                return false;
+            }
+            if (face_dropdown.is_open()) {
+                const int scroll = (int)(pager.offset() + 0.5f);
+                const int list_y = ctx->height * 2 - scroll + DISPLAY_ASSET_LIST_Y;
+                if (x >= 18 && x < 18 + 374 && y >= list_y &&
+                    y < list_y + DISPLAY_ASSET_LIST_H) {
+                    return false;
+                }
+            }
+        }
         if (display_scene && face_dropdown.is_open()) {
             face_dropdown.close();
             uni_app_request_redraw();

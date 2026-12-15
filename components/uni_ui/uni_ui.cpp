@@ -44,8 +44,6 @@ extern "C" const uint8_t settings_icon_bin_start[] asm("_binary_settings_icon_bi
 #include "esp_log.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
-#include "esp_ota_ops.h"
-#include "esp_partition.h"
 #include "esp_vfs_fat.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -64,7 +62,6 @@ extern "C" const uint8_t settings_icon_bin_start[] asm("_binary_settings_icon_bi
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include "uni_display_raw.h"
@@ -86,8 +83,6 @@ static const char *UNI_UI_TAG = "UNI_UI";
 #define UI_BH_WIDTH 410
 #define UI_BH_HEIGHT 502
 #define UI_BH_Y 0
-#define UI_BH_OFFSET 0x340000u
-#define UI_BH_MAX 0x4B0000u
 #define UI_BH_HEADER_SIZE 4096u
 #define UI_BH_MAGIC 0x41484255u
 #define UI_BH_PALETTE_BYTES 512u
@@ -5124,66 +5119,6 @@ static bool ui_bh_read_full(int fd, void *buf, size_t len)
     return true;
 }
 
-static bool ui_bh_copy_flash_to(const char *dst_path)
-{
-    const esp_partition_t *part = esp_ota_get_running_partition();
-    if (!part) {
-        return false;
-    }
-    ui_bh_header_t h;
-    if (esp_partition_read(part, UI_BH_OFFSET, &h, sizeof(h)) != ESP_OK) {
-        return false;
-    }
-    if (!ui_bh_header_valid(&h, UI_BH_MAX)) {
-        return false;
-    }
-    const uint64_t total = (uint64_t)UI_BH_HEADER_SIZE +
-                           (uint64_t)h.frames * h.frame_bytes;
-    if ((uint64_t)UI_BH_OFFSET + total > (uint64_t)part->size) {
-        return false;
-    }
-    FILE *f = fopen(dst_path, "wb");
-    if (!f) {
-        return false;
-    }
-    const size_t chunk = 16u * 1024u;
-    uint8_t *buf = (uint8_t *)heap_caps_malloc(
-        chunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) {
-        buf = (uint8_t *)heap_caps_malloc(
-            chunk, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    }
-    if (!buf) {
-        fclose(f);
-        remove(dst_path);
-        return false;
-    }
-    bool ok = true;
-    uint64_t pos = 0;
-    while (pos < total) {
-        const size_t n =
-            (total - pos) > chunk ? chunk : (size_t)(total - pos);
-        if (esp_partition_read(part, (size_t)(UI_BH_OFFSET + pos), buf, n) !=
-                ESP_OK ||
-            fwrite(buf, 1, n, f) != n) {
-            ok = false;
-            break;
-        }
-        pos += n;
-    }
-    heap_caps_free(buf);
-    if (fclose(f) != 0) {
-        ok = false;
-    }
-    if (!ok) {
-        remove(dst_path);
-        return false;
-    }
-    ESP_LOGI(UNI_UI_TAG, "sd: copied flash asset (%llu bytes) to %s",
-             (unsigned long long)total, dst_path);
-    return true;
-}
-
 static int ui_bh_open_asset(const char *path, ui_bh_header_t *hdr,
                              uint64_t *out_size)
 {
@@ -5380,8 +5315,8 @@ static void ui_faces_scan_locked(void)
     if (count < UI_FACES_MAX && ui_faces_validate_file(UI_BH_SD_PATH)) {
         ui_faces_strcpy(ui_faces_paths[count],
                         sizeof(ui_faces_paths[count]), UI_BH_SD_PATH);
-        ui_faces_make_name("blackhole.bin", ui_faces_names[count],
-                           sizeof(ui_faces_names[count]));
+        ui_faces_strcpy(ui_faces_names[count],
+                        sizeof(ui_faces_names[count]), "Кот в шляпе");
         count++;
     }
     for (int i = 1; i < count; i++) {
@@ -5656,9 +5591,6 @@ static void ui_bh_task(void *arg)
         if (!ui_bh_mount_sd()) {
             vTaskDelay(pdMS_TO_TICKS(3000));
             continue;
-        }
-        if (access(UI_BH_SD_PATH, F_OK) != 0) {
-            (void)ui_bh_copy_flash_to(UI_BH_SD_PATH);
         }
         (void)uni_faces_refresh();
 
