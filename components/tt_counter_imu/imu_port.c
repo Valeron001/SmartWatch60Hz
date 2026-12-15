@@ -272,7 +272,9 @@ static void tt_counter_init_imu_tasks(void)
                         &xHandleDataStartSet);
     }
     create_imu_task(&taskExitSet, "EXIT", 1024 * 4, 3, &xHandleDataSetOut);
-    vTaskSuspend(xHandleDataSetOut);
+    if (xHandleDataSetOut) {
+        vTaskSuspend(xHandleDataSetOut);
+    }
     create_imu_task(&taskSetIn, "SETIN", 1024 * 4, 3,
                     &xHandleDataSetInProgress);
     create_imu_task(&taskTlow, "FILTERA", 1024 * 4, 3, &xHandleDataTlow);
@@ -389,6 +391,15 @@ void tt_counter_imu_set_vibration(bool enabled)
     } else {
         xEventGroupClearBits(xEventGroup, EV_VIBRO);
     }
+}
+
+void tt_counter_imu_clear_points(void)
+{
+    if (xEventGroupMpu) {
+        xEventGroupClearBits(xEventGroupMpu,
+                             PLAYERWON | PLAYERLOST | RUN_LOST);
+    }
+    win_lost = true;
 }
 
 uint8_t tt_counter_imu_poll_point(void)

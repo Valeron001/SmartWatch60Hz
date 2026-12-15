@@ -25,7 +25,7 @@ This document describes the power-saving policy implemented in `components/uni_u
 | Settings and other apps | after **45 s** of inactivity → close to launcher | — |
 | TT Counter — menu or modal | after **45 s** of inactivity → close to launcher | — |
 | TT Counter — game | after **10 min** of inactivity → back to menu | menu then follows the 45 s rule |
-| TT Counter — match over | after **10 s** → back to menu | `GAME_EXIT_MS` in `app_ttcounter.cpp` |
+| TT Counter — match over | after **10 s** → new match (sets 0:0, points 0:0, serve unselected) | exit to menu only by back-swipe; `GAME_RESULT_MS` in `app_ttcounter.cpp` |
 
 The countdown starts from the last user activity: touch events on the UI, BOOT/POWER events handled by an app, and TT Counter game activity from the phone (BLE) or IMU all reset it.
 

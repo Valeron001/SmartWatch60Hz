@@ -87,7 +87,7 @@ constexpr int SERVE_X_RIGHT = 306;
 constexpr int GAME_SET_WIN_MS = 7000;
 constexpr uint32_t GAME_SET_UNDO_MS = 6000;
 constexpr uint32_t GAME_INTER_SET_PAUSE_MS = 60 * 1000;
-constexpr int GAME_EXIT_MS = 10000;
+constexpr int GAME_RESULT_MS = 10000;
 constexpr int GAME_SIDE_ALERT_MS = 25000;
 constexpr uint32_t TTC_MENU_IDLE_MS = 45 * 1000;
 constexpr uint32_t TTC_GAME_IDLE_MS = 10 * 60 * 1000;
@@ -266,7 +266,7 @@ char side_text[48];
 
 const char *const INSTR_PARAGRAPHS[] = {
     "Это приложение для ведения счета в настольном теннисе. Короткое нажатие кнопки 1 (Boot) засчитывает очко игроку 1 (синяя половина экрана). Короткое нажатие кнопки 2 (Power) засчитывает очко игроку 2 (красная половина). Первое нажатие в начале матча выбирает подающего и очко не начисляет.",
-    "Одновременное нажатие кнопок 1 и 2 отменяет последнее очко в игре. Удержание кнопки 1 (Boot) 1.5 секунд также отменяет последнее очко в игре. Выход из меню: короткое нажатие кнопки POWER. Выход из игры: удержание кнопки POWER более 2 секунд.",
+    "Одновременное нажатие кнопок 1 и 2 отменяет последнее очко в игре. Удержание кнопки 1 (Boot) 1.5 секунд также отменяет последнее очко в игре. Выход из меню: короткое нажатие кнопки POWER. Выход из игры: удержание кнопки POWER более 2 секунд (после завершения матча — свайпом; затем автоматически начинается новый матч 0:0 0:0 без подачи).",
     "1. Режим игры: интуитивный или кнопочный. Интуитивный режим позволяет менять счет не только кнопками, но и жестами левой руки, на которой находится устройство.",
     "1.1. Победа игрока: поднятая вверх рука, согнутая в локте, с ускоренной остановкой в моменте.",
     "1.2. Проигрыш игрока: если предплечье держится горизонтально, то проигрыш, опущенная вниз рука на 3 и более секунд.",
@@ -953,6 +953,18 @@ void game_start_new_set()
     game.serving = game.initial_server;
 }
 
+bool game_pending_match_win()
+{
+    if (game.pending_winner != 1 && game.pending_winner != 2) {
+        return false;
+    }
+    const uint8_t wins_needed = (uint8_t)((state.max_wins + 1) / 2);
+    const uint8_t next_sets = game.pending_winner == 1
+                                  ? game.sets_p1 + 1
+                                  : game.sets_p2 + 1;
+    return next_sets >= wins_needed;
+}
+
 bool game_should_pause_after_set_win(uint8_t winner)
 {
     if (state.display_device || !state.intuitive) {
@@ -971,7 +983,7 @@ void game_begin_inter_set_pause()
     game.inter_set_pause = true;
     game.inter_set_pause_us = game_now_us;
     game.pause_last_sec = 60;
-    tt_counter_imu_stop();
+    tt_counter_imu_clear_points();
     game_full_redraw();
 }
 
@@ -1073,7 +1085,10 @@ void game_resume_after_inter_set_pause()
     game.pause_last_sec = 0;
     if (!game.match_over) {
         game_start_new_set();
-        game_start_intuitive_imu();
+        if (!tt_counter_imu_is_running()) {
+            game_start_intuitive_imu();
+        }
+        tt_counter_imu_clear_points();
     }
     game_publish_state();
     game_full_redraw();
@@ -1178,6 +1193,18 @@ void game_reset()
     memset(&game, 0, sizeof(game));
 }
 
+void game_start_new_match()
+{
+    tt_counter_imu_stop();
+    undo_msg_us = 0;
+    phone_last_us = 0;
+    game_reset();
+    uni_ui_note_activity();
+    ESP_LOGI(TTC_TAG, "new match 0:0 0:0, serve unselected");
+    game_publish_state();
+    game_full_redraw();
+}
+
 void game_update_timers(uint32_t now_us)
 {
     game_now_us = now_us;
@@ -1224,9 +1251,8 @@ void game_update_timers(uint32_t now_us)
     }
     if (game.match_over && game.match_over_us != 0 &&
         (uint32_t)(now_us - game.match_over_us) >=
-            (uint32_t)GAME_EXIT_MS * 1000u) {
-        game.match_over_us = 0;
-        game_exit_to_menu();
+            (uint32_t)GAME_RESULT_MS * 1000u) {
+        game_start_new_match();
     }
 }
 
@@ -2007,7 +2033,8 @@ void ui_ttcounter_app_layout(ui_app_ctx_t *ctx)
                 if (boot || pwr) {
                     game_resume_after_inter_set_pause();
                 }
-            } else if (pwr & UNI_PWR_LONG) {
+            } else if ((pwr & UNI_PWR_LONG) &&
+                       !(game.match_over || game_pending_match_win())) {
                 game_exit_to_menu();
             } else if (state.game) {
                 const bool phone = !state.display_device;
