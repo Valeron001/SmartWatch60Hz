@@ -64,6 +64,7 @@ extern "C" const uint8_t settings_icon_bin_start[] asm("_binary_settings_icon_bi
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "uni_display_raw.h"
@@ -5123,7 +5124,7 @@ static bool ui_bh_read_full(int fd, void *buf, size_t len)
     return true;
 }
 
-static bool ui_bh_migrate_from_flash(void)
+static bool ui_bh_copy_flash_to(const char *dst_path)
 {
     const esp_partition_t *part = esp_ota_get_running_partition();
     if (!part) {
@@ -5141,7 +5142,7 @@ static bool ui_bh_migrate_from_flash(void)
     if ((uint64_t)UI_BH_OFFSET + total > (uint64_t)part->size) {
         return false;
     }
-    FILE *f = fopen(UI_BH_SD_PATH, "wb");
+    FILE *f = fopen(dst_path, "wb");
     if (!f) {
         return false;
     }
@@ -5154,7 +5155,7 @@ static bool ui_bh_migrate_from_flash(void)
     }
     if (!buf) {
         fclose(f);
-        remove(UI_BH_SD_PATH);
+        remove(dst_path);
         return false;
     }
     bool ok = true;
@@ -5175,11 +5176,11 @@ static bool ui_bh_migrate_from_flash(void)
         ok = false;
     }
     if (!ok) {
-        remove(UI_BH_SD_PATH);
+        remove(dst_path);
         return false;
     }
-    ESP_LOGI(UNI_UI_TAG, "sd: migrated legacy flash asset (%llu bytes) to %s",
-             (unsigned long long)total, UI_BH_SD_PATH);
+    ESP_LOGI(UNI_UI_TAG, "sd: copied flash asset (%llu bytes) to %s",
+             (unsigned long long)total, dst_path);
     return true;
 }
 
@@ -5657,7 +5658,7 @@ static void ui_bh_task(void *arg)
             continue;
         }
         if (access(UI_BH_SD_PATH, F_OK) != 0) {
-            (void)ui_bh_migrate_from_flash();
+            (void)ui_bh_copy_flash_to(UI_BH_SD_PATH);
         }
         (void)uni_faces_refresh();
 

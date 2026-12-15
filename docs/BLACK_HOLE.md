@@ -73,8 +73,8 @@
   при ошибке чтения/вынимании карты — Galaxy fallback и повторный mount.
 - Миграция: если `/sdcard/blackhole.bin` нет, но в хвосте текущего
   app-раздела на offset `0x340000` ещё есть старый ассет (до `0x4B0000`),
-  прошивка копирует его на SD чанками по 16 КБ (`sd: migrated legacy flash
-  asset`) и играет уже с SD. `tools/append_anim.py` оставлен для старой схемы
+  прошивка копирует его на SD чанками по 16 КБ (`sd: copied flash asset`)
+  и играет уже с SD. `tools/append_anim.py` оставлен для старой схемы
   app-tail.
 - Размер: app-образ 3 104 928 Б < app-раздел 8 323 072 Б (`0x7F0000`);
   свободно ~63%. OTA-образ — обычный `build/smartwatch_60hz.bin` без ассета.
