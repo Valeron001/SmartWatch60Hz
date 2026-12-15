@@ -6948,8 +6948,8 @@ static void ui_frame_task(void *arg)
             }
         }
         const bool behind =
-            te_ok && (!full_damage) &&
-            (system_screen || !sticky_ahead || watch_anim);
+            te_ok && (system_screen || !sticky_ahead || watch_anim) &&
+            (!full_damage || watch_anim);
         const bool bg_black = ui_bg_black();
         uint32_t bands = 0;
         uint32_t pixels = 0;

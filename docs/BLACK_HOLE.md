@@ -96,7 +96,9 @@
   переключением faces.
 - Redraw: damage на весь экран `410×502` при смене кадра; кадры ассета идут
   на ~11.75 fps, UI 60 fps, `missed 0`, `full 24/2 с`, `max_us ~21.9 мс`,
-  `draw ~4.1 мс`. В AOD `watch_anim` выключен, кадр замирает.
+  `draw ~4.1 мс`. В AOD `watch_anim` выключен, кадр замирает. Полнокадровые
+  обновления видео идут с behind-scan pacing (`behind` разрешён и при
+  `full_damage`, когда `watch_anim`) — без tearing на быстром движении.
 - Проверено на устройстве: `sd: mounted SD16G via sdmmc 1-bit, 29818 MB`;
   `faces: 4 assets, active 1 (/sdcard/blackhole.bin)` («Кот в шляпе»,
   «Черная дыра 1/2», `mermaid1`);
