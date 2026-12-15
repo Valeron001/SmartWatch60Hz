@@ -28,7 +28,8 @@
 - Формат кадра: индексная плоскость `205×251` + палитра 256×RGB565 LE
   (512 Б); `frame_bytes = 51968`; заголовок 4 КБ, magic `0x41484255`,
   version 1, format 2, CRC32 `0xBD0872A9`; `reserved[0]` — loop_ms (8000),
-  `reserved[1]` — mode (0 = sequence; mode 1 играется как sequence). Палитра
+  `reserved[1]` — mode (0 = sequence; 1 играется как sequence; 2 = pingpong:
+  треугольник `0..N-1..1` в `ui_bh_sequence_frame()`). Палитра
   256 цветов строится по сэмплам всех 94 кадров (MEDIANCUT), дизеринг
   отключён (`--no-dither`).
 - SD-железо (`docs/SD_Card.png`): слот разведён под SPI — MOSI=GPIO1,
@@ -47,7 +48,8 @@
 - Несколько ассетов: `/sdcard/faces/*.bin` (до 24) + `/sdcard/blackhole.bin`;
   каждый файл проверяется по заголовку, список сортируется по имени; имя в
   dropdown = имя файла без `.bin` (до 28 байт UTF-8, обрезается с `...`), а
-  legacy `/sdcard/blackhole.bin` показывается как **«Кот в шляпе»**.
+  legacy `/sdcard/blackhole.bin` показывается как **«Кот в шляпе»**, а
+  `/sdcard/faces/mermaid1.bin` — как **«Русалка»**.
   Активный путь хранится в NVS `uni_ui/face_path`; если выбранный файл пропал —
   берётся первый валидный ассет, если список пуст / SD нет — Galaxy.
 - Переключение: `uni_faces_select()` (API `uni_faces_refresh/count/get_name/
@@ -57,6 +59,11 @@
   размонтирования SD и стартует с `start_seq` от общего времени анимации
   (`ui_bh_time_mux`) под новые `frames`/`loop_ms`. Пока открыт `SET`, watch-фон
   скрыт, поэтому новый ассет успевает набрать кольцо до возврата.
+- `pingpong` (`convert_anim.py --mode pingpong`, `reserved[1] = 2`): «Черная
+  дыра 2» и «Русалка». При обратном ходе читатель делает `lseek` на кадр
+  (замер: avg ~39.7 мс, max ~50.3 мс). В AOD `ui_anim_us` замирает, а после
+  касания продолжается с той же фазы: вперёд ~10 с → DIM/последний кадр →
+  касание → назад ~10 с к кадру 1 → DIM → касание → вперёд и т.д.
 - `SET` → страница 3 «ДИСПЛЕЙ И ЗВУК»: кнопка «ПРОВЕРИТЬ ЗВУК» удалена; под
   слайдерами добавлены подпись «ОБОИ» (`y = 376`) и `uni_scene::Dropdown`
   (field `{18, 412, 374, 56}`, список `{18, 72, 374, 296}`, строки 44 px,
@@ -101,7 +108,7 @@
   `full_damage`, когда `watch_anim`) — без tearing на быстром движении.
 - Проверено на устройстве: `sd: mounted SD16G via sdmmc 1-bit, 29818 MB`;
   `faces: 4 assets, active 1 (/sdcard/blackhole.bin)` («Кот в шляпе»,
-  «Черная дыра 1/2», `mermaid1`);
+  «Черная дыра 1/2», «Русалка»);
   `sd: asset /sdcard/blackhole.bin 205x251, 94 frames, 51968 bytes/frame,
   fmt 2, loop 8000 ms, slots 8, start 0`;
   `sd: read 58 frames, avg 52323 us, max 53529 us` (40 МГц HS; на 20 МГц

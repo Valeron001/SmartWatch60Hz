@@ -82,7 +82,7 @@ def main():
     parser.add_argument("--format", choices=["rgb565", "indexed8"], default="indexed8")
     parser.add_argument("--preview", default="build/anim/preview_quant.gif")
     parser.add_argument("--loop-ms", type=int, default=0)
-    parser.add_argument("--mode", choices=["sequence", "crossfade"],
+    parser.add_argument("--mode", choices=["sequence", "crossfade", "pingpong"],
                         default="sequence")
     parser.add_argument("--no-dither", action="store_true")
     args = parser.parse_args()
@@ -151,7 +151,8 @@ def main():
     )
     if args.loop_ms > 0:
         struct.pack_into("<I", header, 24, args.loop_ms)
-    struct.pack_into("<I", header, 28, 1 if args.mode == "crossfade" else 0)
+    mode_value = {"sequence": 0, "crossfade": 1, "pingpong": 2}[args.mode]
+    struct.pack_into("<I", header, 28, mode_value)
     with open(args.out, "wb") as f:
         f.write(header)
         f.write(payload)

@@ -5308,6 +5308,11 @@ static void ui_faces_scan_locked(void)
                             sizeof(ui_faces_paths[count]), path);
             ui_faces_make_name(name, ui_faces_names[count],
                                sizeof(ui_faces_names[count]));
+            if (ui_faces_ci_cmp(ui_faces_names[count], "mermaid1") == 0 ||
+                ui_faces_ci_cmp(ui_faces_names[count], "mermaid") == 0) {
+                ui_faces_strcpy(ui_faces_names[count],
+                                sizeof(ui_faces_names[count]), "Русалка");
+            }
             count++;
         }
         closedir(dir);
@@ -5580,6 +5585,20 @@ static void ui_bh_unmount_sd(void)
     ui_faces_lock_give();
 }
 
+static uint32_t ui_bh_sequence_frame(uint32_t seq)
+{
+    const uint32_t n = ui_bh_frame_count;
+    if (n <= 1) {
+        return 0;
+    }
+    if (ui_bh_mode != 2) {
+        return seq % n;
+    }
+    const uint32_t span = 2u * (n - 1u);
+    const uint32_t pos = seq % span;
+    return pos < n ? pos : span - pos;
+}
+
 static void ui_bh_task(void *arg)
 {
     (void)arg;
@@ -5631,11 +5650,13 @@ static void ui_bh_task(void *arg)
         ui_bh_frame_count = hdr.frames;
         ui_bh_frame_bytes = hdr.frame_bytes;
         ui_bh_format = (uint8_t)hdr.format;
-        ui_bh_mode = (uint8_t)(hdr.reserved[1] ? 1 : 0);
+        ui_bh_mode = (uint8_t)(hdr.reserved[1] & 0xFFu);
         ui_bh_loop_ms = hdr.reserved[0] ? hdr.reserved[0] : 5000u;
-        if (ui_bh_mode != 0) {
+        if (ui_bh_mode != 0 && ui_bh_mode != 2) {
             ESP_LOGW(UNI_UI_TAG, "sd: asset mode %u played as sequence",
                      (unsigned)ui_bh_mode);
+        } else if (ui_bh_mode == 2) {
+            ESP_LOGI(UNI_UI_TAG, "sd: ping-pong mode");
         }
 
         uint64_t total_us;
@@ -5671,7 +5692,7 @@ static void ui_bh_task(void *arg)
                 ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
                 continue;
             }
-            const uint32_t idx = next_seq % ui_bh_frame_count;
+            const uint32_t idx = ui_bh_sequence_frame(next_seq);
             const off_t off = (off_t)UI_BH_HEADER_SIZE +
                               (off_t)idx * (off_t)ui_bh_frame_bytes;
             if (off != cur_pos) {
