@@ -6,15 +6,17 @@
 
 > **Актуальная реализация (2026-12-15).** Видео-фон (кот в шляпе) рисуется на
 > классическом циферблате вместо Galaxy; Galaxy сохранён и используется как
-> fallback. Ассет хранится на **SD-карте** (FAT32, `/sdcard/blackhole.bin`),
-> `partitions.csv` не меняется; при отсутствии карты/файла/ошибке чтения
+> fallback. Ассеты хранятся на **SD-карте** (FAT32): `/sdcard/faces/*.bin` и
+> legacy `/sdcard/blackhole.bin`, выбор — в `SET` → «ДИСПЛЕЙ И ЗВУК»;
+> `partitions.csv` не меняется; при отсутствии карты/файлов/ошибке чтения
 > рисуется Galaxy. Разделы ниже про app-tail/data-раздел — исторические.
 
 ## 0. Актуальная реализация
 
 - Ассет: **205×251**, indexed8, **94 кадра, ~11.75 fps, 8.0 с**, на экран
   выводится с ровным 2× nearest upscale до **410×502** (full-screen), позиция
-  `(0, 0)`. Файл `blackhole.bin` 4 889 088 Б (4.66 МиБ) в корне FAT32-карты.
+  `(0, 0)`. Файл `blackhole.bin` 4 889 088 Б (4.66 МиБ) сейчас лежит в корне
+  FAT32-карты (legacy-совместимость); новые ассеты кладутся в `/sdcard/faces/`.
 - Источник: `images/catHat.mp4` (1280×720, 24 fps, 192 кадра, 8.0 с).
   Схема `--direct --composite --crop-aspect 4:3`: из видео берутся 94 кадра
   напрямую; исходник кропается по центру до 960×720 (кот целиком, без
@@ -39,8 +41,28 @@
   - монтаж FATFS в `/sdcard`, `format_if_mount_failed=false`; формат только
     **FAT32** (exFAT в IDF 5.4.4 не включён). В `sdkconfig.defaults`:
     `CONFIG_FATFS_LFN_HEAP=y`, `CONFIG_FATFS_MAX_LFN=255`,
+    `CONFIG_FATFS_API_ENCODING_UTF_8=y` (кириллица в именах файлов),
     `CONFIG_FATFS_ALLOC_PREFER_EXTRAM` выключен — буферы FATFS во внутренней
     RAM, чтобы SDMMC DMA работал напрямую.
+- Несколько ассетов: `/sdcard/faces/*.bin` (до 24) + `/sdcard/blackhole.bin`;
+  каждый файл проверяется по заголовку, список сортируется по имени; имя в
+  dropdown = имя файла без `.bin` (до 28 байт UTF-8, обрезается с `...`).
+  Активный путь хранится в NVS `uni_ui/face_path`; если выбранный файл пропал —
+  берётся первый валидный ассет, если список пуст / SD нет — Galaxy.
+- Переключение: `uni_faces_select()` (API `uni_faces_refresh/count/get_name/
+  active/select` в `include/uni_ui.h`) сохраняет путь, инкрементит
+  `ui_bh_reload_gen` и будит `ui_bh_task`. Задача закрывает текущий файл,
+  переаллоцирует кольцо под новый `frame_bytes`, открывает новый ассет без
+  размонтирования SD и стартует с `start_seq` от общего времени анимации
+  (`ui_bh_time_mux`) под новые `frames`/`loop_ms`. Пока открыт `SET`, watch-фон
+  скрыт, поэтому новый ассет успевает набрать кольцо до возврата.
+- `SET` → страница 3 «ДИСПЛЕЙ И ЗВУК»: кнопка «ПРОВЕРИТЬ ЗВУК» удалена; под
+  слайдерами добавлены подпись «ОБОИ» (`y = 376`) и `uni_scene::Dropdown`
+  (field `{18, 412, 374, 56}`, список `{18, 72, 374, 296}`, строки 44 px,
+  раскрывается вверх поверх слайдеров; при пустом списке поле показывает
+  «НЕТ ФАЙЛОВ» и не нажимается). При входе в `SET` вызывается
+  `uni_faces_refresh()`; при изменении списка `display_scene` пересоздаётся
+  (`destroy_psram_scene`), Back и свайп страницы закрывают список.
 - Потоковое чтение (`ui_bh_task`, core 0, prio 5, stack 8192): заголовок
   читается и валидируется динамически (размеры, формат 0/2, `frames` до 4096,
   размер файла); кадры читаются в кольцо из PSRAM — до 8 слотов по
@@ -73,14 +95,16 @@
   на ~11.75 fps, UI 60 fps, `missed 0`, `full 24/2 с`, `max_us ~21.9 мс`,
   `draw ~4.1 мс`. В AOD `watch_anim` выключен, кадр замирает.
 - Проверено на устройстве: `sd: mounted SD16G via sdmmc 1-bit, 29818 MB`;
+  `faces: 1 assets, active 0 (/sdcard/blackhole.bin)`;
   `sd: asset /sdcard/blackhole.bin 205x251, 94 frames, 51968 bytes/frame,
   fmt 2, loop 8000 ms, slots 8, start 0`;
   `sd: read 58 frames, avg 52323 us, max 53529 us` (40 МГц HS; на 20 МГц
   ~61 мс); UI `60.0 fps`, `max ~21.9 мс`, `missed 0`, `full 24/2 с`.
 - Сборка/прошивка: `idf.py build` → `idf.py -p COM14 flash`; либо
   `tools/flash_anim.ps1` (без append). Для чистой платы/новой карты скопировать
-  `build/anim/blackhole.bin` (или `build/sd/blackhole.bin`) в корень
-  FAT32-карты как `blackhole.bin`. Повторная генерация:
+  `build/anim/blackhole.bin` (или `build/sd/blackhole.bin`) в `/sdcard/faces/`
+  под любым именем `*.bin` (или в корень как `blackhole.bin` — legacy).
+  Дополнительные ассеты — туда же в `/sdcard/faces/`. Повторная генерация:
   `python tools/video_keyframes.py --video images/catHat.mp4
   --direct --composite --crop-aspect 4:3 --out-frames 94 --loop-ms 8000
   --width 205 --height 251 --blur-sigma 2 --bg-dark 0.45 --out build/anim/png ...` →

@@ -1,6 +1,5 @@
 #include "uni_app.h"
 #include "uni_settings.h"
-#include "uni_audio.h"
 #include "uni_imu.h"
 #include "uni_wifi.h"
 #include "settings_timezones.h"
@@ -39,6 +38,13 @@ enum {
 #define DISPLAY_VOL_LABEL_Y 204
 #define DISPLAY_VOL_SLIDER_Y 240
 #define DISPLAY_SLIDER_H 44
+#define DISPLAY_ASSET_LABEL_Y 376
+#define DISPLAY_ASSET_FIELD_Y 412
+#define DISPLAY_ASSET_FIELD_H 56
+#define DISPLAY_ASSET_LIST_Y 72
+#define DISPLAY_ASSET_LIST_H 296
+#define SETTINGS_FACES_MAX 24
+#define SETTINGS_FACE_NAME_LEN 40
 
 #define POWER_TITLE_Y 18
 #define POWER_ROW_X 18
@@ -59,7 +65,6 @@ static const uint16_t SETTINGS_BOX_YELLOW = ui_color_be(205, 165, 45);
 static const uint16_t SETTINGS_BUTTON_RED = ui_color_be(170, 30, 35);
 static const uint16_t SETTINGS_TZ_GREEN = ui_color_be(76, 175, 80);
 static const uint16_t SETTINGS_TZ_YELLOW = ui_color_be(198, 161, 2);
-static const uint16_t SETTINGS_BUTTON_PRESSED = ui_color_be(52, 130, 55);
 
 typedef struct {
     int hour;
@@ -124,7 +129,12 @@ static uni_scene::Node display_bright_slider;
 static uni_scene::Node display_vol_label;
 static uni_scene::Node display_vol_value;
 static uni_scene::Node display_vol_slider;
-static uni_scene::Node display_tone_button;
+static uni_scene::Node display_asset_label;
+static uni_scene::Dropdown face_dropdown;
+static const char *face_items[SETTINGS_FACES_MAX];
+static char face_labels[SETTINGS_FACES_MAX][SETTINGS_FACE_NAME_LEN];
+static int face_item_count;
+static bool face_list_initialized;
 static bool display_scene_built;
 
 static uni_scene::Scene *power_scene;
@@ -292,6 +302,57 @@ static void tz_scene_build(void)
     tz_scene_built = true;
 }
 
+static bool face_list_sync(void)
+{
+    static char names[SETTINGS_FACES_MAX][SETTINGS_FACE_NAME_LEN];
+    int count = uni_faces_count();
+    if (count < 0) {
+        count = 0;
+    }
+    if (count > SETTINGS_FACES_MAX) {
+        count = SETTINGS_FACES_MAX;
+    }
+    bool changed = !face_list_initialized || count != face_item_count;
+    for (int i = 0; i < count; i++) {
+        names[i][0] = '\0';
+        uni_faces_get_name(i, names[i], SETTINGS_FACE_NAME_LEN);
+        if (!changed && strcmp(names[i], face_labels[i]) != 0) {
+            changed = true;
+        }
+    }
+    if (changed) {
+        for (int i = 0; i < count; i++) {
+            memcpy(face_labels[i], names[i], sizeof(face_labels[i]));
+            face_labels[i][SETTINGS_FACE_NAME_LEN - 1] = '\0';
+            face_items[i] = face_labels[i];
+        }
+        for (int i = count; i < SETTINGS_FACES_MAX; i++) {
+            face_labels[i][0] = '\0';
+            face_items[i] = face_labels[i];
+        }
+        face_item_count = count;
+    }
+    face_list_initialized = true;
+    return changed;
+}
+
+static void face_dropdown_changed(void *user, int index)
+{
+    (void)user;
+    if (uni_faces_select(index)) {
+        uni_app_request_redraw();
+    }
+}
+
+static void display_scene_reset(void)
+{
+    if (display_scene) {
+        uni_scene::destroy_psram_scene(display_scene);
+        display_scene = nullptr;
+    }
+    face_dropdown = uni_scene::Dropdown();
+    display_scene_built = false;
+}
 
 static void display_scene_sync_values(void)
 {
@@ -319,29 +380,6 @@ static bool display_brightness_changed(void *user, uni_scene::Node node, int val
     display_scene->set_text(display_bright_value, text);
     uni_app_request_redraw();
     return true;
-}
-
-static bool display_tone_event(void *user, uni_scene::Node node,
-                               uni_scene::EventCode code, int value,
-                               int x, int y)
-{
-    (void)user;
-    (void)value;
-    (void)x;
-    (void)y;
-    if (code == uni_scene::EventCode::Pressed) {
-        display_scene->set_color(node, SETTINGS_BUTTON_PRESSED);
-        uni_app_request_redraw();
-        uni_audio_play_tone(1000, 2000);
-        return true;
-    }
-    if (code == uni_scene::EventCode::Released ||
-        code == uni_scene::EventCode::Clicked) {
-        display_scene->set_color(node, SETTINGS_TZ_GREEN);
-        uni_app_request_redraw();
-        return true;
-    }
-    return false;
 }
 
 static bool display_volume_changed(void *user, uni_scene::Node node, int value)
@@ -426,15 +464,41 @@ static void display_scene_build(void)
     display_scene->set_on_value(display_vol_slider, display_volume_changed,
                                nullptr);
 
-    display_tone_button = display_scene->create(root, uni_scene::Kind::Button);
-    display_scene->set_rect(display_tone_button, {16, 292, 378, 68});
-    display_scene->set_radius(display_tone_button, 14);
-    display_scene->set_color(display_tone_button, SETTINGS_TZ_GREEN);
-    display_scene->set_text_color(display_tone_button, UI_COLOR_FG);
-    display_scene->set_text(display_tone_button, "ПРОВЕРИТЬ ЗВУК");
-    display_scene->set_font(display_tone_button, &uni_font_cyr24);
-    display_scene->set_on_event(display_tone_button, display_tone_event,
-                                nullptr);
+    display_asset_label = display_scene->create(root, uni_scene::Kind::Label);
+    display_scene->set_rect(display_asset_label,
+                           {DISPLAY_LABEL_X, DISPLAY_ASSET_LABEL_Y,
+                            DISPLAY_LABEL_W, 32});
+    display_scene->set_text(display_asset_label, "ОБОИ");
+    display_scene->set_font(display_asset_label, &uni_font_cyr24);
+    display_scene->set_text_color(display_asset_label, UI_COLOR_FG);
+
+    if (!face_list_initialized) {
+        (void)face_list_sync();
+    }
+    int active = uni_faces_active();
+    if (active < 0 || active >= face_item_count) {
+        active = 0;
+    }
+    if (!face_dropdown.create(*display_scene, root,
+                              {18, DISPLAY_ASSET_FIELD_Y, 374,
+                               DISPLAY_ASSET_FIELD_H},
+                              {18, DISPLAY_ASSET_LIST_Y, 374,
+                               DISPLAY_ASSET_LIST_H},
+                              face_items, face_item_count, active, 44)) {
+        display_scene->set_text(display_asset_label, "ОБОИ: ОШИБКА");
+    } else {
+        face_dropdown.set_row_colors(UI_COLOR_BAR, SETTINGS_TZ_YELLOW);
+        face_dropdown.set_field_colors(ui_color_be(30, 30, 30),
+                                       SETTINGS_TZ_YELLOW, UI_COLOR_FG);
+        face_dropdown.set_on_change(face_dropdown_changed, nullptr);
+        face_dropdown.close();
+        if (face_item_count <= 0) {
+            display_scene->set_text(face_dropdown.field_node(), "НЕТ ФАЙЛОВ");
+            display_scene->set_text_color(face_dropdown.field_node(),
+                                          UI_COLOR_DIM);
+            display_scene->set_hit_enabled(face_dropdown.field_node(), false);
+        }
+    }
 
     display_scene_built = true;
     display_scene_sync_values();
@@ -1009,8 +1073,21 @@ void ui_settings_app_enter(ui_app_ctx_t *ctx)
     }
     wheel_focus = WHEEL_FOCUS_HOUR;
     wheel_focus_apply();
+    (void)uni_faces_refresh();
+    const bool faces_changed = face_list_sync();
+    if (faces_changed && display_scene_built) {
+        display_scene_reset();
+    }
     display_scene_build();
     display_scene_sync_values();
+    if (face_item_count > 0) {
+        int active = uni_faces_active();
+        if (active < 0 || active >= face_item_count) {
+            active = 0;
+        }
+        face_dropdown.set_selected(active);
+    }
+    face_dropdown.close();
     power_scene_build();
     power_scene_update();
     calib_scene_build();
@@ -1143,6 +1220,10 @@ bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
             tz_scene->hit_test(x, y) == tz_dropdown.field_node()) {
             return false;
         }
+        if (display_scene && face_dropdown.is_open()) {
+            face_dropdown.close();
+            uni_app_request_redraw();
+        }
     }
     handled = pager.dispatch_touch(
         phase == UI_TOUCH_DOWN ? uni_scene::TouchPhase::Down
@@ -1169,13 +1250,19 @@ bool ui_settings_app_back(ui_app_ctx_t *ctx)
         uni_app_request_redraw();
         return true;
     }
+    if (display_scene_built && face_dropdown.is_open()) {
+        face_dropdown.close();
+        uni_app_request_redraw();
+        return true;
+    }
     return false;
 }
 
 bool ui_settings_app_back_priority(ui_app_ctx_t *ctx)
 {
     (void)ctx;
-    return tz_scene_built && tz_dropdown.is_open();
+    return (tz_scene_built && tz_dropdown.is_open()) ||
+           (display_scene_built && face_dropdown.is_open());
 }
 
 bool ui_settings_app_swipe(ui_app_ctx_t *ctx, uint16_t id, int dx, int dy)

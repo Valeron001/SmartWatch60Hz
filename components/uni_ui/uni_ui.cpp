@@ -60,6 +60,8 @@ extern "C" const uint8_t settings_icon_bin_start[] asm("_binary_settings_icon_bi
 #include "driver/spi_master.h"
 #include "sdkconfig.h"
 
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -89,9 +91,13 @@ static const char *UNI_UI_TAG = "UNI_UI";
 #define UI_BH_MAGIC 0x41484255u
 #define UI_BH_PALETTE_BYTES 512u
 #define UI_BH_SD_PATH "/sdcard/blackhole.bin"
+#define UI_BH_FACES_DIR "/sdcard/faces"
 #define UI_BH_MOUNT_POINT "/sdcard"
 #define UI_BH_SLOTS_MAX 8
 #define UI_BH_SLOTS_MIN 2
+#define UI_FACES_MAX 24
+#define UI_FACE_NAME_MAX 36
+#define UI_FACE_PATH_MAX 288
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -127,6 +133,14 @@ static uint64_t ui_bh_total_us;
 static uint32_t ui_bh_last_anim_us;
 static bool ui_bh_time_init;
 static uint8_t ui_bh_hdr_buf[UI_BH_HEADER_SIZE];
+static portMUX_TYPE ui_bh_time_mux = portMUX_INITIALIZER_UNLOCKED;
+static char ui_bh_active_path[UI_FACE_PATH_MAX] = UI_BH_SD_PATH;
+static uint32_t ui_bh_reload_gen;
+static char ui_faces_paths[UI_FACES_MAX][UI_FACE_PATH_MAX];
+static char ui_faces_names[UI_FACES_MAX][UI_FACE_NAME_MAX];
+static int ui_faces_count;
+static int ui_faces_active = -1;
+static SemaphoreHandle_t ui_faces_lock;
 
 /* Inactivity policy */
 static constexpr uint32_t UI_WATCH_DIM_MS = 10 * 1000;
@@ -5169,16 +5183,12 @@ static bool ui_bh_migrate_from_flash(void)
     return true;
 }
 
-static int ui_bh_open_asset(ui_bh_header_t *hdr, uint64_t *out_size)
+static int ui_bh_open_asset(const char *path, ui_bh_header_t *hdr,
+                             uint64_t *out_size)
 {
-    int fd = open(UI_BH_SD_PATH, O_RDONLY);
-    if (fd < 0 && errno == ENOENT) {
-        if (ui_bh_migrate_from_flash()) {
-            fd = open(UI_BH_SD_PATH, O_RDONLY);
-        }
-    }
+    int fd = open(path, O_RDONLY);
     if (fd < 0) {
-        ESP_LOGW(UNI_UI_TAG, "sd: open %s failed (%d)", UI_BH_SD_PATH, errno);
+        ESP_LOGW(UNI_UI_TAG, "sd: open %s failed (%d)", path, errno);
         return -1;
     }
     const off_t end = lseek(fd, 0, SEEK_END);
@@ -5194,9 +5204,9 @@ static int ui_bh_open_asset(ui_bh_header_t *hdr, uint64_t *out_size)
     memcpy(hdr, ui_bh_hdr_buf, sizeof(*hdr));
     if (!ui_bh_header_valid(hdr, (uint64_t)end)) {
         ESP_LOGW(UNI_UI_TAG,
-                 "sd: bad asset magic=%08lx v=%u f=%u %ux%u frames=%u "
+                 "sd: bad asset %s magic=%08lx v=%u f=%u %ux%u frames=%u "
                  "frame_bytes=%lu size=%llu",
-                 (unsigned long)hdr->magic, hdr->version, hdr->format,
+                 path, (unsigned long)hdr->magic, hdr->version, hdr->format,
                  hdr->width, hdr->height, hdr->frames,
                  (unsigned long)hdr->frame_bytes, (unsigned long long)end);
         close(fd);
@@ -5206,7 +5216,309 @@ static int ui_bh_open_asset(ui_bh_header_t *hdr, uint64_t *out_size)
     return fd;
 }
 
-static bool ui_bh_mount_sd(void)
+static void ui_faces_lock_take(void)
+{
+    if (ui_faces_lock) {
+        xSemaphoreTake(ui_faces_lock, portMAX_DELAY);
+    }
+}
+
+static void ui_faces_lock_give(void)
+{
+    if (ui_faces_lock) {
+        xSemaphoreGive(ui_faces_lock);
+    }
+}
+
+static bool ui_faces_has_bin_ext(const char *name)
+{
+    const size_t len = strlen(name);
+    if (len <= 4) {
+        return false;
+    }
+    const char *e = name + len - 4;
+    return e[0] == '.' && tolower((unsigned char)e[1]) == 'b' &&
+           tolower((unsigned char)e[2]) == 'i' &&
+           tolower((unsigned char)e[3]) == 'n';
+}
+
+static int ui_faces_ci_cmp(const char *a, const char *b)
+{
+    while (*a && *b) {
+        const int ca = tolower((unsigned char)*a++);
+        const int cb = tolower((unsigned char)*b++);
+        if (ca != cb) {
+            return ca - cb;
+        }
+    }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+static void ui_faces_strcpy(char *dst, size_t cap, const char *src)
+{
+    if (!dst || cap == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static void ui_faces_make_name(const char *file, char *out, size_t out_size)
+{
+    if (!out || out_size == 0) {
+        return;
+    }
+    out[0] = '\0';
+    const size_t len = strlen(file);
+    const size_t stem = ui_faces_has_bin_ext(file) ? len - 4 : len;
+    if (stem == 0) {
+        return;
+    }
+    const size_t max_full = 28;
+    if (stem > max_full && out_size > 8) {
+        size_t cut = max_full - 3;
+        if (cut >= out_size - 3) {
+            cut = out_size - 4;
+        }
+        while (cut > 1 && (((unsigned char)file[cut] & 0xC0) == 0x80)) {
+            cut--;
+        }
+        if (cut >= out_size - 3) {
+            cut = out_size - 4;
+        }
+        memcpy(out, file, cut);
+        out[cut] = '\0';
+        strncat(out, "...", out_size - strlen(out) - 1);
+    } else {
+        size_t n = stem;
+        if (n >= out_size) {
+            n = out_size - 1;
+        }
+        memcpy(out, file, n);
+        out[n] = '\0';
+    }
+}
+
+static bool ui_faces_validate_file(const char *path)
+{
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    const off_t end = lseek(fd, 0, SEEK_END);
+    ui_bh_header_t hdr;
+    bool ok = false;
+    if (end > 0 && lseek(fd, 0, SEEK_SET) >= 0 &&
+        ui_bh_read_full(fd, &hdr, sizeof(hdr))) {
+        ok = ui_bh_header_valid(&hdr, (uint64_t)end);
+    }
+    close(fd);
+    return ok;
+}
+
+static void ui_faces_fix_active_locked(void)
+{
+    int found = -1;
+    for (int i = 0; i < ui_faces_count; i++) {
+        if (ui_faces_ci_cmp(ui_bh_active_path, ui_faces_paths[i]) == 0) {
+            found = i;
+            break;
+        }
+    }
+    if (found < 0 && ui_faces_count > 0) {
+        found = 0;
+        ESP_LOGW(UNI_UI_TAG, "faces: selected asset missing, using %s",
+                 ui_faces_paths[0]);
+    }
+    ui_faces_active = found;
+    if (found >= 0) {
+        ui_faces_strcpy(ui_bh_active_path, sizeof(ui_bh_active_path),
+                        ui_faces_paths[found]);
+    }
+}
+
+static void ui_faces_scan_locked(void)
+{
+    int count = 0;
+    DIR *dir = opendir(UI_BH_FACES_DIR);
+    if (dir) {
+        struct dirent *de;
+        while (count < UI_FACES_MAX && (de = readdir(dir)) != nullptr) {
+            const char *name = de->d_name;
+            if (!name || name[0] == '.' || !ui_faces_has_bin_ext(name)) {
+                continue;
+            }
+            if (de->d_type == DT_DIR) {
+                continue;
+            }
+            char path[UI_FACE_PATH_MAX];
+            const int n =
+                snprintf(path, sizeof(path), "%s/%s", UI_BH_FACES_DIR, name);
+            if (n <= 0 || n >= (int)sizeof(path)) {
+                continue;
+            }
+            if (!ui_faces_validate_file(path)) {
+                continue;
+            }
+            ui_faces_strcpy(ui_faces_paths[count],
+                            sizeof(ui_faces_paths[count]), path);
+            ui_faces_make_name(name, ui_faces_names[count],
+                               sizeof(ui_faces_names[count]));
+            count++;
+        }
+        closedir(dir);
+    }
+    if (count < UI_FACES_MAX && ui_faces_validate_file(UI_BH_SD_PATH)) {
+        ui_faces_strcpy(ui_faces_paths[count],
+                        sizeof(ui_faces_paths[count]), UI_BH_SD_PATH);
+        ui_faces_make_name("blackhole.bin", ui_faces_names[count],
+                           sizeof(ui_faces_names[count]));
+        count++;
+    }
+    for (int i = 1; i < count; i++) {
+        char key_path[UI_FACE_PATH_MAX];
+        char key_name[UI_FACE_NAME_MAX];
+        ui_faces_strcpy(key_path, sizeof(key_path), ui_faces_paths[i]);
+        ui_faces_strcpy(key_name, sizeof(key_name), ui_faces_names[i]);
+        int j = i - 1;
+        while (j >= 0) {
+            int cmp = ui_faces_ci_cmp(ui_faces_names[j], key_name);
+            if (cmp == 0) {
+                cmp = ui_faces_ci_cmp(ui_faces_paths[j], key_path);
+            }
+            if (cmp <= 0) {
+                break;
+            }
+            ui_faces_strcpy(ui_faces_paths[j + 1],
+                            sizeof(ui_faces_paths[j + 1]),
+                            ui_faces_paths[j]);
+            ui_faces_strcpy(ui_faces_names[j + 1],
+                            sizeof(ui_faces_names[j + 1]),
+                            ui_faces_names[j]);
+            j--;
+        }
+        ui_faces_strcpy(ui_faces_paths[j + 1],
+                        sizeof(ui_faces_paths[j + 1]), key_path);
+        ui_faces_strcpy(ui_faces_names[j + 1],
+                        sizeof(ui_faces_names[j + 1]), key_name);
+    }
+    ui_faces_count = count;
+    ui_faces_fix_active_locked();
+    ESP_LOGI(UNI_UI_TAG, "faces: %d assets, active %d (%s)", ui_faces_count,
+             ui_faces_active, ui_bh_active_path);
+}
+
+static void ui_bh_nvs_load_face_path(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("uni_ui", NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    char buf[UI_FACE_PATH_MAX];
+    size_t len = sizeof(buf);
+    if (nvs_get_str(h, "face_path", buf, &len) == ESP_OK && buf[0]) {
+        ui_faces_strcpy(ui_bh_active_path, sizeof(ui_bh_active_path), buf);
+    }
+    nvs_close(h);
+}
+
+static void ui_bh_nvs_save_face_path(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("uni_ui", NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    nvs_set_str(h, "face_path", ui_bh_active_path);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+int uni_faces_refresh(void)
+{
+    ui_faces_lock_take();
+    ui_faces_scan_locked();
+    const int count = ui_faces_count;
+    ui_faces_lock_give();
+    return count;
+}
+
+int uni_faces_count(void)
+{
+    ui_faces_lock_take();
+    const int count = ui_faces_count;
+    ui_faces_lock_give();
+    return count;
+}
+
+bool uni_faces_get_name(int index, char *name, int name_len)
+{
+    if (!name || name_len <= 0) {
+        return false;
+    }
+    name[0] = '\0';
+    ui_faces_lock_take();
+    const bool ok = index >= 0 && index < ui_faces_count;
+    if (ok) {
+        ui_faces_strcpy(name, (size_t)name_len, ui_faces_names[index]);
+    }
+    ui_faces_lock_give();
+    return ok;
+}
+
+int uni_faces_active(void)
+{
+    ui_faces_lock_take();
+    const int active = ui_faces_active;
+    ui_faces_lock_give();
+    return active;
+}
+
+bool uni_faces_select(int index)
+{
+    ui_faces_lock_take();
+    if (index < 0 || index >= ui_faces_count || !ui_faces_paths[index][0]) {
+        ui_faces_lock_give();
+        return false;
+    }
+    const bool changed =
+        strcmp(ui_bh_active_path, ui_faces_paths[index]) != 0;
+    if (changed) {
+        ui_faces_strcpy(ui_bh_active_path, sizeof(ui_bh_active_path),
+                        ui_faces_paths[index]);
+        const uint32_t gen =
+            __atomic_load_n(&ui_bh_reload_gen, __ATOMIC_RELAXED) + 1u;
+        __atomic_store_n(&ui_bh_reload_gen, gen, __ATOMIC_RELEASE);
+        ui_bh_nvs_save_face_path();
+    }
+    ui_faces_active = index;
+    ui_faces_lock_give();
+    if (changed) {
+        ui_bh_notify();
+    }
+    return true;
+}
+
+static bool ui_faces_get_active_path(char *out, size_t out_size)
+{
+    ui_faces_lock_take();
+    const bool ok = ui_faces_count > 0 && ui_faces_active >= 0 &&
+                    ui_faces_active < ui_faces_count && out_size > 0;
+    if (ok) {
+        ui_faces_strcpy(out, out_size, ui_faces_paths[ui_faces_active]);
+    }
+    ui_faces_lock_give();
+    return ok;
+}
+
+static bool ui_bh_mount_sd_locked(void)
 {
     if (ui_bh_card) {
         return true;
@@ -5309,32 +5621,64 @@ static bool ui_bh_mount_sd(void)
     return false;
 }
 
+static bool ui_bh_mount_sd(void)
+{
+    ui_faces_lock_take();
+    const bool ok = ui_bh_mount_sd_locked();
+    ui_faces_lock_give();
+    return ok;
+}
+
 static void ui_bh_unmount_sd(void)
 {
-    if (!ui_bh_card) {
-        return;
+    ui_faces_lock_take();
+    if (ui_bh_card) {
+        const esp_err_t err =
+            esp_vfs_fat_sdcard_unmount(UI_BH_MOUNT_POINT, ui_bh_card);
+        if (err != ESP_OK) {
+            ESP_LOGW(UNI_UI_TAG, "sd: unmount failed: %s",
+                     esp_err_to_name(err));
+        }
+        ui_bh_card = NULL;
     }
-    const esp_err_t err =
-        esp_vfs_fat_sdcard_unmount(UI_BH_MOUNT_POINT, ui_bh_card);
-    if (err != ESP_OK) {
-        ESP_LOGW(UNI_UI_TAG, "sd: unmount failed: %s", esp_err_to_name(err));
-    }
-    ui_bh_card = NULL;
+    ui_faces_lock_give();
 }
 
 static void ui_bh_task(void *arg)
 {
     (void)arg;
+    ui_faces_lock_take();
+    ui_bh_nvs_load_face_path();
+    ui_faces_lock_give();
+
     for (;;) {
         if (!ui_bh_mount_sd()) {
             vTaskDelay(pdMS_TO_TICKS(3000));
             continue;
         }
+        if (access(UI_BH_SD_PATH, F_OK) != 0) {
+            (void)ui_bh_migrate_from_flash();
+        }
+        (void)uni_faces_refresh();
+
+        const uint32_t load_gen =
+            __atomic_load_n(&ui_bh_reload_gen, __ATOMIC_ACQUIRE);
+        char path[UI_FACE_PATH_MAX];
+        if (!ui_faces_get_active_path(path, sizeof(path))) {
+            ESP_LOGW(UNI_UI_TAG,
+                     "sd: no watch-face assets -> galaxy fallback");
+            ui_bh_atomic_store(&ui_bh_ready, 0);
+            ui_bh_unmount_sd();
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            continue;
+        }
         ui_bh_header_t hdr;
         uint64_t file_size = 0;
-        const int fd = ui_bh_open_asset(&hdr, &file_size);
+        const int fd = ui_bh_open_asset(path, &hdr, &file_size);
         if (fd < 0) {
-            ESP_LOGW(UNI_UI_TAG, "sd: no usable asset -> galaxy fallback");
+            ESP_LOGW(UNI_UI_TAG, "sd: cannot open %s -> galaxy fallback",
+                     path);
+            ui_bh_atomic_store(&ui_bh_ready, 0);
             ui_bh_unmount_sd();
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
@@ -5344,6 +5688,7 @@ static void ui_bh_task(void *arg)
                      "sd: cannot allocate frame buffers (%lu bytes/frame)",
                      (unsigned long)hdr.frame_bytes);
             close(fd);
+            ui_bh_atomic_store(&ui_bh_ready, 0);
             ui_bh_unmount_sd();
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
@@ -5360,7 +5705,14 @@ static void ui_bh_task(void *arg)
                      (unsigned)ui_bh_mode);
         }
 
-        uint32_t next_seq = ui_bh_atomic_load(&ui_bh_want_seq);
+        uint64_t total_us;
+        portENTER_CRITICAL(&ui_bh_time_mux);
+        total_us = ui_bh_total_us;
+        portEXIT_CRITICAL(&ui_bh_time_mux);
+        uint32_t next_seq = (uint32_t)(
+            (total_us * ui_bh_frame_count) /
+            ((uint64_t)ui_bh_loop_ms * 1000ull));
+        ui_bh_atomic_store(&ui_bh_want_seq, next_seq);
         ui_bh_atomic_store(&ui_bh_display_seq, next_seq);
         for (int i = 0; i < UI_BH_SLOTS_MAX; i++) {
             ui_bh_atomic_store(&ui_bh_slot_seq[i], 0xFFFFFFFFu);
@@ -5373,8 +5725,14 @@ static void ui_bh_task(void *arg)
         int64_t stats_t0 = esp_timer_get_time();
         bool first = true;
         bool failed = false;
+        bool switched = false;
 
         for (;;) {
+            if (__atomic_load_n(&ui_bh_reload_gen, __ATOMIC_ACQUIRE) !=
+                load_gen) {
+                switched = true;
+                break;
+            }
             const uint32_t disp = ui_bh_atomic_load(&ui_bh_display_seq);
             if ((int32_t)(next_seq - disp) >= ui_bh_slot_count) {
                 ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
@@ -5407,7 +5765,7 @@ static void ui_bh_task(void *arg)
                 ESP_LOGI(UNI_UI_TAG,
                          "sd: asset %s %ux%u, %u frames, %lu bytes/frame, "
                          "fmt %u, loop %lu ms, slots %d, start %lu",
-                         UI_BH_SD_PATH, ui_bh_src_w, ui_bh_src_h,
+                         path, ui_bh_src_w, ui_bh_src_h,
                          ui_bh_frame_count, (unsigned long)ui_bh_frame_bytes,
                          ui_bh_format, (unsigned long)ui_bh_loop_ms,
                          ui_bh_slot_count, (unsigned long)next_seq);
@@ -5433,21 +5791,27 @@ static void ui_bh_task(void *arg)
             next_seq++;
         }
 
-        if (failed) {
+        if (switched) {
+            ESP_LOGI(UNI_UI_TAG, "sd: switching asset");
+        } else if (failed) {
             ESP_LOGW(UNI_UI_TAG, "sd: read failed -> galaxy fallback");
         }
         ui_bh_atomic_store(&ui_bh_ready, 0);
         close(fd);
-        vTaskDelay(pdMS_TO_TICKS(200));
+        vTaskDelay(pdMS_TO_TICKS(150));
         ui_bh_free_slots();
-        ui_bh_unmount_sd();
-        vTaskDelay(pdMS_TO_TICKS(3000));
+        if (!switched) {
+            ui_bh_unmount_sd();
+            vTaskDelay(pdMS_TO_TICKS(3000));
+        }
     }
 }
 
 static const uint8_t *ui_bh_pick(uint32_t *out_seq)
 {
     const uint32_t us = ui_anim_us;
+    uint64_t total_us;
+    portENTER_CRITICAL(&ui_bh_time_mux);
     if (!ui_bh_time_init) {
         ui_bh_time_init = true;
         ui_bh_total_us = us;
@@ -5461,6 +5825,8 @@ static const uint8_t *ui_bh_pick(uint32_t *out_seq)
             ui_bh_total_us = us;
         }
     }
+    total_us = ui_bh_total_us;
+    portEXIT_CRITICAL(&ui_bh_time_mux);
 
     if (!ui_bh_atomic_load(&ui_bh_ready)) {
         ui_bh_display_valid = false;
@@ -5470,7 +5836,7 @@ static const uint8_t *ui_bh_pick(uint32_t *out_seq)
     const uint16_t frames = ui_bh_frame_count;
     const uint32_t loop_ms = ui_bh_loop_ms ? ui_bh_loop_ms : 5000u;
     const uint32_t want =
-        (uint32_t)((ui_bh_total_us * frames) / ((uint64_t)loop_ms * 1000ull));
+        (uint32_t)((total_us * frames) / ((uint64_t)loop_ms * 1000ull));
     ui_bh_atomic_store(&ui_bh_want_seq, want);
 
     const int n = ui_bh_slot_count;
@@ -6777,6 +7143,11 @@ bool uni_ui_begin(void)
     ui_half_done = xSemaphoreCreateBinary();
     if (!ui_half_go || !ui_half_done) {
         ESP_LOGE(UNI_UI_TAG, "half-band semaphores failed");
+        return false;
+    }
+    ui_faces_lock = xSemaphoreCreateMutex();
+    if (!ui_faces_lock) {
+        ESP_LOGE(UNI_UI_TAG, "face list mutex failed");
         return false;
     }
 

@@ -527,8 +527,9 @@ Wi-Fi OTA:
   Galaxy-код сохранён и используется как fallback. Переключатель:
   `UI_WATCH_BG` в `components/uni_ui/uni_ui.cpp` (`UI_WATCH_BG_BLACKHOLE` по
   умолчанию, `UI_WATCH_BG_GALAXY`).
-- **Ассет хранится на SD-карте** (FAT32): `/sdcard/blackhole.bin`. Заголовок
-  и формат прежние: **205×251**, indexed8, **94 кадра, ~11.75 fps, 8.0 с**,
+- **Ассеты хранятся на SD-карте** (FAT32): несколько файлов в
+  `/sdcard/faces/*.bin` (до 24) + совместимый `/sdcard/blackhole.bin`.
+  Заголовок и формат прежние: **205×251**, indexed8, **94 кадра, ~11.75 fps, 8.0 с**,
   `format 2` (индексы + палитра 256×RGB565 LE), заголовок 4 КБ, magic
   `0x41484255`, `frame_bytes = 51968`, `reserved[0]` = loop_ms (8000),
   `reserved[1]` = mode. На экран выводится с ровным 2× nearest upscale до
@@ -545,8 +546,23 @@ Wi-Fi OTA:
     `format_if_mount_failed=false`; поддерживается только FAT32 (exFAT в
     IDF 5.4.4 не включён). В `sdkconfig.defaults`:
     `CONFIG_FATFS_LFN_HEAP=y`, `CONFIG_FATFS_MAX_LFN=255`,
+    `CONFIG_FATFS_API_ENCODING_UTF_8=y` (кириллица в именах файлов),
     `CONFIG_FATFS_ALLOC_PREFER_EXTRAM` выключен (DMA-буферы FATFS во
     внутренней RAM).
+- Выбор ассета: при входе в `SET` и после mount `ui_bh_task` сканирует
+  `/sdcard/faces/*.bin` (проверка заголовка `ui_bh_header_valid`) и
+  `/sdcard/blackhole.bin`, сортирует по имени; имя в списке = имя файла без
+  `.bin` (до 28 байт UTF-8, длинное обрезается с `...`). Активный путь хранится
+  в NVS `uni_ui/face_path`; если он пропал — берётся первый валидный ассет;
+  если список пуст / SD нет — Galaxy fallback. API для UI:
+  `uni_faces_refresh/count/get_name/active/select` (`include/uni_ui.h`).
+- Переключение: `uni_faces_select()` обновляет путь, пишет NVS, инкрементит
+  `ui_bh_reload_gen` и будит задачу. `ui_bh_task` прерывает потоковое чтение,
+  закрывает файл, переаллоцирует кольцо под новый `frame_bytes` и открывает
+  новый ассет без размонтирования SD; стартовый `start_seq` считается от
+  общего времени анимации (`ui_bh_total_us` под `ui_bh_time_mux`) под новые
+  `frames`/`loop_ms`. Во время `SET` watch-фон скрыт, поэтому новый ассет
+  успевает наполнить кольцо до возврата.
 - Потоковое чтение (`ui_bh_task`, core 0, приоритет 5, стек 8192):
   заголовок читается из файла и валидируется динамически (размеры, формат,
   `frames` до 4096); кадры читаются в **кольцевой буфер из PSRAM** (до 8
@@ -570,7 +586,15 @@ Wi-Fi OTA:
   `python tools\convert_anim.py --in build\anim\png --format indexed8
   --out build\anim\blackhole.bin --loop-ms 8000 --mode sequence --no-dither`.
   Готовый файл — `build/anim/blackhole.bin` (копия `build/sd/blackhole.bin`);
-  положить в корень FAT32-карты как `BLACKHOLE.BIN`/`blackhole.bin`.
+  положить в `/sdcard/faces/` (любое имя `*.bin`) или в корень как
+  `blackhole.bin` (legacy). Дополнительные ассеты — также в `/sdcard/faces/`.
+- Настройки (`SET`, страница 3 «ДИСПЛЕЙ И ЗВУК»): кнопка «ПРОВЕРИТЬ ЗВУК»
+  удалена; добавлены подпись «ОБОИ» (`y = 376`) и `uni_scene::Dropdown`
+  (field `{18, 412, 374, 56}`, список `{18, 72, 374, 296}`, строки 44 px,
+  раскрывается вверх поверх слайдеров; пустой список → поле «НЕТ ФАЙЛОВ»,
+  hit выключен). При входе в SET вызывается `uni_faces_refresh()`; если список
+  изменился — `display_scene` пересоздаётся (`destroy_psram_scene` + сброс
+  `face_dropdown`). Back и свайп страницы закрывают список.
 - Сборка/прошивка: `idf.py build` → `idf.py -p COM14 flash`; либо
   `tools/flash_anim.ps1` (без append).
 - Координаты: видео `(0, 0, 410, 502)` на весь экран (резкая полоса 4:3
@@ -581,6 +605,7 @@ Wi-Fi OTA:
 - Redraw: кадры ~11.75 fps (94 кадра / 8 с), damage на весь экран `410×502`
   при смене кадра, UI 60 fps; в AOD кадр замирает.
 - Проверка на устройстве: лог `sd: mounted SD16G via sdmmc 1-bit, 29818 MB`,
+  `faces: 1 assets, active 0 (/sdcard/blackhole.bin)`,
   `sd: asset /sdcard/blackhole.bin 205x251, 94 frames, 51968 bytes/frame,
   fmt 2, loop 8000 ms, slots 8, start 0`;
   `sd: read 58 frames, avg 52323 us, max 53529 us` (40 МГц HS; на 20 МГц
