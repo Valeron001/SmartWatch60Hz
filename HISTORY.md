@@ -361,3 +361,31 @@ PONG прошёл путь от проверки вложенных скругл
 - Обновлены `docs/AGENT_DEV_PAGE_DEPLOY.md`, `docs/FIRMWARE_EDITOR_DEPLOY.md`,
   `AGENT.md`. Реализация компонента `uni_agent_log`, приложения CUST и
   серверных endpoints — следующий шаг.
+
+## 2026-12-19: PROXY VPN — реальное развёртывание 1.2.6–1.2.13 и уроки
+
+- В custom-прошивке (workspace) реализовано приложение PROXY VPN: плитка
+  `PROXY / VPN` с id `selector`, UI `app_proxy.cpp`, backend
+  `components/uni_prx`, собственный QR-энкодер `qr_code.cpp` (byte mode,
+  ECC M, v1–10), NVS `prx`, email `smartWatch8_<unixtime>`.
+- Опубликованы версии 1.2.6–1.2.13:
+  - 1.2.6 — первая версия; падала при открытии: переполнение стека UI-задачи
+    (6 КБ) из-за QR-матрицы/workspace энкодера на стеке;
+  - 1.2.7 — перенос матрицы/workspace/буферов worker в PSRAM; худший кадр
+    `ui_proxy_app_layout` 992 Б, `qr_encode` 336 Б; проверено ASAN на хосте;
+  - 1.2.8 — вывод этапа и кода транспортной ошибки (`ESP_ERR_*`, например
+    `ESP_ERR_HTTP_CONNECT (28674)`);
+  - 1.2.9 — исправлены локальные координаты Scene в истории и диалоге удаления;
+  - 1.2.10 — повторы при `status == 0` (add/subId/prx_1) и идемпотентный add;
+  - 1.2.11 — `WIFI_PS_NONE` на время сети, 4 попытки 1/2/3 с (удаление — 2);
+    причина «через раз» — `mbedtls_ssl_handshake -0x7280`
+    (`MBEDTLS_ERR_SSL_CONN_EOF`) и Wi-Fi modem sleep;
+  - 1.2.12 — кнопка `ПОКАЗАТЬ QR` в истории (ссылка из NVS, без панели,
+    возврат в историю);
+  - 1.2.13 — экраны `НАСТРОЙКИ`: ОС (WINDOWS/IPHONE/ANDROID) → приложение
+    (HAPP/KARING) → QR ссылки на скачивание (Karing releases/latest, Happ
+    latest asset, iOS App Store).
+- Лимит истории — 4 записи; удаление освобождает слот; яркость QR 40% и
+  восстанавливается; двойной тап по фону — назад.
+- Обновлены `docs/PROXY_APP.md` (раздел 0 — фактические отличия, проблемы и
+  обязательный smoke-тест), `docs/selector_proxy.md`, `AGENT.md`.
