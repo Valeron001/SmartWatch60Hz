@@ -41,6 +41,11 @@ typedef enum {
     UNI_WIFI_TIME_SYNC_ERROR,
 } uni_wifi_time_sync_stage_t;
 
+typedef enum {
+    UNI_WIFI_OTA_TRACK_FACTORY = 0,
+    UNI_WIFI_OTA_TRACK_CUSTOM = 1,
+} uni_wifi_ota_track_t;
+
 esp_err_t uni_wifi_init(void);
 
 bool uni_wifi_has_credentials(void);
@@ -58,7 +63,9 @@ esp_err_t uni_wifi_disconnect(void);
 esp_err_t uni_wifi_connect_ap(const char *ssid, const char *password);
 esp_err_t uni_wifi_scan_start(void);
 int uni_wifi_scan_copy(uni_wifi_ap_t *out, int max);
-esp_err_t uni_wifi_start_ota(void);
+esp_err_t uni_wifi_start_ota(uni_wifi_ota_track_t track);
+uni_wifi_ota_track_t uni_wifi_get_ota_track(void);
+uni_wifi_ota_track_t uni_wifi_get_current_track(void);
 esp_err_t uni_wifi_sync_time(uint32_t timeout_ms);
 uni_wifi_time_sync_stage_t uni_wifi_get_time_sync_stage(void);
 void uni_wifi_get_ota_progress(uni_wifi_ota_progress_t *out);

@@ -38,11 +38,19 @@ enum {
 #define DISPLAY_VOL_LABEL_Y 204
 #define DISPLAY_VOL_SLIDER_Y 240
 #define DISPLAY_SLIDER_H 44
-#define DISPLAY_ASSET_LABEL_Y 376
-#define DISPLAY_ASSET_FIELD_Y 412
-#define DISPLAY_ASSET_FIELD_H 56
-#define DISPLAY_ASSET_LIST_Y 72
-#define DISPLAY_ASSET_LIST_H 296
+#define PAGE2_TITLE_Y 20
+#define PAGE2_TZ_FIELD_Y 70
+#define PAGE2_TZ_FIELD_H 56
+#define PAGE2_TZ_LIST_Y (PAGE2_TZ_FIELD_Y + PAGE2_TZ_FIELD_H + 6)
+#define PAGE2_TZ_LIST_H 342
+/* Current date under the timezone dropdown, wallpaper section below it. */
+#define PAGE2_DATE_Y 132
+#define PAGE2_FACE_TITLE_Y 190
+#define PAGE2_FACE_FIELD_Y 244
+#define PAGE2_FACE_FIELD_H 56
+#define PAGE2_FACE_LIST_Y (PAGE2_FACE_FIELD_Y + PAGE2_FACE_FIELD_H + 6)
+#define PAGE2_FACE_LIST_H 192
+#define PAGE2_FACE_ROW_H 44
 #define SETTINGS_FACES_MAX 25
 #define SETTINGS_FACE_NAME_LEN 40
 
@@ -129,13 +137,19 @@ static uni_scene::Node display_bright_slider;
 static uni_scene::Node display_vol_label;
 static uni_scene::Node display_vol_value;
 static uni_scene::Node display_vol_slider;
-static uni_scene::Node display_asset_label;
+static bool display_scene_built;
+
+/* Page 2 wallpaper section: heading + faces dropdown (own scene because a
+ * timezone dropdown with 45 rows plus a 25-row faces list would exceed
+ * Scene::MAX_NODES = 64). */
+static uni_scene::Scene *faces_scene;
+static uni_scene::Node faces_title;
 static uni_scene::Dropdown face_dropdown;
 static const char *face_items[SETTINGS_FACES_MAX];
 static char face_labels[SETTINGS_FACES_MAX][SETTINGS_FACE_NAME_LEN];
 static int face_item_count;
 static bool face_list_initialized;
-static bool display_scene_built;
+static bool faces_scene_built;
 
 static uni_scene::Scene *power_scene;
 static uni_scene::Node power_title;
@@ -291,9 +305,10 @@ static void tz_scene_build(void)
     if (!tz_scene) {
         return;
     }
-    tz_dropdown.create(*tz_scene, tz_scene->root(), {18, 80, 374, 56},
-                       {18, 142, 374, 348}, SETTINGS_TZ_LABELS,
-                       SETTINGS_TZ_COUNT, tz_index, 44);
+    tz_dropdown.create(*tz_scene, tz_scene->root(),
+                       {18, PAGE2_TZ_FIELD_Y, 374, PAGE2_TZ_FIELD_H},
+                       {18, PAGE2_TZ_LIST_Y, 374, PAGE2_TZ_LIST_H},
+                       SETTINGS_TZ_LABELS, SETTINGS_TZ_COUNT, tz_index, 44);
     tz_dropdown.set_row_colors(UI_COLOR_BAR, SETTINGS_TZ_YELLOW);
     tz_dropdown.set_field_colors(ui_color_be(30, 30, 30), SETTINGS_TZ_YELLOW,
                                  UI_COLOR_FG);
@@ -344,14 +359,16 @@ static void face_dropdown_changed(void *user, int index)
     }
 }
 
-static void display_scene_reset(void)
+static void faces_scene_reset(void)
 {
-    if (display_scene) {
-        uni_scene::destroy_psram_scene(display_scene);
-        display_scene = nullptr;
+    if (faces_scene) {
+        uni_scene::destroy_psram_scene(faces_scene);
+        faces_scene = nullptr;
     }
     face_dropdown = uni_scene::Dropdown();
-    display_scene_built = false;
+    face_item_count = 0;
+    face_list_initialized = false;
+    faces_scene_built = false;
 }
 
 static void display_scene_sync_values(void)
@@ -464,13 +481,30 @@ static void display_scene_build(void)
     display_scene->set_on_value(display_vol_slider, display_volume_changed,
                                nullptr);
 
-    display_asset_label = display_scene->create(root, uni_scene::Kind::Label);
-    display_scene->set_rect(display_asset_label,
-                           {DISPLAY_LABEL_X, DISPLAY_ASSET_LABEL_Y,
-                            DISPLAY_LABEL_W, 32});
-    display_scene->set_text(display_asset_label, "ОБОИ");
-    display_scene->set_font(display_asset_label, &uni_font_cyr24);
-    display_scene->set_text_color(display_asset_label, UI_COLOR_FG);
+    display_scene_built = true;
+    display_scene_sync_values();
+}
+
+static void faces_scene_build(void)
+{
+    if (faces_scene_built) {
+        return;
+    }
+    if (!faces_scene) {
+        faces_scene = uni_scene::create_psram_scene();
+    }
+    if (!faces_scene) {
+        return;
+    }
+    const uni_scene::Node root = faces_scene->root();
+
+    faces_title = faces_scene->create(root, uni_scene::Kind::Label);
+    faces_scene->set_rect(faces_title,
+                          {20, PAGE2_FACE_TITLE_Y, 370, 44});
+    faces_scene->set_text(faces_title, "ВИДЕО ОБОИ");
+    faces_scene->set_font(faces_title, &uni_font_cyr36);
+    faces_scene->set_text_color(faces_title, SETTINGS_TZ_GREEN);
+    faces_scene->set_text_align(faces_title, uni_scene::TextAlign::Center);
 
     if (!face_list_initialized) {
         (void)face_list_sync();
@@ -479,13 +513,14 @@ static void display_scene_build(void)
     if (active < 0 || active >= face_item_count) {
         active = 0;
     }
-    if (!face_dropdown.create(*display_scene, root,
-                              {18, DISPLAY_ASSET_FIELD_Y, 374,
-                               DISPLAY_ASSET_FIELD_H},
-                              {18, DISPLAY_ASSET_LIST_Y, 374,
-                               DISPLAY_ASSET_LIST_H},
-                              face_items, face_item_count, active, 44)) {
-        display_scene->set_text(display_asset_label, "ОБОИ: ОШИБКА");
+    if (!face_dropdown.create(*faces_scene, root,
+                              {18, PAGE2_FACE_FIELD_Y, 374,
+                               PAGE2_FACE_FIELD_H},
+                              {18, PAGE2_FACE_LIST_Y, 374,
+                               PAGE2_FACE_LIST_H},
+                              face_items, face_item_count, active,
+                              PAGE2_FACE_ROW_H)) {
+        faces_scene->set_text(faces_title, "ВИДЕО ОБОИ: ОШИБКА");
     } else {
         face_dropdown.set_row_colors(UI_COLOR_BAR, SETTINGS_TZ_YELLOW);
         face_dropdown.set_field_colors(ui_color_be(30, 30, 30),
@@ -493,15 +528,14 @@ static void display_scene_build(void)
         face_dropdown.set_on_change(face_dropdown_changed, nullptr);
         face_dropdown.close();
         if (face_item_count <= 0) {
-            display_scene->set_text(face_dropdown.field_node(), "НЕТ ФАЙЛОВ");
-            display_scene->set_text_color(face_dropdown.field_node(),
-                                          UI_COLOR_DIM);
-            display_scene->set_hit_enabled(face_dropdown.field_node(), false);
+            faces_scene->set_text(face_dropdown.field_node(), "НЕТ ФАЙЛОВ");
+            faces_scene->set_text_color(face_dropdown.field_node(),
+                                        UI_COLOR_DIM);
+            faces_scene->set_hit_enabled(face_dropdown.field_node(), false);
         }
     }
 
-    display_scene_built = true;
-    display_scene_sync_values();
+    faces_scene_built = true;
 }
 
 
@@ -1075,11 +1109,10 @@ void ui_settings_app_enter(ui_app_ctx_t *ctx)
     wheel_focus_apply();
     (void)uni_faces_refresh();
     const bool faces_changed = face_list_sync();
-    if (faces_changed && display_scene_built) {
-        display_scene_reset();
+    if (faces_changed) {
+        faces_scene_reset();
     }
-    display_scene_build();
-    display_scene_sync_values();
+    faces_scene_build();
     if (face_item_count > 0) {
         int active = uni_faces_active();
         if (active < 0 || active >= face_item_count) {
@@ -1088,6 +1121,8 @@ void ui_settings_app_enter(ui_app_ctx_t *ctx)
         face_dropdown.set_selected(active);
     }
     face_dropdown.close();
+    display_scene_build();
+    display_scene_sync_values();
     power_scene_build();
     power_scene_update();
     calib_scene_build();
@@ -1116,6 +1151,9 @@ bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
         }
         if (tz_scene_built && tz_scene) {
             tz_scene->dispatch_touch(uni_scene::TouchPhase::Cancel, x, y, dx, dy);
+        }
+        if (faces_scene_built && faces_scene) {
+            faces_scene->dispatch_touch(uni_scene::TouchPhase::Cancel, x, y, dx, dy);
         }
         if (calib_scene_built && calib_scene) {
             calib_scene->dispatch_touch(uni_scene::TouchPhase::Cancel, x, y, dx, dy);
@@ -1157,6 +1195,22 @@ bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
             uni_app_request_redraw();
         }
         if (handled) {
+            return true;
+        }
+    }
+    if (faces_scene_built && faces_scene) {
+        bool faces_handled = false;
+        if (phase == UI_TOUCH_DOWN) {
+            faces_handled = faces_scene->dispatch_touch(uni_scene::TouchPhase::Down, x, y, dx, dy);
+        } else if (phase == UI_TOUCH_MOVE) {
+            faces_handled = faces_scene->dispatch_touch(uni_scene::TouchPhase::Move, x, y, dx, dy);
+        } else if (phase == UI_TOUCH_UP) {
+            faces_handled = faces_scene->dispatch_touch(uni_scene::TouchPhase::Up, x, y, dx, dy);
+        }
+        if (faces_scene->consume_redraw()) {
+            uni_app_request_redraw();
+        }
+        if (faces_handled) {
             return true;
         }
     }
@@ -1216,25 +1270,31 @@ bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
     }
 
     if (phase == UI_TOUCH_DOWN) {
-        if (tz_scene && tz_dropdown.field_node() &&
-            tz_scene->hit_test(x, y) == tz_dropdown.field_node()) {
-            return false;
-        }
-        if (display_scene) {
-            const uni_scene::Node hit = display_scene->hit_test(x, y);
-            if (face_dropdown.field_node() && hit == face_dropdown.field_node()) {
+        const int page_h = ctx->height;
+        const int scroll = (int)(pager.offset() + 0.5f);
+        const bool on_page2 = scroll > page_h / 2 &&
+                              scroll < page_h + page_h / 2;
+        if (on_page2) {
+            if (tz_scene && tz_dropdown.field_node() &&
+                tz_scene->hit_test(x, y) == tz_dropdown.field_node()) {
                 return false;
             }
+            if (faces_scene) {
+                const uni_scene::Node hit = faces_scene->hit_test(x, y);
+                if (face_dropdown.field_node() &&
+                    hit == face_dropdown.field_node()) {
+                    return false;
+                }
+            }
             if (face_dropdown.is_open()) {
-                const int scroll = (int)(pager.offset() + 0.5f);
-                const int list_y = ctx->height * 2 - scroll + DISPLAY_ASSET_LIST_Y;
+                const int list_y = page_h - scroll + PAGE2_FACE_LIST_Y;
                 if (x >= 18 && x < 18 + 374 && y >= list_y &&
-                    y < list_y + DISPLAY_ASSET_LIST_H) {
+                    y < list_y + PAGE2_FACE_LIST_H) {
                     return false;
                 }
             }
         }
-        if (display_scene && face_dropdown.is_open()) {
+        if (face_dropdown.is_open()) {
             face_dropdown.close();
             uni_app_request_redraw();
         }
@@ -1264,7 +1324,7 @@ bool ui_settings_app_back(ui_app_ctx_t *ctx)
         uni_app_request_redraw();
         return true;
     }
-    if (display_scene_built && face_dropdown.is_open()) {
+    if (faces_scene_built && face_dropdown.is_open()) {
         face_dropdown.close();
         uni_app_request_redraw();
         return true;
@@ -1276,7 +1336,7 @@ bool ui_settings_app_back_priority(ui_app_ctx_t *ctx)
 {
     (void)ctx;
     return (tz_scene_built && tz_dropdown.is_open()) ||
-           (display_scene_built && face_dropdown.is_open());
+           (faces_scene_built && face_dropdown.is_open());
 }
 
 bool ui_settings_app_swipe(ui_app_ctx_t *ctx, uint16_t id, int dx, int dy)
@@ -1306,6 +1366,9 @@ bool ui_settings_app_tap(ui_app_ctx_t *ctx, uint16_t id, int x, int y)
     (void)ctx;
     (void)id;
     if (tz_scene && tz_scene->dispatch_tap(x, y)) {
+        return true;
+    }
+    if (faces_scene && faces_scene->dispatch_tap(x, y)) {
         return true;
     }
     return display_scene && display_scene->dispatch_tap(x, y);
@@ -1385,6 +1448,17 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
         }
     }
 
+    faces_scene_build();
+    if (faces_scene && page2_visible) {
+        faces_scene->set_rect(faces_scene->root(), {0, page2_y, width, height});
+        if (!ctx->snapshot) {
+            faces_scene->update(ctx->now_us);
+            if (faces_scene->consume_redraw()) {
+                uni_app_request_redraw();
+            }
+        }
+    }
+
     display_scene_build();
     if (display_scene && page3_visible) {
         display_scene->set_rect(display_scene->root(), {0, page3_y, width, height});
@@ -1445,31 +1519,37 @@ void ui_settings_app_layout(ui_app_ctx_t *ctx)
         ui.font(&uni_font_cyr36, key_x, key_y + 48, UI_COLOR_BLUE, "-");
     }
 
-    /* Page 2: timezone, copied from Brookesia Settings. */
-    const int tz_title_y = page2_y + 20;
+    /* Page 2: timezone section, with the wallpaper dropdown under it. */
+    const int tz_title_y = page2_y + PAGE2_TITLE_Y;
     const char *tz_title = "Часовой пояс";
     const int tz_title_w = ui.font_width(&uni_font_cyr36, tz_title);
     ui.font(&uni_font_cyr36, (width - tz_title_w) / 2, tz_title_y,
             SETTINGS_TZ_GREEN, tz_title);
 
-    static char tz_current[64];
-    snprintf(tz_current, sizeof(tz_current), "Текущий: %s", tz_posix);
-    const int tz_current_w = ui.font_width(&uni_font_cyr24, tz_current);
-    ui.font(&uni_font_cyr24, (width - tz_current_w) / 2, page2_y + 142,
-            t->fg, tz_current);
-
+    static char page2_date[64];
     time_t now = time(NULL);
     struct tm ti = {};
     localtime_r(&now, &ti);
-    static char tz_time[64];
-    snprintf(tz_time, sizeof(tz_time), "%02d.%02d.%04d %02d:%02d",
-             ti.tm_mday, ti.tm_mon + 1, ti.tm_year + 1900, ti.tm_hour, ti.tm_min);
-    const int tz_time_w = ui.font_width(&uni_font_cyr36, tz_time);
-    ui.font(&uni_font_cyr36, (width - tz_time_w) / 2, page2_y + 170,
-            t->fg, tz_time);
+    snprintf(page2_date, sizeof(page2_date), "%02d.%02d.%04d %02d:%02d",
+             ti.tm_mday, ti.tm_mon + 1, ti.tm_year + 1900, ti.tm_hour,
+             ti.tm_min);
+    const int date_w = ui.font_width(&uni_font_cyr36, page2_date);
+    ui.font(&uni_font_cyr36, (width - date_w) / 2, page2_y + PAGE2_DATE_Y,
+            t->fg, page2_date);
 
-    if (tz_scene && page2_visible) {
-        tz_scene->emit(ui);
+    if (page2_visible) {
+        /* Keep the open timezone list above the wallpaper section; otherwise
+         * the wallpaper heading and dropdown draw over the timezone area. */
+        const bool tz_open = (tz_scene && tz_dropdown.is_open());
+        if (tz_open && faces_scene) {
+            faces_scene->emit(ui);
+        }
+        if (tz_scene) {
+            tz_scene->emit(ui);
+        }
+        if (!tz_open && faces_scene) {
+            faces_scene->emit(ui);
+        }
     }
     if (display_scene && page3_visible) {
         display_scene->emit(ui);

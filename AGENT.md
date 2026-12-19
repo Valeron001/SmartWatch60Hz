@@ -640,3 +640,37 @@ Wi-Fi OTA:
   avg ~61 мс); UI `60.0 fps`, `missed 0`, `full 24/2 с`, `max ~21.9 мс`,
   `draw ~4.1 мс`. При отсутствии/SD/битом ассете — Galaxy fallback.
 - Подробности: `docs/BLACK_HOLE.md`, раздел 0.
+
+## 12. Kconfig и sdkconfig при сборке через Control Plane
+
+- Сборка Control Plane берёт `sdkconfig` из рабочей папки (копирует его в
+  `/project`), поэтому правка **только** `sdkconfig.defaults` новые опции
+  не применяет: существующие значения из `sdkconfig` побеждают.
+- Любое изменение Kconfig дублировать в оба файла: `sdkconfig.defaults` и
+  `sdkconfig` (в `sdkconfig` заменить строку `# CONFIG_X is not set` на
+  `CONFIG_X=y`; для числовых — `CONFIG_X=<n>`).
+- Legacy-имена из `components/bt/sdkconfig.rename` (например
+  `CONFIG_GATTC_ENABLE` → `CONFIG_BT_GATTC_ENABLE`) попадают в `sdkconfig`
+  отдельными строками — при включении GATTC обновлять обе.
+- Проверка применения: после compile убедиться, что код под
+  `#if CONFIG_...` реально скомпилирован (например `esp_hidh_gattc_event_handler`
+  доступен только при `CONFIG_GATTC_ENABLE`).
+
+## 13. BLE HID-хост (приложение HID TEST)
+
+- Компонент `components/uni_hid_host/` — Bluedroid + `esp_hid` (HOGP central),
+  lazy init по правилу раздела 9 (`uni_hid_host_acquire/release`).
+- Скан: собственный GAP active scan (12 с, автоперезапуск), список до 4
+  устройств. `esp_hidh_dev_open()` вызывать только из задачи `uni_hid`
+  (внутри блокирующее ожидание событий GATTC — нельзя из callback).
+- GATTC callback — обёртка: `ESP_GATTC_CONNECT_EVT` →
+  `esp_ble_set_encryption(ESP_BLE_SEC_ENCRYPT)`, затем форвард в
+  `esp_hidh_gattc_event_handler`. Безопасность: `ESP_LE_AUTH_REQ_SC_BOND`,
+  `ESP_IO_CAP_NONE` (Just Works), на `ESP_GAP_BLE_SEC_REQ_EVT` отвечать
+  `esp_ble_gap_security_rsp(..., true)`.
+- `ESP_HIDH_CLOSE_EVENT` → обязательно `esp_hidh_dev_free()`.
+- Приложение `HID TEST` (`app_hid.cpp`, id `hidtest`): скан, тап по строке —
+  connect, кнопки SCAN/DISCONNECT, показ usage/Report ID/len/hex/декода и
+  счётчиков RX/PRESS. Декод keycode: 0x28 ENTER, 0x80 VOL+, 0x81 VOL- и др.
+- AB Shutter 3 (BLE HOGP): кнопка iOS → Volume Up, кнопка Android → Enter
+  (у части ревизий — Enter + Volume Up).

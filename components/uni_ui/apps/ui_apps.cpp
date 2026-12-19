@@ -33,6 +33,13 @@ bool ui_settings_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
 bool ui_settings_app_back(ui_app_ctx_t *ctx);
 bool ui_settings_app_back_priority(ui_app_ctx_t *ctx);
 
+void ui_hid_app_enter(ui_app_ctx_t *ctx);
+void ui_hid_app_exit(ui_app_ctx_t *ctx);
+void ui_hid_app_layout(ui_app_ctx_t *ctx);
+bool ui_hid_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
+                      int x, int y, int dx, int dy);
+uint32_t ui_hid_app_idle_timeout(ui_app_ctx_t *ctx);
+
 void ui_imu_app_enter(ui_app_ctx_t *ctx);
 void ui_imu_app_exit(ui_app_ctx_t *ctx);
 void ui_imu_app_layout(ui_app_ctx_t *ctx);
@@ -62,6 +69,10 @@ const ui_app_t UI_APPS[] = {
      nullptr, nullptr, ui_wifi_app_touch, ui_wifi_app_back,
      ui_wifi_app_back_priority, ui_wifi_app_back_underlay,
      nullptr, ui_wifi_app_idle},
+    {"hidtest", "HID", "HID TEST", UI_COLOR_CYAN, 0,
+     ui_hid_app_enter, ui_hid_app_exit, ui_hid_app_layout, nullptr,
+     nullptr, nullptr, ui_hid_app_touch, nullptr, nullptr, nullptr,
+     ui_hid_app_idle_timeout},
 };
 
 static_assert(sizeof(UI_APPS) / sizeof(UI_APPS[0]) <= UI_APP_MAX,

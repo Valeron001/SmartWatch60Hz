@@ -5,11 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cJSON.h"
 #include "esp_event.h"
 #include "esp_http_client.h"
 #include "esp_https_ota.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_ota_ops.h"
 #include "esp_sntp.h"
@@ -34,12 +36,13 @@ constexpr const char *KEY_SSID_SLOTS[WIFI_SLOT_COUNT] = {
     "wifi_ssid_1", "wifi_ssid_2"};
 constexpr const char *KEY_PASSWORD_SLOTS[WIFI_SLOT_COUNT] = {
     "wifi_pass_1", "wifi_pass_2"};
-constexpr const char *KEY_OTA_URL = "ota_url";
 constexpr const char *KEY_OTA_SUCCESS = "ota_success";
 constexpr const char *KEY_OTA_SERVER_VERSION = "ota_server_version";
 constexpr const char *DEFAULT_OTA_URL =
     "https://otattcounter.ru/smartWatch_60hz.bin";
 constexpr const char *DEFAULT_OTA_PATH = "/smartWatch_60hz.bin";
+constexpr const char *CHANNEL_URL =
+    "https://control.otattcounter.ru/api/v1/firmware/channel";
 constexpr int WIFI_MAX_RETRY = 5;
 constexpr int WIFI_SCAN_MAX_AP = 16;
 
@@ -60,6 +63,7 @@ int s_retry;
 int s_selected_slot;
 uni_wifi_state_t s_state = UNI_WIFI_IDLE;
 uni_wifi_time_sync_stage_t s_time_sync_stage = UNI_WIFI_TIME_SYNC_IDLE;
+uni_wifi_ota_track_t s_ota_track = UNI_WIFI_OTA_TRACK_CUSTOM;
 char s_ssid[33];
 char s_ip[16];
 uni_wifi_ap_t s_scan[WIFI_SCAN_MAX_AP];
@@ -306,11 +310,9 @@ bool read_ota_success(bool erase)
     return found;
 }
 
-void load_ota_url(char *out, size_t len)
+void normalize_ota_url(char *out, size_t len)
 {
-    read_nvs_string(KEY_OTA_URL, out, len);
     if (out[0] == '\0') {
-        snprintf(out, len, "%s", DEFAULT_OTA_URL);
         return;
     }
     const char *scheme = strstr(out, "://");
@@ -320,6 +322,110 @@ void load_ota_url(char *out, size_t len)
             strlcat(out, DEFAULT_OTA_PATH, len);
         }
     }
+}
+
+struct JsonResponse {
+    char *buf;
+    size_t len;
+    size_t cap;
+};
+
+esp_err_t json_http_event_handler(esp_http_client_event_t *evt)
+{
+    if (evt->event_id != HTTP_EVENT_ON_DATA || !evt->data ||
+        evt->data_len <= 0) {
+        return ESP_OK;
+    }
+    JsonResponse *resp = static_cast<JsonResponse *>(evt->user_data);
+    if (!resp || !resp->buf || resp->cap == 0) {
+        return ESP_OK;
+    }
+    const size_t avail = resp->cap - 1 - resp->len;
+    const size_t copy = (size_t)evt->data_len < avail
+                            ? (size_t)evt->data_len
+                            : avail;
+    if (copy > 0) {
+        memcpy(resp->buf + resp->len, evt->data, copy);
+        resp->len += copy;
+        resp->buf[resp->len] = '\0';
+    }
+    return ESP_OK;
+}
+
+bool fetch_channel_ota_url(char *out, size_t len)
+{
+    uint8_t mac[6] = {};
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
+        ESP_LOGW(TAG, "OTA channel: MAC read failed");
+        return false;
+    }
+    char url[192];
+    snprintf(url, sizeof(url), "%s?mac=%02x:%02x:%02x:%02x:%02x:%02x",
+             CHANNEL_URL, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    char body[1024] = {};
+    JsonResponse response = {body, 0, sizeof(body)};
+
+    esp_http_client_config_t http = {};
+    http.url = url;
+    http.timeout_ms = 15000;
+    http.crt_bundle_attach = esp_crt_bundle_attach;
+    http.event_handler = json_http_event_handler;
+    http.user_data = &response;
+
+    esp_http_client_handle_t client = esp_http_client_init(&http);
+    if (!client) {
+        return false;
+    }
+    const esp_err_t err = esp_http_client_perform(client);
+    const int status = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+    if (err != ESP_OK || status != 200) {
+        ESP_LOGW(TAG, "OTA channel request failed: err=%s status=%d",
+                 esp_err_to_name(err), status);
+        return false;
+    }
+
+    cJSON *root = cJSON_Parse(response.buf);
+    if (!root) {
+        ESP_LOGW(TAG, "OTA channel JSON parse failed");
+        return false;
+    }
+    const cJSON *custom = cJSON_GetObjectItemCaseSensitive(root, "custom");
+    const cJSON *ota_url = nullptr;
+    if (custom != nullptr) {
+        if (!cJSON_IsObject(custom)) {
+            cJSON_Delete(root);
+            ESP_LOGW(TAG, "OTA custom channel is not assigned");
+            return false;
+        }
+        ota_url = cJSON_GetObjectItemCaseSensitive(custom, "ota_url");
+    } else {
+        ota_url = cJSON_GetObjectItemCaseSensitive(root, "ota_url");
+    }
+    bool ok = false;
+    if (cJSON_IsString(ota_url) && ota_url->valuestring &&
+        ota_url->valuestring[0] != '\0') {
+        const char *value = ota_url->valuestring;
+        if (strncmp(value, "https://", 8) == 0 ||
+            strncmp(value, "http://", 7) == 0) {
+            snprintf(out, len, "%s", value);
+            normalize_ota_url(out, len);
+            ESP_LOGI(TAG, "OTA channel resolved for %02x:%02x:%02x:%02x:%02x:%02x",
+                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+            ok = true;
+        }
+    }
+    cJSON_Delete(root);
+    return ok;
+}
+
+bool resolve_ota_url(uni_wifi_ota_track_t track, char *out, size_t len)
+{
+    if (track == UNI_WIFI_OTA_TRACK_FACTORY) {
+        snprintf(out, len, "%s", DEFAULT_OTA_URL);
+        return true;
+    }
+    return fetch_channel_ota_url(out, len);
 }
 
 void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id,
@@ -729,7 +835,16 @@ int compare_versions(const char *a, const char *b)
     return 0;
 }
 
-OtaOutcome perform_ota(const char *url)
+bool version_is_custom(const char *version)
+{
+    VersionParts parts = {};
+    if (!parse_version(version, &parts)) {
+        return false;
+    }
+    return parts.patch > 0;
+}
+
+OtaOutcome perform_ota(const char *url, uni_wifi_ota_track_t target_track)
 {
     esp_http_client_config_t http = {};
     http.url = url;
@@ -760,13 +875,32 @@ OtaOutcome perform_ota(const char *url)
     snprintf(s_ota_remote_version, sizeof(s_ota_remote_version), "%s",
              remote.version);
     unlock();
+
+    const bool target_custom = target_track == UNI_WIFI_OTA_TRACK_CUSTOM;
+    const bool remote_custom = version_is_custom(remote.version);
+    if (remote_custom != target_custom) {
+        ESP_LOGE(TAG, "OTA track mismatch: target=%s remote=%s",
+                 target_custom ? "custom" : "factory", remote.version);
+        esp_https_ota_abort(handle);
+        return OtaOutcome::Failed;
+    }
+    const bool current_custom = version_is_custom(current_version);
+    const bool same_track = current_custom == target_custom;
     const int version_cmp = compare_versions(remote.version, current_version);
-    ESP_LOGI(TAG, "OTA versions: current=%s remote=%s compare=%d",
-             current_version, remote.version, version_cmp);
-    if (version_cmp <= 0) {
+    ESP_LOGI(TAG, "OTA versions: target=%s current=%s(%s) remote=%s(%s) compare=%d same_track=%d",
+             target_custom ? "custom" : "factory",
+             current_version, current_custom ? "custom" : "factory",
+             remote.version, remote_custom ? "custom" : "factory",
+             version_cmp, same_track ? 1 : 0);
+    if (same_track && version_cmp <= 0) {
         ESP_LOGI(TAG, "OTA skipped: remote version is not newer");
         esp_https_ota_abort(handle);
         return OtaOutcome::NoUpdate;
+    }
+    if (!same_track) {
+        ESP_LOGI(TAG, "OTA switching track: %s -> %s",
+                 current_custom ? "custom" : "factory",
+                 target_custom ? "custom" : "factory");
     }
 
     int total = esp_https_ota_get_image_size(handle);
@@ -810,14 +944,30 @@ OtaOutcome perform_ota(const char *url)
 
 void ota_task(void *arg)
 {
-    (void)arg;
-    char url[320];
-    load_ota_url(url, sizeof(url));
+    const uni_wifi_ota_track_t track =
+        (uni_wifi_ota_track_t)(intptr_t)arg;
+    lock();
+    s_ota_track = track;
+    unlock();
+    char url[320] = {};
+    const bool resolved = resolve_ota_url(track, url, sizeof(url));
     reset_ota_progress();
     clear_ota_success();
     set_state(UNI_WIFI_OTA_RUNNING);
-    ESP_LOGI(TAG, "OTA URL: %s", url);
-    const OtaOutcome outcome = perform_ota(url);
+    if (!resolved) {
+        ESP_LOGE(TAG, "OTA URL resolve failed for track %s",
+                 track == UNI_WIFI_OTA_TRACK_FACTORY ? "factory" : "custom");
+        set_state(UNI_WIFI_ERROR);
+        wifi_deinit_impl();
+        lock();
+        s_busy = false;
+        unlock();
+        vTaskDelete(nullptr);
+        return;
+    }
+    ESP_LOGI(TAG, "OTA track=%s URL: %s",
+             track == UNI_WIFI_OTA_TRACK_FACTORY ? "factory" : "custom", url);
+    const OtaOutcome outcome = perform_ota(url, track);
     if (outcome == OtaOutcome::Success) {
         save_ota_success();
         set_state(UNI_WIFI_OTA_SUCCESS);
@@ -859,7 +1009,7 @@ esp_err_t start_task_arg(TaskFunction_t task, const char *name, void *arg)
     s_busy = true;
     unlock();
 
-    if (xTaskCreatePinnedToCore(task, name, 8192, arg, 3, nullptr, 1) !=
+    if (xTaskCreatePinnedToCore(task, name, 12288, arg, 3, nullptr, 1) !=
         pdPASS) {
         lock();
         s_busy = false;
@@ -1069,15 +1219,40 @@ esp_err_t uni_wifi_connect_ap(const char *ssid, const char *password)
     return err;
 }
 
-esp_err_t uni_wifi_start_ota(void)
+esp_err_t uni_wifi_start_ota(uni_wifi_ota_track_t track)
 {
+    if (track != UNI_WIFI_OTA_TRACK_FACTORY &&
+        track != UNI_WIFI_OTA_TRACK_CUSTOM) {
+        return ESP_ERR_INVALID_ARG;
+    }
     const uni_wifi_state_t state = uni_wifi_get_state();
     if (state != UNI_WIFI_CONNECTED && state != UNI_WIFI_OTA_NO_UPDATE &&
         state != UNI_WIFI_OTA_SUCCESS) {
         set_state(UNI_WIFI_ERROR);
         return ESP_ERR_INVALID_STATE;
     }
-    return start_task(ota_task, "UNI_WIFI_OTA");
+    lock();
+    s_ota_track = track;
+    unlock();
+    return start_task_arg(ota_task, "UNI_WIFI_OTA",
+                          (void *)(intptr_t)track);
+}
+
+uni_wifi_ota_track_t uni_wifi_get_ota_track(void)
+{
+    lock();
+    const uni_wifi_ota_track_t track = s_ota_track;
+    unlock();
+    return track;
+}
+
+uni_wifi_ota_track_t uni_wifi_get_current_track(void)
+{
+    const esp_app_desc_t *app = esp_app_get_description();
+    if (app && version_is_custom(app->version)) {
+        return UNI_WIFI_OTA_TRACK_CUSTOM;
+    }
+    return UNI_WIFI_OTA_TRACK_FACTORY;
 }
 
 esp_err_t uni_wifi_sync_time(uint32_t timeout_ms)

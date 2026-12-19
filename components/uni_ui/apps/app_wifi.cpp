@@ -85,7 +85,8 @@ uni_scene::Node main_ip;
 uni_scene::Node main_connect;
 uni_scene::Node main_scan;
 uni_scene::Node main_disconnect;
-uni_scene::Node main_ota;
+uni_scene::Node main_ota_factory;
+uni_scene::Node main_ota_custom;
 int shown_main_connected = -1;
 uni_scene::Node scan_status;
 uni_scene::Node scan_rows[SCAN_ROWS];
@@ -385,19 +386,41 @@ void set_mode(Mode next)
             return false;
         }, nullptr);
 
-        main_ota = scene->create(root, uni_scene::Kind::Button);
-        scene->set_rect(main_ota, {18, 366, 374, 64});
-        const uni_scene::Style ostyle = {UI_COLOR_BLUE, UI_COLOR_BG,
-                                         UI_COLOR_BG, 12, 0};
-        scene->set_style(main_ota, ostyle);
-        scene->set_text(main_ota, "ОБНОВИТЬ ПРОШИВКУ");
-        scene->set_font(main_ota, &uni_font_cyr24);
-        scene->set_on_event(main_ota, [](void *, uni_scene::Node,
-                                         uni_scene::EventCode code, int,
-                                         int, int) {
+        main_ota_factory = scene->create(root, uni_scene::Kind::Button);
+        scene->set_rect(main_ota_factory, {18, 350, 374, 54});
+        const uni_scene::Style factory_style = {
+            ui_color_be(27, 94, 32), ui_color_be(27, 94, 32),
+            ui_color_be(255, 255, 255), 12, 0};
+        scene->set_style(main_ota_factory, factory_style);
+        scene->set_text(main_ota_factory, "ЗАВОДСКАЯ");
+        scene->set_font(main_ota_factory, &uni_font_cyr24);
+        scene->set_on_event(main_ota_factory, [](void *, uni_scene::Node,
+                                                  uni_scene::EventCode code,
+                                                  int, int, int) {
             if (code == uni_scene::EventCode::Pressed) {
                 capture_ota_underlay_from_current();
-                uni_wifi_start_ota();
+                uni_wifi_start_ota(UNI_WIFI_OTA_TRACK_FACTORY);
+                pending_target = Mode::OTA;
+                pending_mode = true;
+                return true;
+            }
+            return false;
+        }, nullptr);
+
+        main_ota_custom = scene->create(root, uni_scene::Kind::Button);
+        scene->set_rect(main_ota_custom, {18, 410, 374, 54});
+        const uni_scene::Style custom_style = {
+            ui_color_be(21, 101, 192), ui_color_be(21, 101, 192),
+            ui_color_be(255, 255, 255), 12, 0};
+        scene->set_style(main_ota_custom, custom_style);
+        scene->set_text(main_ota_custom, "КАСТОМНАЯ");
+        scene->set_font(main_ota_custom, &uni_font_cyr24);
+        scene->set_on_event(main_ota_custom, [](void *, uni_scene::Node,
+                                                 uni_scene::EventCode code,
+                                                 int, int, int) {
+            if (code == uni_scene::EventCode::Pressed) {
+                capture_ota_underlay_from_current();
+                uni_wifi_start_ota(UNI_WIFI_OTA_TRACK_CUSTOM);
                 pending_target = Mode::OTA;
                 pending_mode = true;
                 return true;
@@ -412,7 +435,8 @@ void set_mode(Mode next)
         scene->set_visible(main_connect, !connected);
         scene->set_visible(main_scan, !connected);
         scene->set_visible(main_disconnect, connected);
-        scene->set_visible(main_ota, connected);
+        scene->set_visible(main_ota_factory, connected);
+        scene->set_visible(main_ota_custom, connected);
 
         for (int i = 0; i < NETWORK_SLOTS; i++) {
             shown_main_net[i][0] = '\0';
@@ -666,7 +690,8 @@ void update_main(void)
         scene->set_visible(main_connect, !connected);
         scene->set_visible(main_scan, !connected);
         scene->set_visible(main_disconnect, connected);
-        scene->set_visible(main_ota, connected);
+        scene->set_visible(main_ota_factory, connected);
+        scene->set_visible(main_ota_custom, connected);
     }
 
     const int selected = uni_wifi_get_selected_slot();
@@ -850,18 +875,22 @@ void update_ota(void)
         uni_app_request_damage(0, 0, SCREEN_W - 1, SCREEN_H - 1);
     }
 
+    const uni_wifi_ota_track_t ota_track = uni_wifi_get_ota_track();
+    const bool track_is_factory = ota_track == UNI_WIFI_OTA_TRACK_FACTORY;
     const char *status = "ПОДГОТОВКА...";
     uint16_t status_color = UI_COLOR_BLUE;
     if (ota_boot_success) {
         status = "ОБНОВЛЕНИЕ УСПЕШНО";
         status_color = UI_COLOR_GREEN;
     } else if (state == UNI_WIFI_OTA_RUNNING) {
-        status = "ОБНОВЛЕНИЕ ПРОШИВКИ...";
+        status = track_is_factory ? "ОБНОВЛЕНИЕ ЗАВОДСКОЙ..."
+                                  : "ОБНОВЛЕНИЕ КАСТОМНОЙ...";
     } else if (state == UNI_WIFI_OTA_SUCCESS) {
         status = "ОБНОВЛЕНИЕ УСПЕШНО";
         status_color = UI_COLOR_GREEN;
     } else if (state == UNI_WIFI_OTA_NO_UPDATE) {
-        status = "ОБНОВЛЕНИЙ НЕТ";
+        status = track_is_factory ? "ЗАВОДСКАЯ АКТУАЛЬНА"
+                                  : "КАСТОМНАЯ АКТУАЛЬНА";
         status_color = UI_COLOR_ORANGE;
     } else if (state == UNI_WIFI_ERROR) {
         status = "ОШИБКА ОБНОВЛЕНИЯ";

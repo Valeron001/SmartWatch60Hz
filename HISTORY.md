@@ -283,6 +283,23 @@ PONG прошёл путь от проверки вложенных скругл
 - В рабочем дереве: Wi-Fi OTA (`components/uni_wifi` и приложение WIFI OTA),
   fallback DMA на 2 буфера и звёзды галактики в PSRAM (ещё не закоммичены).
 
+## 2026-12-17: SET — обои под часовым поясом
+
+- Страница SET «Часовой пояс» теперь содержит две секции: сверху timezone
+  dropdown, под ним крупный заголовок `ВИДЕО ОБОИ` (`uni_font_cyr36`) и
+  dropdown выбора обоев.
+- Dropdown обоев убран со страницы «ДИСПЛЕЙ И ЗВУК» (там остались яркость
+  и громкость).
+- Обои живут в отдельной `faces_scene` на page 2: 45 строк timezone +
+  25 строк обоев не помещаются в один `Scene` (MAX_NODES = 64).
+- Порядок эмита зависит от открытого dropdown: открытый список timezone
+  рисуется поверх секции обоев, и наоборот.
+- Под dropdown пояса возвращена текущая дата и время (`uni_font_cyr36`,
+  формат `ДД.ММ.ГГГГ ЧЧ:ММ`), секция обоев опущена ниже: заголовок 190,
+  поле 244, список 306–498.
+- Геометрия page 2 вынесена в константы `PAGE2_*`; hit-rect, список и
+  подавление скролла привязаны к `ctx->height - scroll`.
+
 ## Открытые задачи
 
 - Проверить и закоммитить полностраничный back-свайп и touch-cancel.
@@ -292,3 +309,34 @@ PONG прошёл путь от проверки вложенных скругл
 - Почистить тестовые приложения и названия.
 - Проверить колесо на границах band и при разных `WHEEL_H`.
 - Добавить scrollbar/inertia polish для остальных списков.
+
+## 2026-12-18: HID TEST — подключение BLE-брелока AB Shutter 3
+
+- Новый компонент `components/uni_hid_host/` — BLE HID-хост (central,
+  HOGP) на Bluedroid + `esp_hid`:
+  - собственный GAP-скан (active, 12 с, перезапуск), до 4 устройств;
+  - `esp_hidh_dev_open()` вызывается из отдельной задачи `uni_hid`
+    (не из GAP/GATTC callback — там блокирующее ожидание);
+  - GATTC callback-обёртка: на `ESP_GATTC_CONNECT_EVT` запрашивает
+    `esp_ble_set_encryption(ESP_BLE_SEC_ENCRYPT)`, затем форвардит
+    событие в `esp_hidh_gattc_event_handler`;
+  - безопасность: `ESP_LE_AUTH_REQ_SC_BOND`, `ESP_IO_CAP_NONE` (Just Works),
+    на `SEC_REQ` отвечает `esp_ble_gap_security_rsp(true)`;
+  - события: OPEN/CLOSE/INPUT; `esp_hidh_dev_free()` вызывается в CLOSE;
+  - ленивый acquire/release по правилу heavy backend (задача, стек, deinit
+    Bluedroid и контроллера на release).
+- Приложение `HID TEST` (`app_hid.cpp`, id `hidtest`, label `HID`):
+  - при входе стартует скан, показывает до 4 найденных устройств
+    (имя + RSSI), тап по строке — подключение;
+  - статус (`SCANNING`, `CONNECTING`, `CONNECTED: <имя>`), кнопки SCAN и
+    DISCONNECT;
+  - последний input-репорт: usage, Report ID, длина, hex-байты, декод
+    (`ENTER`, `VOL+`, `BITS 0x..`), счётчики RX/PRESS.
+- Конфиг: в `sdkconfig.defaults` и рабочем `sdkconfig` включены
+  `CONFIG_BT_GATTC_ENABLE=y`, `CONFIG_BT_GATTC_NOTIF_REG_MAX=16`,
+  `CONFIG_BT_BLE_42_SCAN_EN=y`, `CONFIG_BT_CTRL_BLE_SCAN=y`,
+  `CONFIG_BT_ACL_CONNECTIONS=2`.
+  Важно: Control Plane-сборка использует `sdkconfig` из рабочей папки,
+  поэтому изменения надо дублировать в `sdkconfig.defaults` и в `sdkconfig`
+  (иначе новые опции не применяются).
+- Сборка: образ 0x30c720 Б, свободно 62% app-раздела.
