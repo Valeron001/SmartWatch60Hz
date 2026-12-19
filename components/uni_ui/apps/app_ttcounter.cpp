@@ -103,7 +103,7 @@ constexpr uint32_t ADV_ANIM_TICK_US = 40000;
 constexpr uint32_t ADV_ANIM_FADE_IN_US = 300000;
 constexpr int ADV_DOT_COUNT = 5;
 constexpr int ADV_DOT_SIZE = 7;
-constexpr int ADV_DOT_REF = 15;
+constexpr int ADV_DOT_RING = 15;
 constexpr int ADV_DOT_SPACING = 16;
 constexpr int UNDO_MSG_W = 300;
 constexpr int UNDO_MSG_H = 64;
@@ -596,12 +596,12 @@ void adv_dots_rect(int *x0, int *y0, int *x1, int *y1)
         (uni_font_tt_score_140.line_height - ADV_DOT_SIZE) / 2;
     const int cx = SCREEN_W / 2;
     const int half_span = (ADV_DOT_COUNT - 1) * ADV_DOT_SPACING / 2;
-    const int half_REF = ADV_DOT_REF / 2;
-    *x0 = cx - half_span - half_REF;
-    *y0 = dot_y - (ADV_DOT_REF - ADV_DOT_SIZE) / 2;
-    *x1 = cx + half_span + half_REF - 1;
+    const int half_ring = ADV_DOT_RING / 2;
+    *x0 = cx - half_span - half_ring;
+    *y0 = dot_y - (ADV_DOT_RING - ADV_DOT_SIZE) / 2;
+    *x1 = cx + half_span + half_ring - 1;
     *y1 = dot_y + ADV_DOT_SIZE +
-          (ADV_DOT_REF - ADV_DOT_SIZE) / 2 - 1;
+          (ADV_DOT_RING - ADV_DOT_SIZE) / 2 - 1;
 }
 
 void vibro_timer_cb(void *)
@@ -1653,14 +1653,14 @@ void draw_game(UiBuilder &ui)
             wave *= wave;
             const int alpha =
                 (int)((25.0f + 205.0f * wave) * fade / 255.0f);
-            const int REF_alpha =
+            const int ring_alpha =
                 (int)(60.0f * wave * fade / 255.0f);
             const int dcx = first_cx + i * ADV_DOT_SPACING;
-            ui.rrect_alpha(dcx - ADV_DOT_REF / 2,
-                           dot_y - (ADV_DOT_REF - ADV_DOT_SIZE) / 2,
-                           ADV_DOT_REF, ADV_DOT_REF,
-                           ADV_DOT_REF / 2, dot_color,
-                           (uint8_t)REF_alpha);
+            ui.rrect_alpha(dcx - ADV_DOT_RING / 2,
+                           dot_y - (ADV_DOT_RING - ADV_DOT_SIZE) / 2,
+                           ADV_DOT_RING, ADV_DOT_RING,
+                           ADV_DOT_RING / 2, dot_color,
+                           (uint8_t)ring_alpha);
             ui.rrect_alpha(dcx - ADV_DOT_SIZE / 2, dot_y, ADV_DOT_SIZE,
                            ADV_DOT_SIZE, ADV_DOT_SIZE / 2, dot_color,
                            (uint8_t)alpha);

@@ -25,7 +25,7 @@ constexpr uint32_t SCAN_DOT_PERIOD_US = 1600000;
 constexpr uint32_t SCAN_DOT_FADE_IN_US = 300000;
 constexpr int SCAN_DOT_COUNT = 5;
 constexpr int SCAN_DOT_SIZE = 7;
-constexpr int SCAN_DOT_REF = 15;
+constexpr int SCAN_DOT_RING = 15;
 constexpr int SCAN_DOT_SPACING = 16;
 constexpr int SCAN_STATUS_Y = 64;
 constexpr int SCAN_STATUS_H = 28;
@@ -819,13 +819,13 @@ void draw_wave_dots(UiBuilder &ui, uint32_t start_us, int cy)
         wave *= wave;
         const int alpha =
             (int)((25.0f + 205.0f * wave) * fade / 255.0f);
-        const int REF_alpha = (int)(60.0f * wave * fade / 255.0f);
+        const int ring_alpha = (int)(60.0f * wave * fade / 255.0f);
         const int dcx = first_cx + i * SCAN_DOT_SPACING;
-        ui.rrect_alpha(dcx - SCAN_DOT_REF / 2,
-                       dot_y - (SCAN_DOT_REF - SCAN_DOT_SIZE) / 2,
-                       SCAN_DOT_REF, SCAN_DOT_REF,
-                       SCAN_DOT_REF / 2, UI_COLOR_GREEN,
-                       (uint8_t)REF_alpha);
+        ui.rrect_alpha(dcx - SCAN_DOT_RING / 2,
+                       dot_y - (SCAN_DOT_RING - SCAN_DOT_SIZE) / 2,
+                       SCAN_DOT_RING, SCAN_DOT_RING,
+                       SCAN_DOT_RING / 2, UI_COLOR_GREEN,
+                       (uint8_t)ring_alpha);
         ui.rrect_alpha(dcx - SCAN_DOT_SIZE / 2, dot_y, SCAN_DOT_SIZE,
                        SCAN_DOT_SIZE, SCAN_DOT_SIZE / 2, UI_COLOR_GREEN,
                        (uint8_t)alpha);
