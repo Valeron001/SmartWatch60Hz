@@ -13,8 +13,9 @@
 - OS: ESP-IDF 5.4.4 / FreeRTOS.
 - UI: собственный `uni_ui` на raw `unitem`, **без LVGL**.
 - Основной циферблат: процедурная галактика + Slipstream neon; есть digits-face.
-- Приложения: `scroll`, `pong` (сейчас минимальный тест колёс), `settings`, `selector`, `agent`, `wifi`, `pay`.
-- Настройки: дата-колёса день/месяц/год; RTC-запись пока не реализована.
+- Приложения в лаунчере: `ttcounter`, `imu` (IMU BALL), `settings`, `proxy` (сейчас заглушка вместо полного приложения), `agent`, `wifi`, `hidtest` (HID TEST).
+- Pay Ticket — отдельный lock/setup-экран, не плитка лаунчера.
+- `proxy` должен быть полным портом `Selector_proxy_app` из Brookesia по `docs/PROXY_APP.md` (VPN через 3x-ui, QR, история).
 - NVS хранит экран/циферблат; BOOT GPIO0 выключает питание через AXP2101.
 
 ### QMI8658: оси на этом устройстве
@@ -64,7 +65,10 @@ Get-CimInstance Win32_Process |
 - `components/uni_ui/apps/app_pong.cpp` — минимальный тест вложенных колёс.
 - `components/uni_display_raw/` — raw QSPI backend.
 - `components/uni_ui/assets/` — шрифты, Slipstream-глифы.
-- `FONTS.md` - ??????? ??????????? UI-??????? ? ???????? (Brookesia: cyr24/cyr36).
+- `components/uni_proxy/` — QR-библиотека: `qrcodegen.c/.h` (Nayuki, MIT, адаптирован без LVGL), `uni_qr.c`, `include/uni_qr.h`, `CMakeLists.txt`; сюда же добавляется backend приложения Proxy.
+- `docs/PROXY_APP.md` — обязательный runbook для Proxy (полный порт `Selector_proxy_app` из Brookesia).
+- `docs/selector_proxy.md` — серверная часть Proxy: `prx_1.bin`, 3x-ui, JSON, AES-ключ (UI-часть устарела, см. `docs/PROXY_APP.md`).
+- `FONTS.md` — правила использования UI-шрифтов (Brookesia: cyr24/cyr36).
 
 ## 2. Архитектура UI
 
@@ -674,3 +678,27 @@ Wi-Fi OTA:
   счётчиков RX/PRESS. Декод keycode: 0x28 ENTER, 0x80 VOL+, 0x81 VOL- и др.
 - AB Shutter 3 (BLE HOGP): кнопка iOS → Volume Up, кнопка Android → Enter
   (у части ревизий — Enter + Volume Up).
+
+## 14. Proxy и QR-библиотека
+
+- Полное приложение **Proxy** (замена заглушки `selector` на `proxy`) делается строго по
+  `docs/PROXY_APP.md`; отклонения/уточнения не нужны. После реализации:
+  `UI_APPS` id `proxy`, иконка `proxy_icon_bin_start` в `uni_ui.cpp`, backend в
+  `components/uni_proxy/` (worker, NVS `settings/prx_*`, Wi-Fi через `uni_wifi`, 3x-ui).
+- QR-часть уже в репозитории: `components/uni_proxy/qrcodegen.c/.h` (Project Nayuki,
+  MIT, без LVGL; `LV_ASSERT` = `assert`) и `uni_qr.c` / `include/uni_qr.h`.
+  Не удалять и не переписывать без необходимости.
+- API QR:
+  - `uni_qr_init()` / `uni_qr_deinit()` — рабочие буферы qrcodegen в PSRAM (вызывать из
+    `enter`/`exit` приложения, не на стеке UI-задачи: её стек 6 КБ);
+  - `uni_qr_render_rgb565(text, size_px, dst, stride_px)` — QR ECC Medium в RGB565-буфер
+    (маленькие QR 95×95 / 100×100 на help-экранах);
+  - `uni_qr_render_fullscreen(text, dst)` — полный экран 410×502: чёрный фон, белый квадрат
+    396×396 в (7,53), QR 363×363 в (23,69). `dst` — PSRAM `uint16_t[410*502]`.
+  - Для `UiBuilder::image()` использовать format `0`, stride в байтах (`size_px * 2`);
+    после смены содержимого буфера с тем же указателем обязательны
+    `uni_app_request_redraw()` + полный `uni_app_request_damage(...)`.
+- `components/uni_proxy/CMakeLists.txt` сейчас собирает только `uni_qr.c` + `qrcodegen.c`;
+  при добавлении файлов Proxy расширить список SRCS/REQUIRES по `docs/PROXY_APP.md`,
+  сохранив QR-исходники.
+- После любых изменений Proxy: `idf.py build`, затем прошить по общему правилу.
