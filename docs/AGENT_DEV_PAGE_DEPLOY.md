@@ -1899,7 +1899,9 @@ FRP работает как TCP-туннель и SSE не буферизует.
   python3 tools/gen_agent_log_config.py \
     --url "https://control.otattcounter.ru/api/v1/agent-dev/logs/ingest"
   ```
-  Для factory/base-сборок заголовок не генерируется — логирование отключено.
+  В заводской 1.3.0 логирование включено по умолчанию и без заголовка (URL
+  ingest по умолчанию); заголовок нужен для переопределения URL, `--disable`
+  пишет `UNI_AGENT_LOG_ENABLED 0`.
 - Синхронизировать новые/изменённые файлы в
   `/opt/hermes_backend/firmware/base/smartwatch` и workspace агента
   (или влить коммит), затем `compile`/`publish`; MAC часов должен быть
@@ -2044,7 +2046,7 @@ HTML/CSS/JS читаются с host-пути; после копирования
 | Заявки не видны агенту | Нет `X-Firmware-Key`/таблицы | Проверить env ключ, таблицу, SQL |
 | Долгий publish | IDF build/загрузка | Смотреть лог сборки; таймаут 900 с |
 | Ingest логов → 403 `mac not bound` | MAC часов не привязан к агенту | `POST /api/v1/agent-dev/macs/bind` или firmware `/devices/bind`; проверить `firmware_devices` |
-| Логи часов не приходят | Диагностика в CUST не включена / нет Wi‑Fi credentials / заголовок логгера не сгенерирован | Включить «Диагностику логов» в CUST; проверить Wi‑Fi в `WI-FI OTA`; убедиться, что в workspace есть `uni_agent_log_config.h` и `mac` привязан |
+| Логи часов не приходят | Диагностика в CUST не включена / нет Wi‑Fi credentials / логирование отключено заголовком | Включить «Диагностику логов» в CUST; проверить Wi‑Fi в `WI-FI OTA`; убедиться, что нет `uni_agent_log_config.h` с `UNI_AGENT_LOG_ENABLED 0`, и `mac` привязан |
 | SSE не обновляется / приходит целиком после закрытия | Nginx буферизует ответ | Добавить `proxy_buffering off; proxy_cache off; gzip off; proxy_read_timeout 3600s;` для `/logs/stream`; проверить `X-Accel-Buffering: no` |
 | Логи прошлого запуска пропали | NVS переполнен/журнал отключён или последние строки не успели сброситься | Проверить свободное место NVS (`nvs_get_stats`), уменьшить объём журнала; смотреть RAM-буфер текущего запуска |
 | Вкладка «Логи часов» пустая | Нет привязанных MAC/истории или закрыта диагностика | Привязать MAC, включить диагностику в CUST; проверить `/logs/devices` и `/logs?mac=...` |
@@ -2125,6 +2127,6 @@ HTML/CSS/JS читаются с host-пути; после копирования
 - [ ] Canvas рисует экран 410×502.
 - [ ] Заявка создаётся и видна агенту.
 - [ ] Вкладка «Логи часов» открывается; SSE через nginx без буферизации.
-- [ ] CUST-сборка содержит `uni_agent_log_config.h`; диагностика из CUST доставляет логи (включая `prev=true`) на страницу.
+- [ ] CUST в заводской 1.3.0 / custom-сборке доставляет логи (включая `prev=true`) на страницу; `uni_agent_log_config.h` не отключает логирование (`UNI_AGENT_LOG_ENABLED 0`).
 - [ ] Ротация токена проверена.
 - [ ] Бэкап `agents.db` и `preview/` настроен.

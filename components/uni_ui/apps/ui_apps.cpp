@@ -44,6 +44,14 @@ void ui_imu_app_enter(ui_app_ctx_t *ctx);
 void ui_imu_app_exit(ui_app_ctx_t *ctx);
 void ui_imu_app_layout(ui_app_ctx_t *ctx);
 
+void ui_cust_app_enter(ui_app_ctx_t *ctx);
+void ui_cust_app_exit(ui_app_ctx_t *ctx);
+void ui_cust_app_layout(ui_app_ctx_t *ctx);
+bool ui_cust_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
+                       int x, int y, int dx, int dy);
+bool ui_cust_app_back(ui_app_ctx_t *ctx);
+uint32_t ui_cust_app_idle_timeout(ui_app_ctx_t *ctx);
+
 const ui_app_t UI_APPS[] = {
     {"ttcounter", "TTC", "TT COUNTER", UI_COLOR_YELLOW,
      UI_APP_FLAG_SCROLL | UI_APP_FLAG_BACK_ANIM | UI_APP_FLAG_BACK_EASY,
@@ -73,6 +81,10 @@ const ui_app_t UI_APPS[] = {
      ui_hid_app_enter, ui_hid_app_exit, ui_hid_app_layout, nullptr,
      nullptr, nullptr, ui_hid_app_touch, nullptr, nullptr, nullptr,
      ui_hid_app_idle_timeout},
+    {"cust", "CUST", "CUSTOM", UI_COLOR_ORANGE, 0,
+     ui_cust_app_enter, ui_cust_app_exit, ui_cust_app_layout, nullptr,
+     nullptr, nullptr, ui_cust_app_touch, ui_cust_app_back, nullptr,
+     nullptr, ui_cust_app_idle_timeout, nullptr},
 };
 
 static_assert(sizeof(UI_APPS) / sizeof(UI_APPS[0]) <= UI_APP_MAX,

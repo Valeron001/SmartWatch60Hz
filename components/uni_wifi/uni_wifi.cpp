@@ -59,6 +59,7 @@ bool s_wifi_started;
 bool s_initialized;
 bool s_deiniting;
 bool s_busy;
+int s_keepalive;
 int s_retry;
 int s_selected_slot;
 uni_wifi_state_t s_state = UNI_WIFI_IDLE;
@@ -1164,7 +1165,7 @@ esp_err_t uni_wifi_disconnect(void)
     }
     lock();
     const uni_wifi_state_t state = s_state;
-    if (s_busy ||
+    if (s_busy || s_keepalive > 0 ||
         (state != UNI_WIFI_CONNECTED && state != UNI_WIFI_OTA_NO_UPDATE)) {
         unlock();
         return ESP_ERR_INVALID_STATE;
@@ -1324,7 +1325,7 @@ void uni_wifi_stop(void)
         return;
     }
     lock();
-    if (s_busy) {
+    if (s_busy || s_keepalive > 0) {
         unlock();
         return;
     }
@@ -1379,4 +1380,39 @@ bool uni_wifi_is_busy(void)
     const bool busy = s_busy;
     unlock();
     return busy;
+}
+
+void uni_wifi_keepalive_acquire(void)
+{
+    lock();
+    s_keepalive++;
+    unlock();
+}
+
+void uni_wifi_keepalive_release(void)
+{
+    lock();
+    if (s_keepalive > 0) {
+        s_keepalive--;
+    }
+    unlock();
+}
+
+int uni_wifi_keepalive_count(void)
+{
+    lock();
+    const int count = s_keepalive;
+    unlock();
+    return count;
+}
+
+bool uni_wifi_is_connected(void)
+{
+    lock();
+    const uni_wifi_state_t state = s_state;
+    const bool has_ip = s_ip[0] != '\0';
+    unlock();
+    return has_ip && (state == UNI_WIFI_CONNECTED ||
+                      state == UNI_WIFI_OTA_NO_UPDATE ||
+                      state == UNI_WIFI_OTA_SUCCESS);
 }

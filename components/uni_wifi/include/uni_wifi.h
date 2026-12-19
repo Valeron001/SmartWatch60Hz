@@ -75,6 +75,10 @@ bool uni_wifi_has_ota_success(void);
 bool uni_wifi_consume_ota_success(void);
 void uni_wifi_stop(void);
 bool uni_wifi_is_busy(void);
+void uni_wifi_keepalive_acquire(void);
+void uni_wifi_keepalive_release(void);
+int uni_wifi_keepalive_count(void);
+bool uni_wifi_is_connected(void);
 
 #ifdef __cplusplus
 }

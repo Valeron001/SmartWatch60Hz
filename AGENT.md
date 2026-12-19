@@ -15,7 +15,7 @@
 - Основной циферблат: процедурная галактика + Slipstream neon; есть digits-face.
 - Приложения в лаунчере: `ttcounter`, `imu` (IMU BALL), `settings`, `proxy` (сейчас заглушка вместо полного приложения), `agent`, `wifi`, `hidtest` (HID TEST), `cust` (CUST: custom OTA + диагностика логов).
 - Pay Ticket — отдельный lock/setup-экран, не плитка лаунчера.
-- `proxy` должен быть полным портом `Selector_proxy_app` из Brookesia по `docs/PROXY_APP.md` (VPN через 3x-ui, QR, история).
+- `proxy` в заводском репозитории — только заглушка (`selector`/`PRX`/`SELECTOR`); runbook развёртывания/порта — `docs/PROXY_APP.md`. Полная реализация Proxy VPN осталась в custom-прошивках 1.2.6–1.2.13.
 - NVS хранит экран/циферблат; BOOT GPIO0 выключает питание через AXP2101.
 
 ### Версии прошивок: заводские и кастомные (обязательно)
@@ -41,6 +41,9 @@
   в рамках этой заводской базы.
 - `version_is_custom()` в `uni_wifi.cpp` определяет трек по `patch > 0`:
   `.0` — factory, `> 0` — custom. Не ломать эту семантику.
+- **GitHub (обязательно):** в репозиторий `Valeron001/SmartWatch60Hz` пушить
+  только заводские (factory) прошивки (`X.Y.0`). Кастомные прошивки (`X.Y.N`,
+  `N >= 1`) и изменения конкретных устройств/агентов в GitHub не пушить.
 
 ### QMI8658: оси на этом устройстве
 
@@ -105,33 +108,7 @@ Get-CimInstance Win32_Process |
 - `ui_wheel_field_draw()` рисует фон строки, label, белую скруглённую панель и содержимое колеса.
 - `ui_wheel_draw()` рисует синий selection box и значения; получает **уже обрезанный canvas**.
 
-## 3. Сравнение с REF
-
-REF: [PopaSpinka/REFWatch](https://github.com/PopaSpinka/REFWatch), MIT.
-
-| Параметр | Uni | REF |
-|---|---|---|
-| Плата | Waveshare 2.06 | Waveshare 1.75C |
-| Дисплей | SH8601, 410×502 | CO5300, 466×466 |
-| Touch | FT5x06 | CST9217 |
-| RTC | PCF85063 | нет |
-| PMU/IMU | AXP2101 / QMI8658 | AXP2101 / QMI8658 |
-| OS | ESP-IDF 5.4.4 | Arduino ESP32 core |
-| UI | собственный `unitem`, без LVGL | REF/Wear OS-подобный, без LVGL |
-| Backend | raw QSPI | raw QSPI |
-| Полоса отправки | 16 строк | 16 строк |
-| X offset | 22 | 6 |
-| Frame task | core 1, prio 8; helper core 0 | core 1, prio 5; helper core 0 |
-| TE | GPIO13, raw ISR | GPIO13, raw ISR |
-| Full-frame cache | есть, PSRAM + behind | нет |
-| Полный кадр | ~10.9–11.2 мс raw | ~26 мс |
-| Partial | ~59–60 fps | ~59–60 fps |
-| AOD | затемнение через 10 с, выключение через 10 мин | AOD + light sleep |
-| UI-стиль | минимальный shell, 7 приложений | богатый Wear OS-подобный UI |
-
-Ключевое отличие: Uni использует **raw QSPI + 16-строчные полосы + PSRAM full-cache**, REF — 16 строк и другой контроллер. Поэтому нельзя слепо переносить тайминги/офсеты REF.
-
-## 4. Паттерн: сдвиг дочернего рисунка после clip canvas
+## 3. Паттерн: сдвиг дочернего рисунка после clip canvas
 
 ### Симптом
 
@@ -246,14 +223,14 @@ c.y0 = new_y0;
 6. Проверить на колесе, которое пересекает границу полосы.
 7. После исправления пересобрать и прошить; проверить PONG и SET.
 
-## 5. Текущее состояние
+## 4. Текущее состояние
 
 - Canvas-фикс применён глобально в `ui_wheel_draw()`.
 - PONG — тест scene graph: вложенная панель, clipping, кнопки TAP/MOVE/COLOR.
 - SET использует тот же код колеса; отдельный фикс в `app_settings.cpp` не нужен.
 - Последняя сборка и прошивка выполнены успешно.
 
-## 6. Шрифты Brookesia и Uni
+## 5. Шрифты Brookesia и Uni
 
 Источник правил: Brookesia-проект
 `C:\dev\ESP32\ESP32S3_brookesia_SMART_TTCReferree`.
@@ -378,7 +355,7 @@ const uni_font_t *font = uni_font_brookesia_get(index);
 | Надпись `Settings` | `uni_font_cyr24`, зелёная |
 | Кнопка `СИНХРОНИЗАЦИЯ` | `uni_font_cyr24` |
 
-## 7. Правила размещения новых UI-элементов
+## 6. Правила размещения новых UI-элементов
 
 Полная версия: `UI_RULES.md`. Новый экран/виджет без явной схемы координат,
 Z-order, hit-rect, жестов и redraw не добавлять.
@@ -402,7 +379,7 @@ Z-order, hit-rect, жестов и redraw не добавлять.
     границы, band boundary, scroll, open/closed, touch внутри/снаружи.
 13. Перед прошивкой пройти чек-лист и тест-матрицу из `UI_RULES.md`.
 
-## 8. Scene graph — фазы 1–2
+## 7. Scene graph — фазы 1–2
 
 - API: `components/uni_ui/include/uni_scene.h`, реализация `uni_scene.cpp`.
 - Pool: 64 узла, стабильные handle с generation.
@@ -416,7 +393,7 @@ Z-order, hit-rect, жестов и redraw не добавлять.
   и scene-колеса. Добавлять эти возможности по одной фазе.
 - Новые элементы переводить на scene API постепенно; Settings/PONG не ломать.
 
-## 9. Heavy backend lifecycle: IMU, Wi-Fi, BLE
+## 8. Heavy backend lifecycle: IMU, Wi-Fi, BLE
 
 Тяжёлые подсистемы не инициализировать в `app_main()` «на всякий случай».
 Правило: **инициализация только при первом реальном использовании,
@@ -496,7 +473,7 @@ Wi-Fi OTA:
   образ прошивается только если remote **строго новее**; иначе abort и
   состояние `UNI_WIFI_OTA_NO_UPDATE`.
 
-## 10. Паттерн: динамический текст, damage и clip
+## 9. Паттерн: динамический текст, damage и clip
 
 ### Симптом
 
@@ -549,7 +526,7 @@ Wi-Fi OTA:
 - переключение раскладки/списка без изменения координат;
 - проверить, что за правой границей поля и строки нет остатков глифов.
 
-## 11. Black Hole на классическом циферблате
+## 10. Black Hole на классическом циферблате
 
 - Чёрная дыра (кот в шляпе) рисуется **вместо Galaxy** на CLASSIC face;
   Galaxy-код сохранён и используется как fallback. Переключатель:
@@ -669,7 +646,7 @@ Wi-Fi OTA:
   `draw ~4.1 мс`. При отсутствии/SD/битом ассете — Galaxy fallback.
 - Подробности: `docs/BLACK_HOLE.md`, раздел 0.
 
-## 12. Kconfig и sdkconfig при сборке через Control Plane
+## 11. Kconfig и sdkconfig при сборке через Control Plane
 
 - Сборка Control Plane берёт `sdkconfig` из рабочей папки (копирует его в
   `/project`), поэтому правка **только** `sdkconfig.defaults` новые опции
@@ -684,10 +661,10 @@ Wi-Fi OTA:
   `#if CONFIG_...` реально скомпилирован (например `esp_hidh_gattc_event_handler`
   доступен только при `CONFIG_GATTC_ENABLE`).
 
-## 13. BLE HID-хост (приложение HID TEST)
+## 12. BLE HID-хост (приложение HID TEST)
 
 - Компонент `components/uni_hid_host/` — Bluedroid + `esp_hid` (HOGP central),
-  lazy init по правилу раздела 9 (`uni_hid_host_acquire/release`).
+  lazy init по правилу раздела 8 (`uni_hid_host_acquire/release`).
 - Скан: собственный GAP active scan (12 с, автоперезапуск), список до 4
   устройств. `esp_hidh_dev_open()` вызывать только из задачи `uni_hid`
   (внутри блокирующее ожидание событий GATTC — нельзя из callback).
@@ -703,62 +680,22 @@ Wi-Fi OTA:
 - AB Shutter 3 (BLE HOGP): кнопка iOS → Volume Up, кнопка Android → Enter
   (у части ревизий — Enter + Volume Up).
 
-## 14. Proxy и QR-библиотека
+## 13. Proxy (заводская заглушка) и документация
 
-- Приложение **PROXY VPN** в custom-прошивке (1.2.6–1.2.13) реализовано по
-  `docs/PROXY_APP.md` (раздел 0 — обязательные уроки). Фактически:
-  - плитка осталась с id `selector`, надписи `PROXY / VPN`, иконка
-    `proxy_icon_bin_start` в `uni_ui.cpp`; UI — `app_proxy.cpp`;
-  - backend — `components/uni_prx/` (worker, Wi-Fi через `uni_wifi`, HTTPS
-    `/prx_1.bin`, AES-128-CBC + PKCS#7, JSON, 3x-ui add/get/del, NVS
-    `prx`, события для UI); в базовом репо пока `components/uni_proxy/`
-    (не смешивать два варианта в одной сборке);
-  - email клиента — `smartWatch8_<unixtime>`; ссылка подписки хранится в NVS;
-  - QR-энкодер — `qr_code.cpp` (byte mode, ECC M, v1–10), матрицы сверены с
-    эталоном; в базовом репо есть `uni_qr.c`/`qrcodegen.c` — тоже допустимы.
-- **Стек UI-задачи 6 КБ:** матрица QR 57×57 (~3,2 КБ) + workspace энкодера
-  (~6,5 КБ) на стеке вызывали панику при открытии PROXY. Все крупные буферы
-  (QR, энкодер, worker, HTTP/JSON/история) — только в PSRAM. Проверять
-  `-fstack-usage` (в фиксе худший кадр `ui_proxy_app_layout` 992 Б,
-  `qr_encode` 336 Б) и логику под ASAN на хосте.
-- **Сеть:** на время сетевой операции Proxy отключать Wi‑Fi modem sleep
-  (`WIFI_PS_NONE`, восстанавливать после); при транспортной ошибке
-  (`status == 0`: `ESP_ERR_HTTP_CONNECT (28674)`, `mbedtls` `-0x7280`) — до
-  4 попыток с паузами 1/2/3 с для `prx_1.bin`/add/get subId (удаление — 2);
-  при HTTP-статусе повторов нет. `add` идемпотентен: email фиксируется до
-  первой попытки, при `success:false` всё равно делается `get/<email>`.
-  В UI показывать этап (`(add)`, `(subId)`, `prx_1`) и `ESP_ERR_* (<код>)`.
-- **Scene:** координаты дочерних узлов локальные относительно родителя; не
-  задавать экранные координаты тексту внутри строки истории или диалога.
-- **История:** до 4 записей; 5-я блокируется сообщением лимита; удаление
-  освобождает слот; кнопка `ПОКАЗАТЬ QR` показывает сохранённую ссылку из NVS
-  без обращения к панели и возвращает в историю. На QR яркость 40% и
-  восстанавливается на выходе. Двойной тап по фону — назад.
-- **Настройки (1.2.13+):** главный экран — `СОЗДАТЬ VPN` → `НАСТРОЙКИ` →
-  `ИСТОРИЯ`; поток `ОС (WINDOWS/IPHONE/ANDROID)` → `HAPP/KARING` → QR ссылки
-  скачивания (цветные иконки, Karing `releases/latest`, Happ — asset
-  последнего релиза, iOS — App Store; back шагами).
-- **Перед publish обязателен smoke-тест на устройстве** (открытие PROXY,
-  создание, QR, второе подключение, история, настройки); агент 1.2.6
-  опубликовал прошивку без запуска UI — она падала при входе.
-- QR-часть базового репо: `qrcodegen.c/.h` (Project Nayuki, MIT, без LVGL;
-  `LV_ASSERT` = `assert`) и `uni_qr.c` / `include/uni_qr.h` — не удалять без
-  необходимости. API QR:
-  - `uni_qr_init()` / `uni_qr_deinit()` — рабочие буферы qrcodegen в PSRAM
-    (вызывать из `enter`/`exit`, не на стеке UI-задачи);
-  - `uni_qr_render_rgb565(text, size_px, dst, stride_px)` — QR ECC Medium в
-    RGB565-буфер;
-  - `uni_qr_render_fullscreen(text, dst)` — полный экран 410×502: чёрный фон,
-    белый квадрат 396×396 в (7,53), QR 363×363 в (23,69); `dst` — PSRAM;
-  - для `UiBuilder::image()` — format `0`, stride в байтах (`size_px * 2`);
-    после смены содержимого буфера с тем же указателем — `uni_app_request_redraw()`
-    + полный `uni_app_request_damage(...)`.
-- `components/uni_proxy/CMakeLists.txt` собирает только `uni_qr.c` + `qrcodegen.c`;
-  при добавлении файлов Proxy расширить SRCS/REQUIRES по `docs/PROXY_APP.md`.
-- После любых изменений Proxy: `idf.py build`, прошить по общему правилу и
-  пройти smoke-тест на устройстве.
+- В заводской прошивке 1.3.0 приложение Proxy — только заглушка: плитка
+  `selector` (`PRX` / `SELECTOR`, `ui_generic_app_layout`), без собственного UI
+  и backend.
+- Полная реализация PROXY VPN (`app_proxy.cpp`, `components/uni_prx`,
+  `qr_code.cpp`) осталась в custom-прошивках 1.2.6–1.2.13; в заводской
+  репозиторий её не переносить.
+- Runbook развёртывания/порта: `docs/PROXY_APP.md` (раздел 0 — обязательные
+  уроки развёртывания 1.2.6–1.2.13). Серверная часть — `docs/selector_proxy.md`.
+- Базовая QR-библиотека `components/uni_proxy/` (`qrcodegen.c/.h`,
+  `uni_qr.c` / `include/uni_qr.h`) сохранена: `uni_qr_init/deinit`,
+  `uni_qr_render_rgb565`, `uni_qr_render_fullscreen`; крупные буферы — только
+  в PSRAM, не на стеке UI-задачи (6 КБ).
 
-## 15. CUST и диагностические логи
+## 14. CUST и диагностические логи
 
 - **`CUST`** — отдельное приложение в лаунчере (`components/uni_ui/apps/app_cust.cpp`,
   id `cust`). В первой версии: кнопка `КАСТОМНАЯ ПРОШИВКА` (custom OTA с
@@ -782,11 +719,13 @@ Wi-Fi OTA:
 - **`components/uni_wifi`:** keepalive-API (`uni_wifi_keepalive_acquire/release`,
   `uni_wifi_is_connected`); `uni_wifi_stop()`/deinit при keepalive>0 не рвёт
   активное соединение. Диагностика не должна мешать OTA (пауза при busy/OTA).
-- **Включение только в custom-сборках:** `tools/gen_agent_log_config.py` пишет
-  `components/uni_agent_log/include/uni_agent_log_config.h` (путь в `.gitignore`).
-  Без заголовка компонент выключен (factory/base-сборки не нагружаются).
-  Firmware worker генерирует заголовок перед `idf.py build` (см.
-  `docs/FIRMWARE_EDITOR_DEPLOY.md`).
+- **Диагностика работает в заводской 1.3.0 по умолчанию:** без заголовка
+  `uni_agent_log_config.h` компонент включён (`UNI_AGENT_LOG_ENABLED 1`, URL
+  ingest по умолчанию). `tools/gen_agent_log_config.py` пишет
+  `components/uni_agent_log/include/uni_agent_log_config.h` (путь в `.gitignore`)
+  для переопределения URL в agent-сборках; `--disable` пишет
+  `UNI_AGENT_LOG_ENABLED 0`. Firmware worker генерирует заголовок перед
+  `idf.py build` (см. `docs/FIRMWARE_EDITOR_DEPLOY.md`).
 - Серверная часть, endpoints, SSE, вкладка «Логи часов» и ограничения —
   `docs/AGENT_DEV_PAGE_DEPLOY.md` (разделы 5.5, 6.10, 9.7, 10.5, 14).
   В логи не писать пароли/токены.

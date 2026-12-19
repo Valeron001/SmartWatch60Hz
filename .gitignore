@@ -2,3 +2,4 @@ build/
 sdkconfig
 sdkconfig.old
 managed_components/
+components/uni_agent_log/include/uni_agent_log_config.h

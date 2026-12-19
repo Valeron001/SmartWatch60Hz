@@ -19,7 +19,7 @@ idf_component_register(
                 "assets/wifi_icon.bin"
                 "assets/settings_icon.bin"
     INCLUDE_DIRS "include" "assets"
-    PRIV_REQUIRES uni_display_raw uni_audio uni_imu uni_wifi uni_ttcounter_ble uni_hid_host imu_service tt_counter_imu pay_ticket esp_timer esp_driver_gpio esp_driver_i2c fatfs sdmmc esp_driver_sdmmc esp_driver_sdspi esp_driver_spi nvs_flash log app_update esp_partition
+    PRIV_REQUIRES uni_display_raw uni_audio uni_imu uni_wifi uni_ttcounter_ble uni_hid_host uni_agent_log imu_service tt_counter_imu pay_ticket esp_timer esp_driver_gpio esp_driver_i2c fatfs sdmmc esp_driver_sdmmc esp_driver_sdspi esp_driver_spi nvs_flash log app_update esp_partition
 )
 
 target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--undefined=uni_fonts_brookesia")

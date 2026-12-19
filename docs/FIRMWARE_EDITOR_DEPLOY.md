@@ -401,14 +401,15 @@ GET  /api/v1/firmware/channel?mac=XX:XX:XX:XX:XX:XX
 Алгоритм `compile`:
 
 1. Проверить, что workspace существует и находится внутри `FIRMWARE_WORKSPACES_DIR/<agent>/smartwatch`.
-2. Сгенерировать build-конфиг диагностических логов CUST (только для сборок агента; файл в `.gitignore`):
+2. Сгенерировать build-конфиг диагностических логов CUST (файл в `.gitignore`):
    ```bash
    python3 tools/gen_agent_log_config.py \
      --url "https://control.otattcounter.ru/api/v1/agent-dev/logs/ingest"
    ```
    Создаёт `components/uni_agent_log/include/uni_agent_log_config.h`
-   (`UNI_AGENT_LOG_ENABLED 1`, URL ingest). Без него прошивка собирается с
-   выключенным логированием (factory/base-сборки не нагружаются).
+   (`UNI_AGENT_LOG_ENABLED 1`, URL ingest). В заводской 1.3.0 логирование
+   включено по умолчанию и без заголовка (URL ingest по умолчанию); заголовок
+   нужен для переопределения URL, `--disable` пишет `UNI_AGENT_LOG_ENABLED 0`.
 3. Запустить Docker:
    ```bash
    docker run --rm --name hermes-fw-<agent>-<build_id> \
@@ -652,9 +653,9 @@ curl -s -X POST "https://control.otattcounter.ru/api/v1/firmware/devices/bind" \
 
 Примечание: другие часы, если нажмут OTA, получат только этот общий bootstrap (инфраструктурное обновление). Кастомные изменения им недоступны, пока их MAC не привязан к агенту с собственной сборкой.
 
-### 8.4. CUST и диагностические логи (custom firmware)
+### 8.4. CUST и диагностические логи
 
-В custom-прошивке появляется приложение **CUST** и компонент
+В заводской 1.3.0 и custom-прошивках есть приложение **CUST** и компонент
 `components/uni_agent_log/` для разбора проблем запуска/работы новой прошивки.
 Подробный runbook по серверу и странице — `docs/AGENT_DEV_PAGE_DEPLOY.md`
 (разделы 5.5, 6.10, 9.7, 10.5).
@@ -678,9 +679,10 @@ curl -s -X POST "https://control.otattcounter.ru/api/v1/firmware/devices/bind" \
 - Ingest не требует ключа: агент определяется по MAC из `firmware_devices`
   (непривязанный MAC → 403, часы повторяют с backoff). MAC привязывается
   через `/api/v1/agent-dev/macs/bind` или `/api/v1/firmware/devices/bind`.
-- Источник логов только в custom-сборках: `tools/gen_agent_log_config.py`
-  вызывается в build worker (см. 5.3.4). Для локальной отладки на Windows
-  запустить скрипт вручную перед `idf.py build`.
+- В заводской 1.3.0 логирование включено по умолчанию (без заголовка,
+  ingest URL по умолчанию). `tools/gen_agent_log_config.py` вызывается в build
+  worker (см. 5.3.4) для переопределения URL; `--disable` пишет
+  `UNI_AGENT_LOG_ENABLED 0`.
 - Логи доступны агенту через `X-Firmware-Key`: `GET /api/v1/agent-dev/logs`,
   `GET /api/v1/agent-dev/logs/devices`, `GET /api/v1/agent-dev/logs/stream`
   (SSE, `curl -N`). Не логировать пароли/токены.
