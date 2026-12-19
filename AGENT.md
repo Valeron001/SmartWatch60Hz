@@ -13,7 +13,7 @@
 - OS: ESP-IDF 5.4.4 / FreeRTOS.
 - UI: собственный `uni_ui` на raw `unitem`, **без LVGL**.
 - Основной циферблат: процедурная галактика + Slipstream neon; есть digits-face.
-- Приложения в лаунчере: `ttcounter`, `imu` (IMU BALL), `settings`, `proxy` (сейчас заглушка вместо полного приложения), `agent`, `wifi`, `hidtest` (HID TEST), `cust` (CUST: custom OTA + диагностика логов).
+- Приложения в лаунчере: `ttcounter`, `imu` (IMU BALL), `settings`, `proxy` (сейчас заглушка вместо полного приложения), `agent`, `wifi`, `cust` (CUST: custom OTA + диагностика логов).
 - Pay Ticket — отдельный lock/setup-экран, не плитка лаунчера.
 - `proxy` в заводском репозитории — только заглушка (`selector`/`PRX`/`SELECTOR`); runbook развёртывания/порта — `docs/PROXY_APP.md`. Полная реализация Proxy VPN осталась в custom-прошивках 1.2.6–1.2.13.
 - NVS хранит экран/циферблат; BOOT GPIO0 выключает питание через AXP2101.
@@ -654,33 +654,10 @@ Wi-Fi OTA:
 - Любое изменение Kconfig дублировать в оба файла: `sdkconfig.defaults` и
   `sdkconfig` (в `sdkconfig` заменить строку `# CONFIG_X is not set` на
   `CONFIG_X=y`; для числовых — `CONFIG_X=<n>`).
-- Legacy-имена из `components/bt/sdkconfig.rename` (например
-  `CONFIG_GATTC_ENABLE` → `CONFIG_BT_GATTC_ENABLE`) попадают в `sdkconfig`
-  отдельными строками — при включении GATTC обновлять обе.
-- Проверка применения: после compile убедиться, что код под
-  `#if CONFIG_...` реально скомпилирован (например `esp_hidh_gattc_event_handler`
-  доступен только при `CONFIG_GATTC_ENABLE`).
+- Проверка применения: после compile убедиться, что нужные опции реально
+  попали в `sdkconfig` и код под `#if CONFIG_...` скомпилирован.
 
-## 12. BLE HID-хост (приложение HID TEST)
-
-- Компонент `components/uni_hid_host/` — Bluedroid + `esp_hid` (HOGP central),
-  lazy init по правилу раздела 8 (`uni_hid_host_acquire/release`).
-- Скан: собственный GAP active scan (12 с, автоперезапуск), список до 4
-  устройств. `esp_hidh_dev_open()` вызывать только из задачи `uni_hid`
-  (внутри блокирующее ожидание событий GATTC — нельзя из callback).
-- GATTC callback — обёртка: `ESP_GATTC_CONNECT_EVT` →
-  `esp_ble_set_encryption(ESP_BLE_SEC_ENCRYPT)`, затем форвард в
-  `esp_hidh_gattc_event_handler`. Безопасность: `ESP_LE_AUTH_REQ_SC_BOND`,
-  `ESP_IO_CAP_NONE` (Just Works), на `ESP_GAP_BLE_SEC_REQ_EVT` отвечать
-  `esp_ble_gap_security_rsp(..., true)`.
-- `ESP_HIDH_CLOSE_EVENT` → обязательно `esp_hidh_dev_free()`.
-- Приложение `HID TEST` (`app_hid.cpp`, id `hidtest`): скан, тап по строке —
-  connect, кнопки SCAN/DISCONNECT, показ usage/Report ID/len/hex/декода и
-  счётчиков RX/PRESS. Декод keycode: 0x28 ENTER, 0x80 VOL+, 0x81 VOL- и др.
-- AB Shutter 3 (BLE HOGP): кнопка iOS → Volume Up, кнопка Android → Enter
-  (у части ревизий — Enter + Volume Up).
-
-## 13. Proxy (заводская заглушка) и документация
+## 12. Proxy (заводская заглушка) и документация
 
 - В заводской прошивке 1.3.0 приложение Proxy — только заглушка: плитка
   `selector` (`PRX` / `SELECTOR`, `ui_generic_app_layout`), без собственного UI
@@ -695,7 +672,7 @@ Wi-Fi OTA:
   `uni_qr_render_rgb565`, `uni_qr_render_fullscreen`; крупные буферы — только
   в PSRAM, не на стеке UI-задачи (6 КБ).
 
-## 14. CUST и диагностические логи
+## 13. CUST и диагностические логи
 
 - **`CUST`** — отдельное приложение в лаунчере (`components/uni_ui/apps/app_cust.cpp`,
   id `cust`). В первой версии: кнопка `КАСТОМНАЯ ПРОШИВКА` (custom OTA с
