@@ -13,7 +13,7 @@
 - OS: ESP-IDF 5.4.4 / FreeRTOS.
 - UI: собственный `uni_ui` на raw `unitem`, **без LVGL**.
 - Основной циферблат: процедурная галактика + Slipstream neon; есть digits-face.
-- Приложения в лаунчере: `ttcounter`, `imu` (IMU BALL), `settings`, `proxy` (сейчас заглушка вместо полного приложения), `agent`, `wifi`, `hidtest` (HID TEST).
+- Приложения в лаунчере: `ttcounter`, `imu` (IMU BALL), `settings`, `proxy` (сейчас заглушка вместо полного приложения), `agent`, `wifi`, `hidtest` (HID TEST), `cust` (CUST: custom OTA + диагностика логов).
 - Pay Ticket — отдельный lock/setup-экран, не плитка лаунчера.
 - `proxy` должен быть полным портом `Selector_proxy_app` из Brookesia по `docs/PROXY_APP.md` (VPN через 3x-ui, QR, история).
 - NVS хранит экран/циферблат; BOOT GPIO0 выключает питание через AXP2101.
@@ -702,3 +702,36 @@ Wi-Fi OTA:
   при добавлении файлов Proxy расширить список SRCS/REQUIRES по `docs/PROXY_APP.md`,
   сохранив QR-исходники.
 - После любых изменений Proxy: `idf.py build`, затем прошить по общему правилу.
+
+## 15. CUST и диагностические логи
+
+- **`CUST`** — отдельное приложение в лаунчере (`components/uni_ui/apps/app_cust.cpp`,
+  id `cust`). В первой версии: кнопка `КАСТОМНАЯ ПРОШИВКА` (custom OTA с
+  прогрессом) и кнопка/тумблер `ДИАГНОСТИКА ЛОГОВ`. Wi‑Fi берётся из
+  сохранённых credentials (настраиваются в `WI-FI OTA`); если их нет — показывать
+  подсказку, свой экран скана/пароля в CUST не дублировать.
+- **Логи пишутся всегда в RAM + NVS, но Wi‑Fi в обычной работе НЕ поднимается.**
+  `components/uni_agent_log/` перехватывает `esp_log` в PSRAM-кольцо и
+  коалесцированно сбрасывает хвост в NVS (`namespace crashlog`, без изменения
+  `partitions.csv`). После падения/перезагрузки прошлый хвост поднимается с
+  флагом `prev=true` + строка `RESET reason=...`. Panic-backtrace ROM не
+  перехватывается.
+- **Передача логов — только по кнопке в CUST.** Сессия диагностики:
+  `uni_wifi_keepalive_acquire()` → подключение по сохранённым credentials →
+  отправка буфера (prev + текущий) и live-батчей на
+  `POST https://control.otattcounter.ru/api/v1/agent-dev/logs/ingest` (по MAC,
+  без ключа; сервер ищет `agent_id` в `firmware_devices`). Сессия живёт в фоне
+  после выхода из CUST и авто-останавливается через 10 минут или по кнопке;
+  после остановки `uni_wifi_keepalive_release()` гасит Wi‑Fi, если он больше
+  никому не нужен.
+- **`components/uni_wifi`:** keepalive-API (`uni_wifi_keepalive_acquire/release`,
+  `uni_wifi_is_connected`); `uni_wifi_stop()`/deinit при keepalive>0 не рвёт
+  активное соединение. Диагностика не должна мешать OTA (пауза при busy/OTA).
+- **Включение только в custom-сборках:** `tools/gen_agent_log_config.py` пишет
+  `components/uni_agent_log/include/uni_agent_log_config.h` (путь в `.gitignore`).
+  Без заголовка компонент выключен (factory/base-сборки не нагружаются).
+  Firmware worker генерирует заголовок перед `idf.py build` (см.
+  `docs/FIRMWARE_EDITOR_DEPLOY.md`).
+- Серверная часть, endpoints, SSE, вкладка «Логи часов» и ограничения —
+  `docs/AGENT_DEV_PAGE_DEPLOY.md` (разделы 5.5, 6.10, 9.7, 10.5, 14).
+  В логи не писать пароли/токены.

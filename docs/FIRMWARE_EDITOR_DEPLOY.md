@@ -389,7 +389,15 @@ GET  /api/v1/firmware/channel?mac=XX:XX:XX:XX:XX:XX
 Алгоритм `compile`:
 
 1. Проверить, что workspace существует и находится внутри `FIRMWARE_WORKSPACES_DIR/<agent>/smartwatch`.
-2. Запустить Docker:
+2. Сгенерировать build-конфиг диагностических логов CUST (только для сборок агента; файл в `.gitignore`):
+   ```bash
+   python3 tools/gen_agent_log_config.py \
+     --url "https://control.otattcounter.ru/api/v1/agent-dev/logs/ingest"
+   ```
+   Создаёт `components/uni_agent_log/include/uni_agent_log_config.h`
+   (`UNI_AGENT_LOG_ENABLED 1`, URL ingest). Без него прошивка собирается с
+   выключенным логированием (factory/base-сборки не нагружаются).
+3. Запустить Docker:
    ```bash
    docker run --rm --name hermes-fw-<agent>-<build_id> \
      -v <workspace>:/project \
@@ -401,9 +409,9 @@ GET  /api/v1/firmware/channel?mac=XX:XX:XX:XX:XX:XX
      espressif/idf:v5.4.4 \
      bash -lc 'set -e; . /opt/esp/idf/export.sh; idf.py build'
    ```
-3. Считать `build/project_description.json`, проверить `project_version`.
-4. Скопировать `build/smartwatch_60hz.bin`, `build/project_description.json`, `sdkconfig` и лог в artifact-dir.
-5. Записать SHA256, размер, статус.
+4. Считать `build/project_description.json`, проверить `project_version`.
+5. Скопировать `build/smartwatch_60hz.bin`, `build/project_description.json`, `sdkconfig` и лог в artifact-dir.
+6. Записать SHA256, размер, статус.
 
 Алгоритм `publish`:
 
@@ -624,6 +632,39 @@ curl -s -X POST "https://control.otattcounter.ru/api/v1/firmware/devices/bind" \
 6. Все последующие кастомные сборки публиковать только через API в `/firmware/<agent>/...`.
 
 Примечание: другие часы, если нажмут OTA, получат только этот общий bootstrap (инфраструктурное обновление). Кастомные изменения им недоступны, пока их MAC не привязан к агенту с собственной сборкой.
+
+### 8.4. CUST и диагностические логи (custom firmware)
+
+В custom-прошивке появляется приложение **CUST** и компонент
+`components/uni_agent_log/` для разбора проблем запуска/работы новой прошивки.
+Подробный runbook по серверу и странице — `docs/AGENT_DEV_PAGE_DEPLOY.md`
+(разделы 5.5, 6.10, 9.7, 10.5).
+
+Правила:
+
+- В обычной работе Wi‑Fi не поднимается; перехват ESP_LOG идёт в RAM-буфер
+  (PSRAM) + компактный журнал в существующей NVS (`namespace crashlog`, без
+  изменения `partitions.csv`). Журнал переживает падение/перезагрузку
+  (хвост логов прошлого запуска + `RESET reason=...`), но не хранит
+  panic-backtrace ROM и может терять последние ~0.5–1 с до падения.
+- В CUST есть:
+  - кнопка **`КАСТОМНАЯ ПРОШИВКА`** — custom OTA с прогрессом (по сохранённым
+    в `WI-FI OTA` credentials; если их нет — подсказка настроить Wi‑Fi);
+  - кнопка/тумблер **`ДИАГНОСТИКА ЛОГОВ`** — запускает сессию: подключение
+    Wi‑Fi по сохранённым credentials, отправка RAM-буфера (включая `prev=true`)
+    и live-батчей на `POST https://control.otattcounter.ru/api/v1/agent-dev/logs/ingest`.
+- Сессия диагностики работает в фоне после выхода из CUST, авто-стоп через
+  10 минут или по кнопке; после остановки Wi‑Fi гасится (через
+  `uni_wifi_keepalive_acquire/release`).
+- Ingest не требует ключа: агент определяется по MAC из `firmware_devices`
+  (непривязанный MAC → 403, часы повторяют с backoff). MAC привязывается
+  через `/api/v1/agent-dev/macs/bind` или `/api/v1/firmware/devices/bind`.
+- Источник логов только в custom-сборках: `tools/gen_agent_log_config.py`
+  вызывается в build worker (см. 5.3.4). Для локальной отладки на Windows
+  запустить скрипт вручную перед `idf.py build`.
+- Логи доступны агенту через `X-Firmware-Key`: `GET /api/v1/agent-dev/logs`,
+  `GET /api/v1/agent-dev/logs/devices`, `GET /api/v1/agent-dev/logs/stream`
+  (SSE, `curl -N`). Не логировать пароли/токены.
 
 ---
 

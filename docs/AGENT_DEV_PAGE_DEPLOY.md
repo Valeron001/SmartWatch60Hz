@@ -18,7 +18,8 @@
 - заявки на доработку агенту;
 - UI-токены, тема, каталог виджетов и паттернов;
 - интерактивный предпросмотр экранов до прошивки;
-- devlog агента: что изменено и что проверить.
+- devlog агента: что изменено и что проверить;
+- диагностические логи часов (CUST) в реальном времени: история, устройства, live-поток SSE.
 
 Страница обслуживается Control Plane и доступна по адресу:
 
@@ -39,16 +40,23 @@ Browser (владелец агента)
 Control Plane (FastAPI)
    ├── /ui/agent-dev                  HTML/CSS/JS
    ├── /ui/agent-dev/assets/*         статические файлы
-   ├── /api/v1/agent-dev/*            dev-token API
-   │      ├── overview / builds / logs / diff / docs
-   │      ├── theme / screens / devlog / previews
-   │      ├── actions/compile|publish
-   │      ├── macs/bind
-   │      └── requests
-   └── firmware service (из FIRMWARE_EDITOR_DEPLOY)
+    ├── /api/v1/agent-dev/*            dev-token API
+    │      ├── overview / builds / logs / diff / docs
+    │      ├── theme / screens / devlog / previews
+    │      ├── logs/*                  логи часов: ingest / history / stream / devices
+    │      ├── actions/compile|publish
+    │      ├── macs/bind
+    │      └── requests
+    └── firmware service (из FIRMWARE_EDITOR_DEPLOY)
           ├── workspace/<agent>/smartwatch
           ├── firmware_builds / firmware_devices
           └── docker IDF → OTA
+
+Часы (CUST, custom firmware)
+    │  RAM-буфер + компактный журнал в NVS (без Wi‑Fi в обычной работе)
+    │  кнопка «Диагностика логов» в CUST → Wi‑Fi → POST /logs/ingest
+    ▼
+Control Plane ── SQLite agent_dev_device_logs ── SSE /logs/stream ── Browser
 ```
 
 Принципы:
@@ -58,6 +66,7 @@ Control Plane (FastAPI)
 - **Действия выполняются сервером** от имени агента: compile/publish, MAC bind, theme write.
 - **Агент и страница используют общий workspace** и один build queue.
 - **Превью — приблизительное** (Canvas по JSON). Точный рендер прошивки — отдельный этап 3.
+- **Логи часов — по требованию.** В обычной работе часы не поднимают Wi‑Fi и не отправляют логи; передача идёт только во время диагностической сессии из приложения CUST (до 10 минут).
 
 ---
 
@@ -153,6 +162,7 @@ print(f"https://control.otattcounter.ru/ui/agent-dev?token={token}")
 
 - Rate limit на compile/publish: 1 активная сборка, cooldown 60 с, дневной лимит.
 - Rate limit на theme/screens/requests: например, 30 записей/час.
+- Приём логов часов идёт **по MAC без ключа**: `POST /logs/ingest` принимает только MAC, привязанный в `firmware_devices` (иначе 403). Лимиты: тело ≤ 64 КБ, ≤ 200 строк, строка ≤ 2000 символов, rate limit по MAC/IP; для чувствительных логов позже можно добавить per-device token.
 - Файловые endpoints: только workspace агента; запрет `..`, `.env`, `.git/`, `build/`, `managed_components/`; лимит размера 256 КБ на файл.
 - Preview assets: только PNG/JPEG/WebP; SVG — как вложение или после санитизации.
 - Markdown: серверный `markdown` + `bleach`.
@@ -197,9 +207,11 @@ UI-файлы читаются с host-пути `/opt/hermes_backend/control-pla
 
 ```python
 from fastapi import APIRouter, Depends, Request, Response, HTTPException, Header
-from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, RedirectResponse
+from fastapi.responses import (HTMLResponse, JSONResponse, FileResponse,
+                               RedirectResponse, StreamingResponse)
 from pathlib import Path
-import hashlib, hmac, html, json, os, secrets, sqlite3, subprocess, time
+from collections import defaultdict, deque
+import asyncio, hashlib, hmac, html, json, os, re, secrets, sqlite3, subprocess, time
 import httpx
 
 router = APIRouter()
@@ -382,6 +394,11 @@ GET  /api/v1/agent-dev/screens/{name}
 GET  /api/v1/agent-dev/devlog
 GET  /api/v1/agent-dev/assets
 GET  /api/v1/agent-dev/assets/{name}
+POST /api/v1/agent-dev/logs/ingest
+GET  /api/v1/agent-dev/logs
+GET  /api/v1/agent-dev/logs/stream
+GET  /api/v1/agent-dev/logs/devices
+DELETE /api/v1/agent-dev/logs
 GET  /api/v1/agent-dev/macs
 POST /api/v1/agent-dev/macs/bind
 DELETE /api/v1/agent-dev/macs/{mac}
@@ -612,6 +629,332 @@ def get_asset(name: str, agent_id: str = Depends(dev_agent)):
     return FileResponse(p)
 ```
 
+#### Логи часов (CUST)
+
+Прошивка (custom build) в обычной работе Wi‑Fi не поднимает: логи пишутся в
+RAM-буфер (PSRAM) и компактный журнал в NVS. Пользователь открывает приложение
+**CUST** и включает «Диагностику логов»: часы подключаются к сохранённой Wi‑Fi
+сети, отправляют накопленный буфер (включая логи прошлого запуска с `prev=true`)
+и далее шлют live-батчи. Сессия работает в фоне до 10 минут или до ручного
+выключения в CUST. Сервер принимает логи **по MAC без ключа** и раскладывает их
+по агенту через `firmware_devices`.
+
+Формат запроса часов:
+
+```json
+{
+  "mac": "aa:bb:cc:dd:ee:ff",
+  "fw": "1.2.6",
+  "seq": 12,
+  "dropped": 0,
+  "lines": [
+    {"t": 12345, "lvl": "I", "tag": "UNI_WIFI", "msg": "got IP: 192.168.1.5", "prev": false},
+    {"t": 900, "lvl": "E", "tag": "MAIN", "msg": "reset reason: PANIC", "prev": true}
+  ]
+}
+```
+
+Таблица (создаётся в `ensure_dev_tables()`, см. раздел Requests):
+
+```sql
+CREATE TABLE IF NOT EXISTS agent_dev_device_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    mac TEXT NOT NULL,
+    fw TEXT,
+    device_t_ms INTEGER,
+    level TEXT NOT NULL DEFAULT 'I',
+    tag TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL,
+    prev_boot INTEGER NOT NULL DEFAULT 0,
+    received_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_dev_device_logs_agent_mac_id
+    ON agent_dev_device_logs(agent_id, mac, id);
+```
+
+Константы и in-memory pub/sub (Control Plane работает в один uvicorn worker):
+
+```python
+LOG_MAX_BODY = 64 * 1024
+LOG_MAX_LINES = 200
+LOG_MAX_MSG = 2000
+LOG_KEEP_PER_MAC = 10000
+LOG_ONLINE_S = 20
+LOG_HEARTBEAT_S = 15
+LOG_SUB_QUEUE = 2000
+
+_log_subs: dict[str, set[asyncio.Queue]] = defaultdict(set)
+_log_rate: dict[str, deque] = defaultdict(deque)
+
+def _log_rate_ok(mac: str, limit: int = 30) -> bool:
+    now = time.time()
+    q = _log_rate[mac]
+    while q and now - q[0] > 1.0:
+        q.popleft()
+    if len(q) >= limit:
+        return False
+    q.append(now)
+    return True
+
+def _log_columns() -> str:
+    return ("id, mac, fw, device_t_ms AS t, received_at AS ts, "
+            "level AS lvl, tag, message AS msg, prev_boot AS prev")
+
+def _log_to_subs(agent_id: str, item: dict):
+    for q in list(_log_subs.get(agent_id, ())):
+        try:
+            q.put_nowait(item)
+        except asyncio.QueueFull:
+            try:
+                q.get_nowait()
+                q.put_nowait(item)
+            except Exception:
+                pass
+```
+
+Ingest (публичный, только по MAC; без cookie и без CSRF):
+
+```python
+@router.post("/api/v1/agent-dev/logs/ingest")
+async def ingest_logs(request: Request):
+    raw = await request.body()
+    if len(raw) > LOG_MAX_BODY:
+        raise HTTPException(413, "payload too large")
+    try:
+        body = json.loads(raw)
+    except Exception:
+        raise HTTPException(400, "bad json")
+    mac = _norm_mac(body.get("mac"))
+    conn = _db()
+    row = conn.execute(
+        "SELECT agent_id FROM firmware_devices WHERE mac=?", (mac,)).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(403, "mac not bound")
+    agent_id = row["agent_id"]
+    if not _log_rate_ok(mac):
+        conn.close()
+        raise HTTPException(429, "rate limit")
+    lines = body.get("lines")
+    if not isinstance(lines, list) or not lines:
+        conn.close()
+        raise HTTPException(400, "lines required")
+    if len(lines) > LOG_MAX_LINES:
+        conn.close()
+        raise HTTPException(400, "too many lines")
+    fw = str(body.get("fw") or "")[:64]
+    now = time.time()
+    stored = []
+    cur = conn.cursor()
+    for item in lines:
+        if not isinstance(item, dict):
+            continue
+        msg = str(item.get("msg") or "")[:LOG_MAX_MSG].replace("\x00", "")
+        lvl = str(item.get("lvl") or "I")[:1].upper()
+        if lvl not in ("E", "W", "I", "D", "V"):
+            lvl = "I"
+        tag = str(item.get("tag") or "")[:32]
+        try:
+            t = int(item.get("t") or 0)
+        except (TypeError, ValueError):
+            t = 0
+        prev = 1 if item.get("prev") else 0
+        cur.execute(
+            "INSERT INTO agent_dev_device_logs"
+            "(agent_id,mac,fw,device_t_ms,level,tag,message,prev_boot,received_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (agent_id, mac, fw, t, lvl, tag, msg, prev, now),
+        )
+        stored.append({
+            "id": cur.lastrowid, "mac": mac, "fw": fw, "t": t,
+            "ts": now, "lvl": lvl, "tag": tag, "msg": msg, "prev": prev,
+        })
+    conn.commit()
+    conn.execute(
+        "DELETE FROM agent_dev_device_logs WHERE agent_id=? AND mac=? AND id < ("
+        "SELECT COALESCE(MAX(id), 0) - ? FROM agent_dev_device_logs"
+        " WHERE agent_id=? AND mac=?)",
+        (agent_id, mac, LOG_KEEP_PER_MAC, agent_id, mac),
+    )
+    conn.commit()
+    conn.close()
+    for line in stored:
+        _log_to_subs(agent_id, line)
+    return {"ok": True, "accepted": len(stored)}
+```
+
+Для продакшена прунинг лучше вынести в периодическую задачу/каждый N-й запрос,
+чтобы не делать `DELETE` на каждый батч.
+
+История (`dev_agent`: cookie страницы или `X-Firmware-Key` агента):
+
+```python
+@router.get("/api/v1/agent-dev/logs")
+def get_logs(mac: str | None = None, since_id: int = 0, limit: int = 200,
+             level: str | None = None, q: str | None = None,
+             agent_id: str = Depends(dev_agent)):
+    limit = min(max(limit, 1), 1000)
+    cond = ["agent_id=?", "id>?"]
+    args = [agent_id, since_id]
+    if mac:
+        cond.append("mac=?")
+        args.append(_norm_mac(mac))
+    if level:
+        lv = level.strip().upper()[:1]
+        if lv in ("E", "W", "I", "D", "V"):
+            cond.append("level=?")
+            args.append(lv)
+    if q:
+        cond.append("message LIKE ?")
+        args.append(f"%{q[:100]}%")
+    sql = (f"SELECT {_log_columns()} FROM agent_dev_device_logs WHERE "
+           + " AND ".join(cond) + " ORDER BY id DESC LIMIT ?")
+    args.append(limit)
+    conn = _db()
+    rows = [dict(r) for r in conn.execute(sql, args).fetchall()]
+    conn.close()
+    rows.reverse()
+    return {"lines": rows, "last_id": rows[-1]["id"] if rows else since_id}
+```
+
+Live-поток SSE (`dev_agent`; браузер использует cookie, агент — `X-Firmware-Key`
+и `curl -N`). При реконнекте браузер шлёт `Last-Event-ID`, сервер добирает
+пропущенные строки из БД и продолжает live:
+
+```python
+@router.get("/api/v1/agent-dev/logs/stream")
+async def stream_logs(request: Request, mac: str | None = None,
+                      since_id: int | None = None,
+                      agent_id: str = Depends(dev_agent)):
+    if mac:
+        mac = _norm_mac(mac)
+    try:
+        last_id = int(request.headers.get("last-event-id") or since_id or 0)
+    except ValueError:
+        last_id = 0
+    queue: asyncio.Queue = asyncio.Queue(maxsize=LOG_SUB_QUEUE)
+    _log_subs[agent_id].add(queue)
+
+    async def gen():
+        seen = last_id
+        try:
+            yield "retry: 3000\n\n"
+            cond = ["agent_id=?", "id>?"]
+            args = [agent_id, last_id]
+            if mac:
+                cond.append("mac=?")
+                args.append(mac)
+            conn = _db()
+            rows = [dict(r) for r in conn.execute(
+                f"SELECT {_log_columns()} FROM agent_dev_device_logs WHERE "
+                + " AND ".join(cond) + " ORDER BY id ASC LIMIT 500", args)]
+            conn.close()
+            for r in rows:
+                seen = max(seen, r["id"])
+                yield f"id: {r['id']}\nevent: log\ndata: {json.dumps(r, ensure_ascii=False)}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    item = await asyncio.wait_for(queue.get(),
+                                                  timeout=LOG_HEARTBEAT_S)
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+                    continue
+                if item.get("cleared"):
+                    yield "event: cleared\ndata: {}\n\n"
+                    continue
+                if item.get("id", 0) <= seen:
+                    continue
+                if mac and item.get("mac") != mac:
+                    continue
+                seen = max(seen, item["id"])
+                yield (f"id: {item['id']}\nevent: log\n"
+                       f"data: {json.dumps(item, ensure_ascii=False)}\n\n")
+        finally:
+            _log_subs[agent_id].discard(queue)
+
+    return StreamingResponse(
+        gen(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                 "Connection": "keep-alive"})
+```
+
+Устройства (для селектора и online-индикатора):
+
+```python
+@router.get("/api/v1/agent-dev/logs/devices")
+def log_devices(agent_id: str = Depends(dev_agent)):
+    conn = _db()
+    bound = [r["mac"] for r in conn.execute(
+        "SELECT mac FROM firmware_devices WHERE agent_id=? ORDER BY mac",
+        (agent_id,)).fetchall()]
+    stats = {r["mac"]: dict(r) for r in conn.execute(
+        "SELECT mac, COUNT(*) AS lines, MAX(id) AS last_id, "
+        "MAX(received_at) AS last_seen FROM agent_dev_device_logs "
+        "WHERE agent_id=? GROUP BY mac", (agent_id,)).fetchall()}
+    last_fw = {r["mac"]: r["fw"] for r in conn.execute(
+        "SELECT l.mac, "
+        "(SELECT fw FROM agent_dev_device_logs l2 "
+        " WHERE l2.agent_id=l.agent_id AND l2.mac=l.mac "
+        " ORDER BY l2.id DESC LIMIT 1) AS fw "
+        "FROM agent_dev_device_logs l WHERE l.agent_id=? GROUP BY l.mac",
+        (agent_id,)).fetchall()}
+    conn.close()
+    now = time.time()
+    out = []
+    for mac in bound:
+        s = stats.get(mac, {})
+        last_seen = s.get("last_seen")
+        out.append({
+            "mac": mac, "fw": last_fw.get(mac) or "",
+            "lines": s.get("lines", 0), "last_id": s.get("last_id", 0),
+            "last_seen": last_seen,
+            "online": bool(last_seen and now - last_seen < LOG_ONLINE_S),
+        })
+    return {"devices": out, "now": now}
+```
+
+Очистка (CSRF, как остальные браузерные действия):
+
+```python
+@router.delete("/api/v1/agent-dev/logs")
+def clear_logs(request: Request, mac: str | None = None,
+               agent_id: str = Depends(dev_agent)):
+    check_csrf(request)
+    conn = _db()
+    if mac:
+        mac = _norm_mac(mac)
+        conn.execute(
+            "DELETE FROM agent_dev_device_logs WHERE agent_id=? AND mac=?",
+            (agent_id, mac))
+    else:
+        conn.execute(
+            "DELETE FROM agent_dev_device_logs WHERE agent_id=?", (agent_id,))
+    conn.commit()
+    conn.close()
+    for q in list(_log_subs.get(agent_id, ())):
+        try:
+            q.put_nowait({"cleared": True, "mac": mac})
+        except asyncio.QueueFull:
+            pass
+    return {"cleared": True}
+```
+
+Ограничения и примечания:
+
+- `POST /logs/ingest` не использует `dev_agent`/cookies и не проверяет CSRF:
+  аутентификация — привязка MAC в `firmware_devices`. MAC можно подделать;
+  для чувствительных данных позже добавить per-device token (`X-Log-Key`).
+- Очереди SSE живут в памяти процесса; Control Plane должен работать в один
+  worker. При рестарте Control Plane live-подписки рвутся, EventSource
+  переподключится и доберёт историю из SQLite.
+- Ответ ingest `403 mac not bound` часы считают временной ошибкой и повторяют с
+  backoff (батч не теряется, пока MAC не привяжут).
+- Не логировать в прошивке пароли/токены; при необходимости маскировать на
+  сервере.
+
 #### MAC
 
 ```python
@@ -694,6 +1037,20 @@ def ensure_dev_tables():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE TABLE IF NOT EXISTS agent_dev_device_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            agent_id TEXT NOT NULL,
+            mac TEXT NOT NULL,
+            fw TEXT,
+            device_t_ms INTEGER,
+            level TEXT NOT NULL DEFAULT 'I',
+            tag TEXT NOT NULL DEFAULT '',
+            message TEXT NOT NULL,
+            prev_boot INTEGER NOT NULL DEFAULT 0,
+            received_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_dev_device_logs_agent_mac_id
+            ON agent_dev_device_logs(agent_id, mac, id);
     """)
     conn.commit()
     conn.close()
@@ -828,6 +1185,7 @@ Admin-ключ не должен попадать на страницу; endpoin
       <button data-tab="design">Дизайн</button>
       <button data-tab="docs">Документы</button>
       <button data-tab="device">Часы / OTA</button>
+      <button data-tab="logs">Логи часов</button>
       <button data-tab="requests">Заявки</button>
     </nav>
   </aside>
@@ -847,6 +1205,25 @@ Admin-ключ не должен попадать на страницу; endpoin
     </section>
     <section id="tab-docs" class="tab">...</section>
     <section id="tab-device" class="tab">...</section>
+    <section id="tab-logs" class="tab">
+      <div class="log-toolbar">
+        <label>Устройство <select id="log-device"></select></label>
+        <span id="log-status" class="log-status offline">OFFLINE</span>
+        <button id="log-pause">Pause</button>
+        <label><input type="checkbox" id="log-autoscroll" checked> Auto-scroll</label>
+        <select id="log-level">
+          <option value="">Все</option>
+          <option value="E">ERROR</option>
+          <option value="W">WARN</option>
+          <option value="I">INFO</option>
+          <option value="D">DEBUG</option>
+        </select>
+        <input id="log-search" placeholder="Поиск...">
+        <button id="log-clear">Очистить</button>
+        <span id="log-count">0</span>
+      </div>
+      <div id="log-view" class="log-view" aria-live="polite"></div>
+    </section>
     <section id="tab-requests" class="tab">...</section>
   </main>
 
@@ -1049,6 +1426,198 @@ function renderScreen(canvas, screen, theme) {
 
 Страница показывает markdown; агент обязан обновлять файл после каждой значимой сборки.
 
+### 6.10. Логи часов (live)
+
+Вкладка `logs` показывает историю и live-поток диагностических логов из CUST.
+Логи приходят только во время активной диагностической сессии на часах, поэтому
+вкладка должна уметь показывать «ожидание» и статус устройства.
+
+Поведение `agent_dev.js`:
+
+- при открытии вкладки `logs`:
+  1. запросить `GET /logs/devices`, заполнить `#log-device` (MAC + версия + online);
+  2. выбрать текущий MAC (или первый привязанный);
+  3. загрузить историю `GET /logs?mac=<mac>&limit=500`, отрисовать;
+  4. открыть `EventSource` на `/logs/stream?mac=<mac>`;
+  5. периодически (раз в 10 с) обновлять список устройств/online;
+- при уходе с вкладки/закрытии страницы закрывать `EventSource`;
+- `event: log` — добавить строку; `event: cleared` — очистить экран;
+- переподключение SSE — автоматическое (`EventSource` шлёт `Last-Event-ID`,
+  сервер добирает пропущенные строки из БД);
+- Pause накапливает входящие строки в памяти (с лимитом), Resume дорисовывает;
+- фильтры level/поиск применяются на клиенте; строки, не прошедшие фильтр,
+  остаются в буфере до смены фильтра;
+- ограничить DOM последними ~5000 строками; рисовать через `textContent`,
+  не через `innerHTML`;
+- строки с `prev: true` (логи предыдущего запуска из NVS-журнала) помечать
+  бейджем `PREV`.
+
+Пример `agent_dev.js`:
+
+```javascript
+const logState = {
+  mac: "", es: null, paused: false, lines: [], pending: [],
+  lastId: 0, autoScroll: true, devicesTimer: null, maxLines: 5000
+};
+
+function logAllowed(line) {
+  const lvl = document.querySelector("#log-level").value;
+  const q = document.querySelector("#log-search").value.trim().toLowerCase();
+  if (lvl && line.lvl !== lvl) return false;
+  if (q && !(`${line.tag} ${line.msg}`.toLowerCase().includes(q))) return false;
+  return true;
+}
+
+function logRenderLine(line) {
+  const el = document.createElement("div");
+  el.className = `log-line lvl-${(line.lvl || "I").toLowerCase()}`;
+  const ts = new Date((line.ts || 0) * 1000).toLocaleTimeString();
+  el.textContent =
+    `${ts} ${line.prev ? "[PREV] " : ""}${line.lvl}/${line.tag}: ${line.msg}`;
+  if (!logAllowed(line)) el.style.display = "none";
+  return el;
+}
+
+function logAppend(line, force = false) {
+  if (logState.paused && !force) {
+    logState.pending.push(line);
+    if (logState.pending.length > 2000) logState.pending.shift();
+    return;
+  }
+  logState.lines.push(line);
+  if (logState.lines.length > logState.maxLines) logState.lines.shift();
+  const view = document.getElementById("log-view");
+  view.appendChild(logRenderLine(line));
+  while (view.childElementCount > logState.maxLines) view.firstChild.remove();
+  const count = document.getElementById("log-count");
+  if (count) count.textContent = String(logState.lines.length);
+  if (logState.autoScroll) view.scrollTop = view.scrollHeight;
+}
+
+function logApplyFilter() {
+  const view = document.getElementById("log-view");
+  view.replaceChildren(...logState.lines.map(logRenderLine));
+  if (logState.autoScroll) view.scrollTop = view.scrollHeight;
+}
+
+function logStopStream() {
+  if (logState.es) { logState.es.close(); logState.es = null; }
+  if (logState.devicesTimer) { clearInterval(logState.devicesTimer); logState.devicesTimer = null; }
+}
+
+async function logLoadDevices() {
+  const data = await api("/logs/devices");
+  const sel = document.getElementById("log-device");
+  const current = sel.value;
+  sel.replaceChildren(...data.devices.map(d => {
+    const o = document.createElement("option");
+    o.value = d.mac;
+    o.textContent = `${d.mac}${d.fw ? " / " + d.fw : ""}${d.online ? " ●" : ""}`;
+    return o;
+  }));
+  if (current && [...sel.options].some(o => o.value === current)) sel.value = current;
+  const dev = data.devices.find(d => d.mac === sel.value);
+  const st = document.getElementById("log-status");
+  st.textContent = dev && dev.online ? "ONLINE" : "OFFLINE";
+  st.className = "log-status " + (dev && dev.online ? "online" : "offline");
+  return sel.value;
+}
+
+async function logStartStream(mac) {
+  logStopStream();
+  logState.mac = mac;
+  logState.lines = [];
+  logState.pending = [];
+  logState.lastId = 0;
+  document.getElementById("log-view").replaceChildren();
+  const hist = await api(`/logs?mac=${encodeURIComponent(mac)}&limit=500`);
+  hist.lines.forEach(l => { logState.lastId = Math.max(logState.lastId, l.id); logAppend(l); });
+  const es = new EventSource(`${API}/logs/stream?mac=${encodeURIComponent(mac)}`);
+  logState.es = es;
+  es.addEventListener("log", ev => {
+    const line = JSON.parse(ev.data);
+    logState.lastId = Math.max(logState.lastId, line.id || 0);
+    logAppend(line);
+  });
+  es.addEventListener("cleared", () => {
+    logState.lines = []; logState.pending = [];
+    document.getElementById("log-view").replaceChildren();
+  });
+  es.onopen = () => {
+    const st = document.getElementById("log-status");
+    st.textContent = "LIVE"; st.className = "log-status online";
+  };
+  es.onerror = () => {
+    const st = document.getElementById("log-status");
+    st.textContent = "RECONNECT"; st.className = "log-status offline";
+    /* EventSource переподключится сам и пришлёт Last-Event-ID */
+  };
+}
+
+async function logOpenTab() {
+  const mac = await logLoadDevices();
+  if (mac) await logStartStream(mac);
+  logState.devicesTimer = setInterval(async () => {
+    const fresh = await logLoadDevices();
+    if (fresh && fresh !== logState.mac) await logStartStream(fresh);
+  }, 10000);
+}
+
+function logInitControls() {
+  document.getElementById("log-device").addEventListener("change", e => {
+    logStartStream(e.target.value);
+  });
+  document.getElementById("log-pause").addEventListener("click", e => {
+    logState.paused = !logState.paused;
+    e.target.textContent = logState.paused ? "Resume" : "Pause";
+    if (!logState.paused) {
+      const pending = logState.pending; logState.pending = [];
+      pending.forEach(l => logAppend(l));
+    }
+  });
+  document.getElementById("log-autoscroll").addEventListener("change", e => {
+    logState.autoScroll = e.target.checked;
+  });
+  document.getElementById("log-level").addEventListener("change", logApplyFilter);
+  document.getElementById("log-search").addEventListener("input", logApplyFilter);
+  document.getElementById("log-clear").addEventListener("click", async () => {
+    if (!logState.mac) return;
+    await fetch(`${API}/logs?mac=${encodeURIComponent(logState.mac)}`, {
+      method: "DELETE", credentials: "same-origin",
+      headers: {"X-CSRF-Token": CSRF}
+    });
+    logState.lines = []; logState.pending = [];
+    document.getElementById("log-view").replaceChildren();
+  });
+}
+```
+
+В обработчике переключения вкладок:
+
+```javascript
+if (tabName === "logs") logOpenTab(); else logStopStream();
+```
+
+CSS (минимально):
+
+```css
+.log-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+.log-status { padding: 2px 8px; border-radius: 6px; font-size: 12px; }
+.log-status.online { background: #143d2a; color: #50f0a0; }
+.log-status.offline { background: #3d1a1a; color: #ff7a7a; }
+.log-view { height: 65vh; overflow: auto; background: #0b0e13; color: #d6d9e0;
+            font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+            padding: 10px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
+.log-line.lvl-e { color: #ff6b6b; }
+.log-line.lvl-w { color: #fad75a; }
+.log-line.lvl-i { color: #d6d9e0; }
+.log-line.lvl-d, .log-line.lvl-v { color: #7f8794; }
+```
+
+`EventSource` использует cookie `agent_dev_token` (same-origin), поэтому
+дополнительные заголовки не нужны; CSP `default-src 'self'` его разрешает.
+Для агента live-поток доступен через `curl -N` с `X-Firmware-Key`.
+
 ---
 
 ## 7. Интеграция с агентом
@@ -1076,7 +1645,28 @@ function renderScreen(canvas, screen, theme) {
        -H "Content-Type: application/json" \
        -d '{"status":"done"}'
      ```
-4. Не писать в `preview/` секреты; только публичные макеты/описания.
+4. При разборе проблем на часах (диагностические логи CUST):
+   - список устройств и online-статус:
+     ```bash
+     curl -s "$CONTROL_PLANE_URL/api/v1/agent-dev/logs/devices" \
+       -H "X-Firmware-Key: $FIRMWARE_API_KEY"
+     ```
+   - история (включая логи прошлого запуска с `"prev": true`):
+     ```bash
+     curl -s "$CONTROL_PLANE_URL/api/v1/agent-dev/logs?mac=<MAC>&limit=300" \
+       -H "X-Firmware-Key: $FIRMWARE_API_KEY"
+     ```
+   - live-поток (SSE, `curl -N`):
+     ```bash
+     curl -N "$CONTROL_PLANE_URL/api/v1/agent-dev/logs/stream?mac=<MAC>" \
+       -H "X-Firmware-Key: $FIRMWARE_API_KEY"
+     ```
+   - логи появляются только во время диагностической сессии, включённой
+     кнопкой в приложении **CUST** (до 10 минут). Если сессии нет — попросить
+     владельца включить диагностику; строки `prev=true` и `RESET reason=...`
+     показывают причину прошлой перезагрузки/падения.
+5. Не писать в `preview/` секреты; только публичные макеты/описания; не
+   логировать в прошивке пароли/токены.
 
 ### 7.2. Автозапуск заявок
 
@@ -1154,6 +1744,10 @@ subprocess.run(["python3", "tools/gen_theme_header.py"], cwd=workspace, check=Tr
 `marked.min.js` и `purify.min.js` скачать с официальных CDN и положить локально (CSP `script-src 'self'`).
 Если devlog/docs рендерятся только на сервере, vendor-файлы можно не подключать.
 
+Для логов часов дополнительных Python-файлов не нужно: расширяются
+`agent_dev_router.py`, `agent_dev.html`, `agent_dev.css`, `agent_dev.js`
+(используются стандартные `asyncio` и `StreamingResponse` из FastAPI).
+
 Добавить в `control-plane/requirements.txt` (используется в разделе Docs):
 
 ```text
@@ -1171,7 +1765,7 @@ COPY agent_dev_router.py .
 
 ### 9.2. Миграция БД
 
-Предпочтительно: `ensure_dev_tables()` вызывается на старте Control Plane (см. 5.6) и создаёт таблицы в правильной БД `/app/data/agents.db`. Достаточно перезапустить контейнер.
+Предпочтительно: `ensure_dev_tables()` вызывается на старте Control Plane (см. 5.6) и создаёт таблицы в правильной БД `/app/data/agents.db`, включая новую `agent_dev_device_logs` (логи часов). Достаточно перезапустить контейнер.
 
 Если нужно создать таблицы вручную — выполнить в контейнере:
 
@@ -1240,6 +1834,78 @@ curl -s "https://control.otattcounter.ru/api/v1/agent-dev/overview" \
   --cookie "agent_dev_token=<...>"
 ```
 
+### 9.7. Логи часов: nginx, CUST и сборка прошивки
+
+**Nginx на VPS (SSE).** Для `/api/v1/agent-dev/logs/stream` нужно отключить
+буферизацию и длинный таймаут в server block `control.otattcounter.ru`:
+
+```nginx
+location = /api/v1/agent-dev/logs/stream {
+    proxy_pass http://127.0.0.1:<FRP_PORT>;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Connection "";
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 3600s;
+    gzip off;
+}
+```
+
+`proxy_pass`/порт взять из существующего server block `control.otattcounter.ru`
+в `/etc/nginx/nginx.conf` (FRP-туннель). После правки: `sudo nginx -t` и
+`sudo systemctl reload nginx`. Заголовок `X-Accel-Buffering: no` из
+`agent_dev_router.py` уже отдаётся, но явный `proxy_buffering off` надёжнее.
+FRP работает как TCP-туннель и SSE не буферизует.
+
+**Прошивка (custom firmware).** В проект добавлены:
+
+- приложение `CUST` (`components/uni_ui/apps/app_cust.cpp`, `ui_apps.cpp`):
+  кнопка custom OTA с прогрессом и кнопка/тумблер «Диагностика логов»;
+- компонент `components/uni_agent_log/`: перехват ESP_LOG в RAM-буфер (PSRAM),
+  компактный журнал в NVS (`namespace crashlog`, без изменения разделов),
+  отправка батчей в `/api/v1/agent-dev/logs/ingest` только во время
+  диагностической сессии;
+- `uni_wifi_keepalive_acquire/release()` и `uni_wifi_is_connected()` в
+  `components/uni_wifi`: Wi‑Fi держится только на время диагностики/OTA;
+- `tools/gen_agent_log_config.py`: пишет
+  `components/uni_agent_log/include/uni_agent_log_config.h`
+  (`UNI_AGENT_LOG_ENABLED 1`, URL ingest); путь добавлен в `.gitignore`.
+
+Правила работы:
+
+- В обычной работе Wi‑Fi не поднимается, логи только в RAM + NVS
+  (запись в NVS коалесцируется и троттлится, чтобы не изнашивать flash).
+- Кнопка «Диагностика логов» в CUST: подключение по сохранённым credentials
+  (настраиваются в `WI-FI OTA`), отправка буфера текущего и прошлого запуска
+  (`prev=true`), затем live-батчи. Сессия продолжает работать после выхода из
+  CUST, авто-стоп через 10 минут или по кнопке; после стопа Wi‑Fi гасится.
+- Если credentials нет или MAC не привязан (`403 mac not bound`), CUST/логгер
+  показывают/пишут ошибку и повторяют попытки с backoff.
+- NVS-журнал хранит компактный хвост логов (несколько КБ), поэтому после
+  падения/перезагрузки можно увидеть последние строки прошлого запуска и
+  `RESET reason=...` (сам panic-backtrace ROM не перехватывается).
+- В firmware worker перед `idf.py build` для agent workspace добавить шаг:
+  ```bash
+  python3 tools/gen_agent_log_config.py \
+    --url "https://control.otattcounter.ru/api/v1/agent-dev/logs/ingest"
+  ```
+  Для factory/base-сборок заголовок не генерируется — логирование отключено.
+- Синхронизировать новые/изменённые файлы в
+  `/opt/hermes_backend/firmware/base/smartwatch` и workspace агента
+  (или влить коммит), затем `compile`/`publish`; MAC часов должен быть
+  привязан через `macs/bind`. NVS-раздел не меняется, OTA-совместимость
+  сохраняется.
+
+**Быстрая проверка ingest вручную** (эмуляция часов):
+
+```bash
+curl -s -X POST "https://control.otattcounter.ru/api/v1/agent-dev/logs/ingest" \
+  -H "Content-Type: application/json" \
+  -d '{"mac":"<MAC>","fw":"1.2.6","lines":[{"t":1,"lvl":"I","tag":"TEST","msg":"hello"}]}'
+# ожидается {"ok":true,"accepted":1}; для непривязанного MAC — 403
+```
+
 ---
 
 ## 10. Тестирование
@@ -1279,6 +1945,18 @@ curl -s "https://control.otattcounter.ru/api/v1/agent-dev/overview" \
 - [ ] Theme Save обновляет Canvas.
 - [ ] Apply & Compile публикует сборку с новыми токенами (если Phase 2.5 включена).
 
+### 10.5. Логи часов (CUST)
+
+- [ ] Обычная работа: Wi‑Fi не поднимается, `POST /logs/ingest` не идёт; RAM/NVS-перехват не роняет fps и не съедает internal RAM.
+- [ ] CUST: кнопка «КАСТОМНАЯ ПРОШИВКА» запускает custom OTA с прогрессом; без сохранённого Wi‑Fi — понятная подсказка.
+- [ ] CUST: кнопка «Диагностика логов» запускает сессию (Wi‑Fi по сохранённым credentials, отправка буфера + live), работает в фоне после выхода из CUST, авто-стоп через 10 минут, при стопе Wi‑Fi гасится.
+- [ ] После перезагрузки/падения: логи прошлого запуска (`prev=true`) и `RESET reason=...` попадают в RAM-буфер и отправляются при следующей диагностике.
+- [ ] Ingest: привязанный MAC → 200; непривязанный MAC → 403; лимиты тела/строк/rate limit работают; чужие агенты не видят логи.
+- [ ] История `/logs`, устройства `/logs/devices` (online/offline), SSE `/logs/stream`: live-строки приходят < 1–2 с, `Last-Event-ID` добирает пропущенное после реконнекта.
+- [ ] UI: вкладка «Логи часов» — селектор MAC, history + live, фильтры, поиск, pause/resume, auto-scroll, очистка, cap DOM, `PREV`-бейдж; XSS через текст логов невозможен.
+- [ ] Агент: `curl` с `X-Firmware-Key` читает историю и `curl -N` live-поток.
+- [ ] SSE работает через `https://control.otattcounter.ru` (nginx/FRP), нет буферизации и обрывов по таймауту.
+
 ---
 
 ## 11. Эксплуатация
@@ -1305,19 +1983,37 @@ sg docker -c "docker logs -f hermes-control-plane"
 BUILD_COOLDOWN_S = 60
 BUILD_DAILY_LIMIT = 20
 REQUEST_HOURLY_LIMIT = 20
+LOG_MAX_BODY = 64 * 1024
+LOG_MAX_LINES = 200
+LOG_KEEP_PER_MAC = 10000
+LOG_SUB_QUEUE = 2000
 ```
 
 Хранить в памяти процесса (сбрасывается при рестарте) или в SQLite для сохранения.
 
 ### 11.4. Бэкап
 
-- `agents.db` (dev tokens/requests);
+- `agents.db` (dev tokens/requests, `agent_dev_device_logs`);
 - workspace `preview/` (theme/screens/devlog/assets);
 - `firmware/artifacts`.
 
 ### 11.5. Обновление UI
 
 HTML/CSS/JS читаются с host-пути; после копирования файлов достаточно перезагрузить страницу (кроме Python-кода, требующего рестарта).
+
+### 11.6. Логи часов: хранение и очистка
+
+- В SQLite хранятся последние `LOG_KEEP_PER_MAC` (10 000) строк на MAC; более
+  старые удаляются при ingest. Для ручной очистки — кнопка «Очистить» на
+  вкладке «Логи часов» или `DELETE /api/v1/agent-dev/logs?mac=<MAC>`.
+- Приватность: ingest по MAC без ключа; любой, кто знает MAC и привязанного
+  агента, может отправить строки в его ленту. Не отправлять в логи пароли и
+  токены; при необходимости закрыть per-device token или ограничить ingest
+  по IP/частоте.
+- На часах журнал ограничен: RAM-буфер в PSRAM + несколько КБ в NVS
+  (`namespace crashlog`). Старые строки вытесняются; panic-backtrace ROM не
+  перехватывается. При нехватке места в NVS журнал отключается, RAM-буфер
+  продолжает работать.
 
 ---
 
@@ -1338,6 +2034,11 @@ HTML/CSS/JS читаются с host-пути; после копирования
 | MAC bind 409 | MAC уже привязан к другому агенту | Перепривязать администратором/освободить |
 | Заявки не видны агенту | Нет `X-Firmware-Key`/таблицы | Проверить env ключ, таблицу, SQL |
 | Долгий publish | IDF build/загрузка | Смотреть лог сборки; таймаут 900 с |
+| Ingest логов → 403 `mac not bound` | MAC часов не привязан к агенту | `POST /api/v1/agent-dev/macs/bind` или firmware `/devices/bind`; проверить `firmware_devices` |
+| Логи часов не приходят | Диагностика в CUST не включена / нет Wi‑Fi credentials / заголовок логгера не сгенерирован | Включить «Диагностику логов» в CUST; проверить Wi‑Fi в `WI-FI OTA`; убедиться, что в workspace есть `uni_agent_log_config.h` и `mac` привязан |
+| SSE не обновляется / приходит целиком после закрытия | Nginx буферизует ответ | Добавить `proxy_buffering off; proxy_cache off; gzip off; proxy_read_timeout 3600s;` для `/logs/stream`; проверить `X-Accel-Buffering: no` |
+| Логи прошлого запуска пропали | NVS переполнен/журнал отключён или последние строки не успели сброситься | Проверить свободное место NVS (`nvs_get_stats`), уменьшить объём журнала; смотреть RAM-буфер текущего запуска |
+| Вкладка «Логи часов» пустая | Нет привязанных MAC/истории или закрыта диагностика | Привязать MAC, включить диагностику в CUST; проверить `/logs/devices` и `/logs?mac=...` |
 
 ---
 
@@ -1352,6 +2053,14 @@ HTML/CSS/JS читаются с host-пути; после копирования
 - requests;
 - security checks.
 - **Готово**, если владелец может вести цикл «изменение → compile → publish → OTA» со страницы, не видя чужих данных.
+
+### Phase 1.5 — CUST и логи часов
+
+- приложение CUST: custom OTA с прогрессом + кнопка диагностики логов;
+- `components/uni_agent_log`: RAM-перехват, компактный NVS-журнал, отправка по кнопке;
+- сервер: `logs/ingest` по MAC, история/устройства/очистка, SSE live;
+- вкладка «Логи часов» с историей, live-потоком, фильтрами и авто-скроллом;
+- **Готово**, если при проблеме с новой custom-прошивкой владелец включает диагностику в CUST и видит логи (включая прошлый запуск) на странице в реальном времени, а в обычной работе Wi‑Fi не используется.
 
 ### Phase 2 — Design Studio
 
@@ -1387,13 +2096,17 @@ HTML/CSS/JS читаются с host-пути; после копирования
 - `provider_keys.html` всё ещё содержит admin-ключ в JS; исправить отдельно.
 - `/docs` Control Plane публичный; рекомендуется закрыть.
 - PNG/SVG от агента не проверяются на содержание; SVG не отдавать inline без санитизации.
+- Логи часов принимаются по MAC без ключа: MAC можно подделать, поэтому ingest защищён только привязкой к `firmware_devices`, лимитами и rate limit. Для чувствительных логов нужен отдельный per-device token.
+- Диагностика логов в custom-прошивке активна только по кнопке в CUST (до 10 минут): постоянного стрима и Wi‑Fi в обычной работе нет.
+- NVS-журнал на часах компактный (несколько КБ, `namespace crashlog`): хранит только хвост логов, не перехватывает panic-backtrace ROM и может терять последние ~0.5–1 с до падения; при нехватке NVS отключается.
+- SSE-подписки живут в памяти одного процесса Control Plane; при multi-worker нужен внешний pub/sub (Redis/БД-поллинг).
 
 ---
 
 ## 15. Быстрый чек-лист развёртывания
 
 - [ ] Модуль прошивки из `FIRMWARE_EDITOR_DEPLOY.md` работает.
-- [ ] Созданы `agent_dev_tokens`, `agent_dev_requests`.
+- [ ] Созданы `agent_dev_tokens`, `agent_dev_requests`, `agent_dev_device_logs`.
 - [ ] `agent_dev_router.py` подключён, Control Plane перезапущен.
 - [ ] UI-файлы на месте, страница открывается по токену.
 - [ ] Cookie/CSRF работают; admin-ключ не в HTML.
@@ -1402,5 +2115,7 @@ HTML/CSS/JS читаются с host-пути; после копирования
 - [ ] `preview/theme.json`, `screens`, `devlog.md` созданы.
 - [ ] Canvas рисует экран 410×502.
 - [ ] Заявка создаётся и видна агенту.
+- [ ] Вкладка «Логи часов» открывается; SSE через nginx без буферизации.
+- [ ] CUST-сборка содержит `uni_agent_log_config.h`; диагностика из CUST доставляет логи (включая `prev=true`) на страницу.
 - [ ] Ротация токена проверена.
 - [ ] Бэкап `agents.db` и `preview/` настроен.
