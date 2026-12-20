@@ -361,8 +361,11 @@ void update_main_view(void)
         color = UI_COLOR_GREEN;
     } else {
         const esp_app_desc_t *app = esp_app_get_description();
+        const bool is_custom =
+            uni_wifi_get_current_track() == UNI_WIFI_OTA_TRACK_CUSTOM;
         snprintf(status, sizeof(status), "ОЖИДАНИЕ");
-        snprintf(detail, sizeof(detail), "FW %s",
+        snprintf(detail, sizeof(detail), "%s %s",
+                 is_custom ? "КАСТОМНАЯ" : "ЗАВОДСКАЯ",
                  app && app->version[0] ? app->version : "?");
         color = UI_COLOR_DIM;
     }
