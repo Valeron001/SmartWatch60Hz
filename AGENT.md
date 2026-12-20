@@ -1,6 +1,6 @@
 # AGENT.md — Uni SmartWatch
 
-> **Правило:** после любых изменений кода всегда собирать (`idf.py build`) и **сразу прошивать устройство** (`idf.py -p COM14 flash`) без дополнительных вопросов. Прошивка — обязательная часть завершения задачи.
+> **Правило:** после любых изменений кода всегда собирать recovery и основную прошивку и **сразу прошивать устройство** через `tools/flash_all.ps1` без дополнительных вопросов. Прошивка — обязательная часть завершения задачи. Не использовать в корне проекта обычный `idf.py flash`: при наличии `factory`-раздела IDF пишет основную прошивку в него и затирает recovery.
 
 ## 1. Проект
 
@@ -13,7 +13,7 @@
 - OS: ESP-IDF 5.4.4 / FreeRTOS.
 - UI: собственный `uni_ui` на raw `unitem`, **без LVGL**.
 - Основной циферблат: процедурная галактика + Slipstream neon; есть digits-face.
-- Приложения в лаунчере: `ttcounter`, `imu` (IMU BALL), `settings`, `proxy` (сейчас заглушка вместо полного приложения), `agent`, `wifi`, `cust` (CUST: custom OTA + диагностика логов).
+- Приложения в лаунчере: `ttcounter`, `imu` (IMU BALL), `settings`, `proxy` (сейчас заглушка вместо полного приложения), `agent`, `wifi`, `cust` (CUST: custom OTA + диагностика логов), `recovery` (перезагрузка в постоянный factory-recovery с подтверждением).
 - Pay Ticket — отдельный lock/setup-экран, не плитка лаунчера.
 - `proxy` в заводском репозитории — только заглушка (`selector`/`PRX`/`SELECTOR`); runbook развёртывания/порта — `docs/PROXY_APP.md`. Полная реализация Proxy VPN осталась в custom-прошивках 1.2.6–1.2.13.
 - NVS хранит экран/циферблат; BOOT GPIO0 выключает питание через AXP2101.
@@ -67,15 +67,21 @@ const float screen_ay =  ax;
 
 ### Быстрый старт
 
-Всегда после изменений сначала собирать, затем сразу прошивать устройство (`idf.py build`, далее `idf.py -p COM14 flash`).
+Всегда после изменений собирать и прошивать устройство скриптом:
+`tools/flash_all.ps1 -Port COM7` (собирает `recovery` и основную прошивку,
+затем пишет bootloader, table, otadata с выбором `ota_0`, recovery в
+`0x20000` и основную прошивку в `0x140000`). `flash-and-monitor.ps1` вызывает
+тот же скрипт и открывает монитор. Обычный `idf.py -p COM7 flash` в корне
+опасен: IDF считает `factory`-раздел основным и записывает туда main,
+затирая recovery.
 
 ```powershell
 & "C:\esp\v5.4.4\esp-idf\export.ps1"
-idf.py build
-idf.py -p COM14 flash
+# или сразу собрать и прошить оба образа:
+& .\tools\flash_all.ps1 -Port COM7
 ```
 
-Перед прошивкой закрыть/убить VSCode-мониторы, иначе COM14 занят:
+Перед прошивкой закрыть/убить VSCode-мониторы, иначе COM7 занят:
 
 ```powershell
 Get-CimInstance Win32_Process |
@@ -93,6 +99,12 @@ Get-CimInstance Win32_Process |
 - `components/uni_display_raw/` — raw QSPI backend.
 - `components/uni_ui/assets/` — шрифты, Slipstream-глифы.
 - `components/uni_proxy/` — QR-библиотека: `qrcodegen.c/.h` (Nayuki, MIT, адаптирован без LVGL), `uni_qr.c`, `include/uni_qr.h`, `CMakeLists.txt`; сюда же добавляется backend приложения Proxy.
+- `components/uni_recovery/` — `uni_recovery_available()`, `uni_recovery_reboot()`, `uni_recovery_health_init()` (health-счётчик panic/WDT сбросов в NVS `uni_health/bad`, порог 2, сброс через 60 с стабильной работы).
+- `components/uni_ui/apps/app_recovery.cpp` — приложение лаунчера `RECOVERY`/`REC` с подтверждением перехода в factory recovery.
+- `recovery/` — отдельный минимальный проект recovery-прошивки (Wi‑Fi STA + HTTPS OTA завода, без UI; ~0.83 МБ при лимите раздела 1.125 МБ); `recovery/main/main.cpp`, `recovery/sdkconfig.defaults`, `recovery/version.txt` (`1.0.0`). Использует общий `../partitions.csv`, credentials из `settings` (`wifi_ssid_1/2`, `wifi_pass_1/2`, legacy), URL завода `https://otattcounter.ru/smartWatch_60hz.bin`; тестовое переопределение — NVS `settings/recovery_url`.
+- `tools/flash_all.ps1`, `tools/make_ota_data.py` — сборка/прошивка recovery + main и генерация otadata с выбором `ota_0`.
+- `partitions.csv` — `nvs 24K @0x9000`, `otadata 8K @0xf000`, `phy_init 4K @0x11000`, `recovery app/factory 0x120000 @0x20000`, `ota_0 app/ota_0 0x760000 @0x140000`, `ota_1 app/ota_1 0x760000 @0x8a0000`.
+- `docs/RECOVERY_PARTITION.md` — обоснование постоянного recovery-раздела.
 - `docs/PROXY_APP.md` — обязательный runbook для Proxy (полный порт `Selector_proxy_app` из Brookesia).
 - `docs/selector_proxy.md` — серверная часть Proxy: `prx_1.bin`, 3x-ui, JSON, AES-ключ (UI-часть устарела, см. `docs/PROXY_APP.md`).
 - `FONTS.md` — правила использования UI-шрифтов (Brookesia: cyr24/cyr36).
@@ -783,6 +795,32 @@ Wi-Fi OTA:
   (`BOOT_CAPTURE_MAX_TRIES`), после чего флаг снимается, а логи остаются в
   NVS для ручной диагностики. Ручная «ДИАГНОСТИКА ЛОГОВ» работает как
   раньше (10 минут).
+- **Постоянный recovery (заводская 1.4.0):**
+  - Таблица разделов: `recovery` (`app/factory`, `0x20000`, `0x120000` = 1.125 МБ),
+    `ota_0` (`0x140000`, `0x760000`), `ota_1` (`0x8a0000`, `0x760000`).
+    `nvs/otadata/phy_init` остались на прежних адресах, поэтому NVS можно
+    сохранить при первичной прошивке через USB.
+  - Recovery-проект `recovery/` собирает headless-образ (`1.0.0`) с Wi‑Fi и
+    HTTPS OTA: читает сохранённые credentials из NVS `settings`, подключается
+    и качает заводскую прошивку в `ota_0`, затем перезагружает часы. При
+    ошибке повторяет попытки, не трогая factory. Размер ~871 КБ < 1.125 МБ.
+  - Переход в recovery: приложение лаунчера `RECOVERY` (`REC`, подтверждение →
+    `esp_ota_set_boot_partition(factory)` + `esp_restart()`), падение
+    неподтверждённой OTA (bootloader rollback), либо health-счётчик
+    `uni_recovery_health_init()`: при 2 сбросах `PANIC`/`INT_WDT`/`TASK_WDT`/
+    `WDT` (в пределах 60 с стабильной работы) очищает `otadata` и уходит в
+    factory recovery.
+  - `ota_validate_task` основной прошивки подтверждает образ через 10 с;
+    health-счётчик закрывает падения после подтверждения (bootloop/watchdog),
+    кнопка RECOVERY — сломанные Wi‑Fi/OTA при живом UI.
+  - В `uni_wifi` при cross-track OTA в custom запрещён откат версии:
+    для `target_custom` требуется `version_cmp > 0` (нельзя с factory 1.3.0
+    перейти на старый custom 1.2.15); переход custom → factory разрешён.
+  - **Прошивка только через `tools/flash_all.ps1`:** IDF `flash` target пишет
+    main в первый app-раздел (`factory`), то есть затирает recovery. Скрипт
+    пишет recovery в `0x20000`, main в `0x140000`, а также генерирует
+    `build/ota_data_main.bin` с выбором `ota_0` (state NEW). Предупреждение
+    `check_sizes` о том, что recovery-раздел меньше main-бинарника, ожидаемо.
 - Серверная часть, endpoints, SSE, вкладка «Логи часов» и ограничения —
   `docs/AGENT_DEV_PAGE_DEPLOY.md` (разделы 5.5, 6.10, 9.7, 10.5, 14).
   В логи не писать пароли/токены.

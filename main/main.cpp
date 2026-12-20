@@ -4,6 +4,7 @@
 #include "freertos/task.h"
 
 #include "uni_agent_log.h"
+#include "uni_recovery.h"
 #include "uni_ui.h"
 
 static const char *MAIN_TAG = "MAIN";
@@ -32,10 +33,15 @@ extern "C" void app_main(void)
     esp_log_level_set("sdspi_host", ESP_LOG_NONE);
     esp_log_level_set("sdspi_transaction", ESP_LOG_NONE);
     esp_log_level_set("vfs_fat_sdmmc", ESP_LOG_NONE);
+    uni_recovery_health_init();
     uni_agent_log_init();
 
     if (!uni_ui_begin()) {
         ESP_LOGE(MAIN_TAG, "uni_ui_begin failed");
+        if (uni_recovery_available() &&
+            uni_recovery_reboot() == ESP_OK) {
+            return;
+        }
         esp_ota_mark_app_invalid_rollback_and_reboot();
         return;
     }

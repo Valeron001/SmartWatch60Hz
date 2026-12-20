@@ -447,3 +447,36 @@ PONG прошёл путь от проверки вложенных скругл
 - В `WI-FI OTA` кнопка `DISCONNECT` показывает предупреждение при блокировке:
   если активна диагностика/keepalive — `ДИАГНОСТИКА ВКЛЮЧЕНА` /
   `DISCONNECT ЗАБЛОКИРОВАН` (4 с), иначе `ОТКЛЮЧЕНИЕ НЕДОСТУПНО`.
+
+## 2026-12-20: заводская 1.4.0 — постоянный recovery-раздел
+
+- Версия поднята до `1.4.0`. Таблица разделов:
+  - `nvs 24K @0x9000`, `otadata 8K @0xf000`, `phy_init 4K @0x11000` — без изменений;
+  - `recovery app/factory 0x120000 @0x20000` (1.125 МБ, постоянный);
+  - `ota_0 app/ota_0 0x760000 @0x140000`, `ota_1 app/ota_1 0x760000 @0x8a0000`.
+- Добавлен отдельный проект `recovery/` (`smartwatch_recovery`, версия `1.0.0`):
+  headless-прошивка без UI/BLE/IMU/аудио, только NVS + Wi‑Fi STA + HTTPS OTA.
+  Читает сохранённые credentials из `settings`, подключается по слотам 1/2 или
+  legacy, скачивает заводскую прошивку
+  `https://otattcounter.ru/smartWatch_60hz.bin` в неактивный OTA-слот
+  (`ota_0` при запуске из factory), проверяет и перезагружает часы; при ошибке
+  повторяет попытки, не повреждая factory и текущую основную прошивку.
+  Размер бинарника — 871 120 Б (`0xd4ad0`), лимит раздела — 1 179 648 Б.
+  Для отладки URL можно переопределить NVS `settings/recovery_url`.
+- В основную прошивку добавлен компонент `components/uni_recovery`:
+  `uni_recovery_available()`, `uni_recovery_reboot()`,
+  `uni_recovery_health_init()` (NVS `uni_health/bad`, порог 2 аварийных
+  сброса `PANIC/INT_WDT/TASK_WDT/WDT`, сброс счётчика после 60 с стабильной
+  работы; после порога `otadata` очищается и загрузчик уходит в factory).
+- В лаунчер добавлено приложение `recovery` (`REC`, `RECOVERY`):
+  подтверждение → `esp_ota_set_boot_partition(factory)` → перезагрузка.
+  `main.cpp` вызывает health-guard до инициализации UI/логов; при ошибке
+  `uni_ui_begin()` также уходит в factory recovery, если он доступен.
+- В `uni_wifi` исправлен cross-track downgrade: при OTA на custom теперь
+  требуется `version_cmp > 0`; переход `factory 1.3.0 → custom 1.2.15`
+  блокируется, переход custom → factory по-прежнему разрешён.
+- Добавлены `tools/flash_all.ps1` и `tools/make_ota_data.py`; `flash-and-monitor.ps1`
+  использует их. Обычный `idf.py flash` в корне опасен: IDF пишет main в
+  factory-раздел и затирает recovery. Скрипт собирает оба проекта, генерирует
+  otadata с выбором `ota_0` (state NEW) и пишет recovery в `0x20000`, main в
+  `0x140000`, сохраняя NVS по `0x9000`.

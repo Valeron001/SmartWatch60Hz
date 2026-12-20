@@ -1,0 +1,170 @@
+#include "uni_recovery.h"
+
+#include <stdint.h>
+
+#include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+
+namespace {
+
+constexpr const char *TAG = "UNI_RECOVERY";
+constexpr const char *NVS_NAMESPACE = "uni_health";
+constexpr const char *NVS_KEY_BAD = "bad";
+constexpr uint8_t BAD_BOOT_THRESHOLD = 2;
+constexpr uint32_t HEALTHY_DELAY_MS = 60000;
+
+const esp_partition_t *find_recovery_partition(void)
+{
+    return esp_partition_find_first(ESP_PARTITION_TYPE_APP,
+                                    ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
+}
+
+bool ensure_nvs(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES ||
+        err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_LOGW(TAG, "NVS init failed (%s), erasing", esp_err_to_name(err));
+        nvs_flash_erase();
+        err = nvs_flash_init();
+    }
+    return err == ESP_OK;
+}
+
+uint8_t read_bad_boots(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
+        return 0;
+    }
+    uint8_t bad = 0;
+    if (nvs_get_u8(handle, NVS_KEY_BAD, &bad) != ESP_OK) {
+        bad = 0;
+    }
+    nvs_close(handle);
+    return bad;
+}
+
+void write_bad_boots(uint8_t bad)
+{
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    if (nvs_set_u8(handle, NVS_KEY_BAD, bad) == ESP_OK) {
+        nvs_commit(handle);
+    }
+    nvs_close(handle);
+}
+
+bool is_abnormal_reset(esp_reset_reason_t reason)
+{
+    switch (reason) {
+    case ESP_RST_PANIC:
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+const char *reset_reason_name(esp_reset_reason_t reason)
+{
+    switch (reason) {
+    case ESP_RST_POWERON: return "POWERON";
+    case ESP_RST_SW: return "SW";
+    case ESP_RST_PANIC: return "PANIC";
+    case ESP_RST_INT_WDT: return "INT_WDT";
+    case ESP_RST_TASK_WDT: return "TASK_WDT";
+    case ESP_RST_WDT: return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    case ESP_RST_SDIO: return "SDIO";
+    case ESP_RST_EXT: return "EXT";
+    default: return "UNKNOWN";
+    }
+}
+
+void health_clear_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(HEALTHY_DELAY_MS));
+    if (read_bad_boots() != 0) {
+        write_bad_boots(0);
+        ESP_LOGI(TAG, "health counter cleared after stable boot");
+    }
+    vTaskDelete(nullptr);
+}
+
+}  // namespace
+
+bool uni_recovery_available(void)
+{
+    const esp_partition_t *part = find_recovery_partition();
+    if (!part) {
+        return false;
+    }
+    esp_app_desc_t desc = {};
+    return esp_ota_get_partition_description(part, &desc) == ESP_OK;
+}
+
+esp_err_t uni_recovery_reboot(void)
+{
+    const esp_partition_t *part = find_recovery_partition();
+    if (!part) {
+        ESP_LOGE(TAG, "recovery partition not found");
+        return ESP_ERR_NOT_FOUND;
+    }
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    if (running && running->address == part->address) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = esp_ota_set_boot_partition(part);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "set recovery boot failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    ESP_LOGW(TAG, "rebooting into factory recovery");
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_restart();
+    return ESP_OK;
+}
+
+void uni_recovery_health_init(void)
+{
+    if (!ensure_nvs()) {
+        ESP_LOGW(TAG, "health NVS unavailable");
+        return;
+    }
+    const esp_reset_reason_t reason = esp_reset_reason();
+    ESP_LOGI(TAG, "reset reason=%s bad=%u", reset_reason_name(reason),
+             (unsigned)read_bad_boots());
+
+    if (is_abnormal_reset(reason)) {
+        uint8_t bad = read_bad_boots();
+        if (bad < UINT8_MAX) {
+            bad++;
+        }
+        if (bad >= BAD_BOOT_THRESHOLD && uni_recovery_available()) {
+            ESP_LOGW(TAG, "abnormal boot count=%u, entering factory recovery",
+                     (unsigned)bad);
+            write_bad_boots(0);
+            if (uni_recovery_reboot() == ESP_OK) {
+                return;
+            }
+            ESP_LOGE(TAG, "failed to enter recovery");
+        } else {
+            write_bad_boots(bad);
+        }
+    }
+
+    xTaskCreate(health_clear_task, "uni_health", 2048, nullptr, 1, nullptr);
+}

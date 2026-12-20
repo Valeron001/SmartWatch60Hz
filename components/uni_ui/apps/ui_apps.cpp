@@ -37,6 +37,14 @@ void ui_imu_app_enter(ui_app_ctx_t *ctx);
 void ui_imu_app_exit(ui_app_ctx_t *ctx);
 void ui_imu_app_layout(ui_app_ctx_t *ctx);
 
+void ui_recovery_app_enter(ui_app_ctx_t *ctx);
+void ui_recovery_app_exit(ui_app_ctx_t *ctx);
+void ui_recovery_app_layout(ui_app_ctx_t *ctx);
+bool ui_recovery_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
+                           int x, int y, int dx, int dy);
+bool ui_recovery_app_back(ui_app_ctx_t *ctx);
+bool ui_recovery_app_back_priority(ui_app_ctx_t *ctx);
+
 void ui_cust_app_enter(ui_app_ctx_t *ctx);
 void ui_cust_app_exit(ui_app_ctx_t *ctx);
 void ui_cust_app_layout(ui_app_ctx_t *ctx);
@@ -74,6 +82,10 @@ const ui_app_t UI_APPS[] = {
      ui_cust_app_enter, ui_cust_app_exit, ui_cust_app_layout, nullptr,
      nullptr, nullptr, ui_cust_app_touch, ui_cust_app_back, nullptr,
      nullptr, ui_cust_app_idle_timeout, nullptr},
+    {"recovery", "REC", "RECOVERY", UI_COLOR_PINK, 0,
+     ui_recovery_app_enter, ui_recovery_app_exit, ui_recovery_app_layout,
+     nullptr, nullptr, nullptr, ui_recovery_app_touch, ui_recovery_app_back,
+     ui_recovery_app_back_priority, nullptr},
 };
 
 static_assert(sizeof(UI_APPS) / sizeof(UI_APPS[0]) <= UI_APP_MAX,
