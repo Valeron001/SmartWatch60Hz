@@ -170,7 +170,7 @@ void build_main(const uni_scene::Node &root)
     }, nullptr);
 
     diag_btn = scene->create(root, uni_scene::Kind::Button);
-    scene->set_rect(diag_btn, {18, 154, 374, 64});
+    scene->set_rect(diag_btn, {18, 410, 374, 64});
     const uni_scene::Style diag_style = {ui_color_be(94, 53, 177),
                                          ui_color_be(94, 53, 177),
                                          ui_color_be(255, 255, 255), 12, 0};
@@ -214,13 +214,6 @@ void build_main(const uni_scene::Node &root)
     scene->set_text_color(detail_lbl, UI_COLOR_DIM);
     scene->set_text_align(detail_lbl, uni_scene::TextAlign::Center);
     scene->set_text(detail_lbl, "");
-
-    hint_lbl = scene->create(root, uni_scene::Kind::Label);
-    scene->set_rect(hint_lbl, {18, 474, 374, 28});
-    scene->set_font(hint_lbl, &uni_font_cyr24);
-    scene->set_text_color(hint_lbl, UI_COLOR_DIM);
-    scene->set_text_align(hint_lbl, uni_scene::TextAlign::Center);
-    scene->set_text(hint_lbl, "WI-FI БЕРЁТСЯ ИЗ WI-FI OTA");
 }
 
 void build_ota(const uni_scene::Node &root)
