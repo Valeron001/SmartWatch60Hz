@@ -11,6 +11,7 @@ extern "C" {
 
 void uni_agent_log_init(void);
 bool uni_agent_log_available(void);
+esp_err_t uni_agent_log_arm_boot_capture(void);
 
 bool uni_agent_log_diag_active(void);
 esp_err_t uni_agent_log_diag_start(void);

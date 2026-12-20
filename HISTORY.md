@@ -401,3 +401,22 @@ PONG прошёл путь от проверки вложенных скругл
 - Из заводской прошивки полностью удалены приложение HID TEST и компонент
   `uni_hid_host`; убраны запись `hidtest` в лаунчере, зависимость `uni_ui` и
   BLE GATTC/scan-опции, добавленные под HID. Версия остаётся `1.3.0`.
+- Исправлен stack overflow в задаче `sys_evt` после получения Wi‑Fi IP:
+  vprintf-хук `uni_agent_log` упрощён (один буфер 256 Б, разбор строки
+  in-place, без копий и `tagbuf`/`clean` на стеке), а
+  `CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE` увеличен до 4096.
+- Добавлена boot-диагностика после custom OTA: кнопка `КАСТОМНАЯ ПРОШИВКА`
+  ставит NVS-флаг `crashlog/boot_diag=1`; после перезагрузки логи автоматически
+  отправляются на сервер 60-секундным окном (Wi‑Fi сразу, `prev` с
+  `RESET reason`, live-батчи каждые ~200 мс, NVS-хвост каждые 500 мс). Флаг
+  сбрасывается только после успешного окна; при краше следующая загрузка
+  повторяет захват (до 5 попыток). `uni_agent_log` сам вызывает
+  `uni_wifi_init()` перед подключением, поэтому диагностика в CUST и boot-захват
+  работают без предварительного открытия `WI-FI OTA`.
+- Из `WI-FI OTA` убрана кнопка `КАСТОМНАЯ` — custom OTA запускается только из
+  `CUST`.
+- Уменьшен шум логов: `gpio` → `WARN`; `sdmmc_sd/sdmmc_common/sdmmc_init/`
+  `sdmmc_cmd/sdspi_host/sdspi_transaction/vfs_fat_sdmmc` → `NONE`; ошибки
+  попыток монтирования SD и периодические fps/full/sd-read логи переведены на
+  `DEBUG`; `sd: not mounted` и `sd: no watch-face assets -> galaxy fallback`
+  выводятся не чаще раза в 60 с.

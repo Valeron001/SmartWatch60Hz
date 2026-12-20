@@ -112,6 +112,7 @@ void build(void)
             uni_app_request_redraw();
             return true;
         }
+        (void)uni_agent_log_arm_boot_capture();
         if (!start_custom_ota()) {
             pending_ota = true;
             uni_wifi_connect();

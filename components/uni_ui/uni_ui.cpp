@@ -5531,7 +5531,7 @@ static bool ui_bh_mount_sd_locked(void)
                                           20));
             return true;
         }
-        ESP_LOGW(UNI_UI_TAG, "sd: sdmmc mount failed: %s",
+        ESP_LOGD(UNI_UI_TAG, "sd: sdmmc mount failed: %s",
                  esp_err_to_name(err));
     }
 
@@ -5546,7 +5546,7 @@ static bool ui_bh_mount_sd_locked(void)
         const esp_err_t err =
             spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO);
         if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(UNI_UI_TAG, "sd: spi3 init failed: %s",
+            ESP_LOGD(UNI_UI_TAG, "sd: spi3 init failed: %s",
                      esp_err_to_name(err));
             return false;
         }
@@ -5578,7 +5578,7 @@ static bool ui_bh_mount_sd_locked(void)
                                           20));
             return true;
         }
-        ESP_LOGW(UNI_UI_TAG, "sd: sdspi mount failed: %s",
+        ESP_LOGD(UNI_UI_TAG, "sd: sdspi mount failed: %s",
                  esp_err_to_name(err));
     }
     return false;
@@ -5628,24 +5628,43 @@ static void ui_bh_task(void *arg)
     ui_bh_nvs_load_face_path();
     ui_faces_lock_give();
 
+    bool mount_warned = false;
+    uint32_t last_mount_warn_ms = 0;
+    bool assets_warned = false;
+    uint32_t last_assets_warn_ms = 0;
     for (;;) {
         if (!ui_bh_mount_sd()) {
+            const uint32_t now = ui_now_ms();
+            if (!mount_warned ||
+                (uint32_t)(now - last_mount_warn_ms) >= 60000u) {
+                ESP_LOGW(UNI_UI_TAG, "sd: not mounted");
+                last_mount_warn_ms = now;
+                mount_warned = true;
+            }
             vTaskDelay(pdMS_TO_TICKS(3000));
             continue;
         }
+        mount_warned = false;
         (void)uni_faces_refresh();
 
         const uint32_t load_gen =
             __atomic_load_n(&ui_bh_reload_gen, __ATOMIC_ACQUIRE);
         char path[UI_FACE_PATH_MAX];
         if (!ui_faces_get_active_path(path, sizeof(path))) {
-            ESP_LOGW(UNI_UI_TAG,
-                     "sd: no watch-face assets -> galaxy fallback");
+            const uint32_t now = ui_now_ms();
+            if (!assets_warned ||
+                (uint32_t)(now - last_assets_warn_ms) >= 60000u) {
+                ESP_LOGW(UNI_UI_TAG,
+                         "sd: no watch-face assets -> galaxy fallback");
+                last_assets_warn_ms = now;
+                assets_warned = true;
+            }
             ui_bh_atomic_store(&ui_bh_ready, 0);
             ui_bh_unmount_sd();
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
+        assets_warned = false;
         if (strcmp(path, UI_FACE_GALAXY_PATH) == 0) {
             ui_bh_atomic_store(&ui_bh_ready, 0);
             ESP_LOGI(UNI_UI_TAG, "sd: galaxy background selected");
@@ -5768,7 +5787,7 @@ static void ui_bh_task(void *arg)
                 read_max_us = us;
             }
             if (t1 - stats_t0 >= 5000000) {
-                ESP_LOGI(UNI_UI_TAG,
+                ESP_LOGD(UNI_UI_TAG,
                          "sd: read %lu frames, avg %lu us, max %lu us",
                          (unsigned long)read_frames,
                          (unsigned long)(read_avg_us / read_frames),
@@ -6497,7 +6516,7 @@ typedef struct {
 static void ui_log_stats(ui_stats_t *st, uint32_t elapsed_ms)
 {
     if (st->frames == 0) {
-        ESP_LOGI(UNI_UI_TAG, "idle, aod=%d, touch=%s", ui_aod ? 1 : 0, ui_touch_ok ? "ready" : "off");
+        ESP_LOGD(UNI_UI_TAG, "idle, aod=%d, touch=%s", ui_aod ? 1 : 0, ui_touch_ok ? "ready" : "off");
         st->last_ms = ui_now_ms();
         ui_helper_wait_us = 0;
         return;
@@ -6508,7 +6527,7 @@ static void ui_log_stats(ui_stats_t *st, uint32_t elapsed_ms)
     const uint32_t draw = st->frames ? (st->draw_us / st->frames) : 0;
     const uint32_t bwait = st->frames ? (st->buf_wait_us / st->frames) : 0;
     const uint32_t idle = st->frames ? (st->idle_us / st->frames) : 0;
-    ESP_LOGI(UNI_UI_TAG,
+    ESP_LOGD(UNI_UI_TAG,
              "%lu.%lu fps, frame avg %lu us, max %lu us, missed %lu, late %lu, "
              "dirty %lu, full %lu, draw %lu, bwait %lu, idle %lu, "
              "helper %lu us, bands %lu, px %lu, free %d",
@@ -6944,7 +6963,7 @@ static void ui_frame_task(void *arg)
             const uint32_t send_us = ui_now_us() - send_start;
 
             const uint32_t frame_us = ui_now_us() - t0;
-            ESP_LOGI(UNI_UI_TAG, "full: render %lu us, send %lu us, total %lu us, %s",
+            ESP_LOGD(UNI_UI_TAG, "full: render %lu us, send %lu us, total %lu us, %s",
                      (unsigned long)render_us, (unsigned long)send_us,
                      (unsigned long)frame_us, src == ui_full_canvas ? "draw" : "cache");
             st.frames++;

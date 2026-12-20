@@ -23,6 +23,7 @@
 
 void uni_agent_log_init(void) {}
 bool uni_agent_log_available(void) { return false; }
+esp_err_t uni_agent_log_arm_boot_capture(void) { return ESP_ERR_NOT_SUPPORTED; }
 bool uni_agent_log_diag_active(void) { return false; }
 esp_err_t uni_agent_log_diag_start(void) { return ESP_ERR_NOT_SUPPORTED; }
 void uni_agent_log_diag_stop(void) {}
@@ -59,10 +60,16 @@ constexpr int PERSIST_MSG_MAX = 80;
 constexpr int PERSIST_TAG_MAX = 12;
 constexpr int BATCH_MAX = 60;
 constexpr uint32_t DIAG_SESSION_MS = 10 * 60 * 1000;
+constexpr uint32_t BOOT_CAPTURE_MS = 60 * 1000;
+constexpr uint8_t BOOT_CAPTURE_MAX_TRIES = 5;
 constexpr uint32_t NVS_FLUSH_INTERVAL_MS = 10000;
+constexpr uint32_t BOOT_NVS_FLUSH_INTERVAL_MS = 500;
+constexpr uint32_t BOOT_TASK_INTERVAL_MS = 200;
 constexpr uint32_t HEARTBEAT_MS = 10000;
 constexpr const char *NVS_NS = "crashlog";
 constexpr const char *NVS_KEY = "tail";
+constexpr const char *NVS_KEY_BOOT = "boot_diag";
+constexpr const char *NVS_KEY_BOOT_TRIES = "boot_tries";
 
 struct LogLine {
     uint32_t seq;
@@ -110,7 +117,11 @@ uint32_t s_sent_seq;
 uint32_t s_dropped;
 volatile bool s_diag_active;
 volatile bool s_diag_stop;
+volatile bool s_boot_capture;
+bool s_boot_uploaded;
+uint8_t s_boot_tries;
 uint32_t s_diag_deadline_ms;
+uint32_t s_boot_deadline_ms;
 char s_diag_status[96] = "IDLE";
 char s_last_error[160] = "";
 bool s_keepalive_held;
@@ -159,7 +170,14 @@ const char *reset_reason_text(esp_reset_reason_t reason)
 
 void set_status(const char *text)
 {
-    snprintf(s_diag_status, sizeof(s_diag_status), "%s", text);
+    if (!text) {
+        text = "";
+    }
+    if (s_boot_capture && strcmp(text, "IDLE") != 0) {
+        snprintf(s_diag_status, sizeof(s_diag_status), "BOOT %s", text);
+    } else {
+        snprintf(s_diag_status, sizeof(s_diag_status), "%s", text);
+    }
 }
 
 void set_error(const char *text)
@@ -174,6 +192,42 @@ void ensure_nvs()
         nvs_flash_erase();
         nvs_flash_init();
     }
+}
+
+esp_err_t write_boot_state(bool armed, uint8_t tries)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u8(h, NVS_KEY_BOOT, armed ? 1 : 0);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(h, NVS_KEY_BOOT_TRIES, tries);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
+
+void read_boot_state(bool *armed, uint8_t *tries)
+{
+    *armed = false;
+    *tries = 0;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    uint8_t value = 0;
+    if (nvs_get_u8(h, NVS_KEY_BOOT, &value) == ESP_OK) {
+        *armed = value != 0;
+    }
+    if (nvs_get_u8(h, NVS_KEY_BOOT_TRIES, &value) == ESP_OK) {
+        *tries = value;
+    }
+    nvs_close(h);
 }
 
 PersistTail *alloc_persist()
@@ -234,7 +288,9 @@ void flush_nvs_if_due(bool force)
         return;
     }
     const uint32_t now = now_ms();
-    if (!force && now - s_last_flush_ms < NVS_FLUSH_INTERVAL_MS) {
+    const uint32_t interval = s_boot_capture ? BOOT_NVS_FLUSH_INTERVAL_MS
+                                             : NVS_FLUSH_INTERVAL_MS;
+    if (!force && now - s_last_flush_ms < interval) {
         return;
     }
     PersistTail *tail = alloc_persist();
@@ -295,13 +351,11 @@ void capture_line(uint8_t level, const char *tag, const char *msg)
     xSemaphoreGive(s_mutex);
 }
 
-void parse_and_capture(const char *text)
+void parse_and_capture(char *buf)
 {
-    if (!text || !text[0]) {
+    if (!buf || !buf[0]) {
         return;
     }
-    char buf[320];
-    copy_str(buf, sizeof(buf), text);
     size_t len = strlen(buf);
     while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
         buf[--len] = '\0';
@@ -315,32 +369,22 @@ void parse_and_capture(const char *text)
         level = (uint8_t)buf[0];
     }
     const char *tag = "";
-    const char *msg = buf;
-    const char *open = strchr(buf, '(');
-    const char *close = open ? strchr(open, ')') : nullptr;
+    char *msg = buf;
+    char *open = strchr(buf, '(');
+    char *close = open ? strchr(open, ')') : nullptr;
     if (open && close && close[1] == ' ') {
         msg = close + 2;
-        const char *colon = strchr(msg, ':');
+        char *colon = strchr(msg, ':');
         if (colon) {
-            char tagbuf[32];
-            size_t tlen = (size_t)(colon - msg);
-            if (tlen >= sizeof(tagbuf)) {
-                tlen = sizeof(tagbuf) - 1;
+            *colon = '\0';
+            tag = msg;
+            while (*tag == ' ') {
+                tag++;
             }
-            memcpy(tagbuf, msg, tlen);
-            tagbuf[tlen] = '\0';
-            const char *trim = tagbuf;
-            while (*trim == ' ') {
-                trim++;
-            }
-            char clean[24];
-            copy_str(clean, sizeof(clean), trim);
             msg = colon + 1;
             while (*msg == ' ') {
                 msg++;
             }
-            capture_line(level, clean, msg);
-            return;
         }
     }
     capture_line(level, tag, msg);
@@ -348,7 +392,7 @@ void parse_and_capture(const char *text)
 
 int agent_log_vprintf(const char *fmt, va_list args)
 {
-    char buf[320];
+    char buf[256];
     va_list copy;
     va_copy(copy, args);
     const int len = vsnprintf(buf, sizeof(buf), fmt, copy);
@@ -486,14 +530,47 @@ void diag_cleanup()
     }
     s_diag_active = false;
     s_diag_stop = false;
+    s_boot_capture = false;
+    s_boot_uploaded = false;
     set_status("IDLE");
+}
+
+void finish_boot_capture(bool success)
+{
+    if (!s_boot_capture) {
+        return;
+    }
+    const uint8_t try_no = s_boot_tries;
+    const bool uploaded = s_boot_uploaded;
+    s_boot_capture = false;
+    s_boot_uploaded = false;
+    if (success) {
+        const esp_err_t err = write_boot_state(false, 0);
+        s_boot_tries = 0;
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "boot capture ok try=%u uploaded=%d",
+                     (unsigned)try_no, uploaded ? 1 : 0);
+        } else {
+            ESP_LOGW(TAG, "boot capture ok, disarm failed: %s",
+                     esp_err_to_name(err));
+        }
+    } else {
+        ESP_LOGW(TAG, "boot capture incomplete try=%u/%u uploaded=%d",
+                 (unsigned)try_no, (unsigned)BOOT_CAPTURE_MAX_TRIES,
+                 uploaded ? 1 : 0);
+    }
 }
 
 void agent_log_task(void *arg)
 {
     (void)arg;
+    bool first_loop = true;
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (!first_loop) {
+            vTaskDelay(pdMS_TO_TICKS(s_boot_capture ? BOOT_TASK_INTERVAL_MS
+                                                    : 1000));
+        }
+        first_loop = false;
         flush_nvs_if_due(false);
 
         if (!s_diag_active) {
@@ -502,18 +579,45 @@ void agent_log_task(void *arg)
             }
             continue;
         }
-        if (s_diag_stop || now_ms() >= s_diag_deadline_ms) {
+        if (s_diag_stop) {
+            if (s_boot_capture) {
+                ESP_LOGW(TAG, "boot capture stopped");
+            }
+            diag_cleanup();
+            continue;
+        }
+        const uint32_t now = now_ms();
+        const bool boot_expired = s_boot_capture && now >= s_boot_deadline_ms;
+        if (!s_boot_capture && now >= s_diag_deadline_ms) {
             diag_cleanup();
             continue;
         }
         if (!s_keepalive_held) {
+            const esp_err_t wifi_err = uni_wifi_init();
+            if (wifi_err != ESP_OK) {
+                set_error("wifi init failed");
+                set_status("WIFI ERROR");
+                if (s_boot_capture) {
+                    finish_boot_capture(false);
+                }
+                diag_cleanup();
+                continue;
+            }
             uni_wifi_keepalive_acquire();
             s_keepalive_held = true;
         }
         if (!uni_wifi_is_connected()) {
+            if (boot_expired) {
+                finish_boot_capture(false);
+                diag_cleanup();
+                continue;
+            }
             if (!uni_wifi_has_credentials()) {
                 set_error("no wifi credentials");
                 set_status("NO WI-FI");
+                if (s_boot_capture) {
+                    finish_boot_capture(false);
+                }
                 diag_cleanup();
                 continue;
             }
@@ -521,7 +625,11 @@ void agent_log_task(void *arg)
             uni_wifi_connect();
             for (int i = 0; i < 200 && s_diag_active && !s_diag_stop; i++) {
                 vTaskDelay(pdMS_TO_TICKS(100));
+                flush_nvs_if_due(false);
                 if (uni_wifi_is_connected()) {
+                    break;
+                }
+                if (s_boot_capture && now_ms() >= s_boot_deadline_ms) {
                     break;
                 }
                 if (!uni_wifi_is_busy() && !uni_wifi_is_connected()) {
@@ -531,6 +639,9 @@ void agent_log_task(void *arg)
             if (!uni_wifi_is_connected()) {
                 set_error("wifi connect failed");
                 set_status("WIFI ERROR");
+                if (s_boot_capture) {
+                    finish_boot_capture(false);
+                }
                 diag_cleanup();
                 continue;
             }
@@ -544,6 +655,10 @@ void agent_log_task(void *arg)
             if (rc >= 200 && rc < 300) {
                 s_prev_sent = true;
                 sent_any = true;
+                s_last_error[0] = '\0';
+                if (s_boot_capture) {
+                    s_boot_uploaded = true;
+                }
                 s_last_send_ms = now_ms();
             } else {
                 snprintf(s_last_error, sizeof(s_last_error), "ingest prev HTTP %d", rc);
@@ -552,7 +667,12 @@ void agent_log_task(void *arg)
                 } else {
                     set_status("RETRY");
                 }
-                vTaskDelay(pdMS_TO_TICKS(3000));
+                if (s_boot_capture && now_ms() >= s_boot_deadline_ms) {
+                    finish_boot_capture(false);
+                    diag_cleanup();
+                } else {
+                    vTaskDelay(pdMS_TO_TICKS(3000));
+                }
                 continue;
             }
         }
@@ -562,7 +682,12 @@ void agent_log_task(void *arg)
         if (!batch) {
             set_error("no memory");
             set_status("ERROR");
-            vTaskDelay(pdMS_TO_TICKS(2000));
+            if (s_boot_capture && now_ms() >= s_boot_deadline_ms) {
+                finish_boot_capture(false);
+                diag_cleanup();
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(2000));
+            }
             continue;
         }
         if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
@@ -591,6 +716,9 @@ void agent_log_task(void *arg)
                 if (rc >= 200 && rc < 300) {
                     s_sent_seq = batch[count - 1].seq;
                     sent_any = true;
+                    if (s_boot_capture) {
+                        s_boot_uploaded = true;
+                    }
                     s_last_send_ms = now_ms();
                     s_last_error[0] = '\0';
                 } else {
@@ -609,7 +737,13 @@ void agent_log_task(void *arg)
         if (sent_any) {
             set_status("ACTIVE");
         }
-        if (!s_diag_active) {
+        if (s_boot_capture && now_ms() >= s_boot_deadline_ms) {
+            const bool success = s_boot_uploaded &&
+                                 (s_prev_count == 0 || s_prev_sent) &&
+                                 s_last_error[0] == '\0';
+            finish_boot_capture(success);
+            diag_cleanup();
+        } else if (!s_diag_active) {
             diag_cleanup();
         }
     }
@@ -634,12 +768,56 @@ void uni_agent_log_init(void)
     load_prev_tail();
     s_orig_vprintf = esp_log_set_vprintf(agent_log_vprintf);
     s_last_flush_ms = now_ms();
+
+    bool boot_armed = false;
+    uint8_t boot_tries = 0;
+    read_boot_state(&boot_armed, &boot_tries);
+    bool boot_exhausted = false;
+    if (boot_armed) {
+        if (boot_tries >= BOOT_CAPTURE_MAX_TRIES) {
+            boot_exhausted = true;
+            write_boot_state(false, 0);
+        } else {
+            boot_tries++;
+            s_boot_tries = boot_tries;
+            write_boot_state(true, boot_tries);
+            s_boot_capture = true;
+            s_boot_uploaded = false;
+            s_diag_stop = false;
+            s_diag_active = true;
+            s_boot_deadline_ms = now_ms() + BOOT_CAPTURE_MS;
+            set_status("STARTING");
+        }
+    }
+    if (s_boot_capture) {
+        const esp_app_desc_t *app = esp_app_get_description();
+        ESP_LOGI(TAG, "boot capture start fw=%s reset=%s try=%u/%u",
+                 app && app->version[0] ? app->version : "?",
+                 reset_reason_text(esp_reset_reason()),
+                 (unsigned)s_boot_tries, (unsigned)BOOT_CAPTURE_MAX_TRIES);
+    } else if (boot_exhausted) {
+        ESP_LOGW(TAG, "boot capture attempts exhausted");
+    }
     xTaskCreate(agent_log_task, "uni_agent_log", 6144, nullptr, 2, nullptr);
 }
 
 bool uni_agent_log_available(void)
 {
     return s_available;
+}
+
+esp_err_t uni_agent_log_arm_boot_capture(void)
+{
+    if (!s_initialized || !s_available) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const esp_err_t err = write_boot_state(true, 0);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "boot capture armed");
+    } else {
+        ESP_LOGW(TAG, "boot capture arm failed: %s", esp_err_to_name(err));
+    }
+    return err;
 }
 
 bool uni_agent_log_diag_active(void)
@@ -655,6 +833,8 @@ esp_err_t uni_agent_log_diag_start(void)
     if (s_diag_active) {
         return ESP_OK;
     }
+    s_boot_capture = false;
+    s_boot_uploaded = false;
     s_diag_stop = false;
     s_diag_deadline_ms = now_ms() + DIAG_SESSION_MS;
     s_diag_active = true;
@@ -677,7 +857,9 @@ uint32_t uni_agent_log_diag_remaining_ms(void)
         return 0;
     }
     const uint32_t now = now_ms();
-    return s_diag_deadline_ms > now ? s_diag_deadline_ms - now : 0;
+    const uint32_t deadline = s_boot_capture ? s_boot_deadline_ms
+                                             : s_diag_deadline_ms;
+    return deadline > now ? deadline - now : 0;
 }
 
 const char *uni_agent_log_diag_status(void)

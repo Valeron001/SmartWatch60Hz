@@ -445,6 +445,8 @@ Wi-Fi OTA:
   состояние;
 - приложение `WIFI OTA` в `components/uni_ui/apps/app_wifi.cpp`;
 - экран поддерживает SCAN, выбор сети, Brookesia-клавиатуру и ввод пароля;
+- в `WI-FI OTA` только заводская OTA-кнопка; кнопка и запуск custom OTA —
+  только в приложении `CUST`;
 - credentials сохраняются в NVS только после успешного `connect_ap`;
 - из-за внутренней RAM под Wi-Fi используются 16 строк/2 DMA buffers;
   не поднимать band rows обратно без проверки `wifi_scan`/`wifi_init`;
@@ -685,7 +687,9 @@ Wi-Fi OTA:
   `partitions.csv`). После падения/перезагрузки прошлый хвост поднимается с
   флагом `prev=true` + строка `RESET reason=...`. Panic-backtrace ROM не
   перехватывается.
-- **Передача логов — только по кнопке в CUST.** Сессия диагностики:
+- **Передача логов — только по кнопке в CUST.** Сессия диагностики перед
+  подключением сама вызывает `uni_wifi_init()`, поэтому Wi‑Fi поднимается
+  независимо от того, открывали ли `WI-FI OTA` в этой загрузке:
   `uni_wifi_keepalive_acquire()` → подключение по сохранённым credentials →
   отправка буфера (prev + текущий) и live-батчей на
   `POST https://control.otattcounter.ru/api/v1/agent-dev/logs/ingest` (по MAC,
@@ -703,6 +707,31 @@ Wi-Fi OTA:
   для переопределения URL в agent-сборках; `--disable` пишет
   `UNI_AGENT_LOG_ENABLED 0`. Firmware worker генерирует заголовок перед
   `idf.py build` (см. `docs/FIRMWARE_EDITOR_DEPLOY.md`).
+- **Стек системных задач:** vprintf-хук логгера вызывается из чужих задач
+  (включая `sys_evt`), поэтому не делать копий буфера и крупных локальных
+  массивов: `agent_log_vprintf` форматирует в один буфер 256 Б, разбор идёт
+  in-place. В `sdkconfig.defaults` задан
+  `CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096`; при уменьшении начинается
+  stack overflow в `sys_evt` при Wi‑Fi событиях/логировании.
+- **Фильтр шумных логов:** в `main.cpp` после общего `ESP_LOG_INFO` тег
+  `gpio` понижен до `WARN`, теги `sdmmc_*`/`sdspi_*`/`vfs_fat_sdmmc` — до
+  `NONE`; периодические fps/full/sd-read статистики переведены на `ESP_LOGD`.
+  Ошибки монтирования SD внутри `ui_bh_mount_sd_locked()` — `ESP_LOGD`; в
+  `ui_bh_task()` предупреждения `sd: not mounted` и
+  `sd: no watch-face assets -> galaxy fallback` не чаще раза в 60 с.
+- **Boot-диагностика после custom OTA:** кнопка `КАСТОМНАЯ ПРОШИВКА` сразу
+  вызывает `uni_agent_log_arm_boot_capture()`: в NVS `crashlog` пишутся
+  `boot_diag=1` и `boot_tries=0`. После перезагрузки `uni_agent_log_init()`
+  сам запускает сессию без входа в CUST: окно 60 с (`BOOT_CAPTURE_MS`), Wi‑Fi
+  сразу поднимается по сохранённым credentials, `prev`-логи с
+  `RESET reason=...` и текущие boot-логи уходят батчами каждые ~200 мс,
+  NVS-хвост сбрасывается каждые 500 мс (`BOOT_NVS_FLUSH_INTERVAL_MS`).
+  Флаг `boot_diag` сбрасывается только после успешного boot-окна (окно
+  прошло, `prev` и live-логи приняты 2xx). При краше/ошибке флаг остаётся,
+  следующая загрузка повторяет захват; максимум 5 попыток
+  (`BOOT_CAPTURE_MAX_TRIES`), после чего флаг снимается, а логи остаются в
+  NVS для ручной диагностики. Ручная «ДИАГНОСТИКА ЛОГОВ» работает как
+  раньше (10 минут).
 - Серверная часть, endpoints, SSE, вкладка «Логи часов» и ограничения —
   `docs/AGENT_DEV_PAGE_DEPLOY.md` (разделы 5.5, 6.10, 9.7, 10.5, 14).
   В логи не писать пароли/токены.

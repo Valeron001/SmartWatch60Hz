@@ -24,6 +24,14 @@ static void ota_validate_task(void *arg)
 extern "C" void app_main(void)
 {
     esp_log_level_set("*", ESP_LOG_INFO);
+    esp_log_level_set("gpio", ESP_LOG_WARN);
+    esp_log_level_set("sdmmc_sd", ESP_LOG_NONE);
+    esp_log_level_set("sdmmc_common", ESP_LOG_NONE);
+    esp_log_level_set("sdmmc_init", ESP_LOG_NONE);
+    esp_log_level_set("sdmmc_cmd", ESP_LOG_NONE);
+    esp_log_level_set("sdspi_host", ESP_LOG_NONE);
+    esp_log_level_set("sdspi_transaction", ESP_LOG_NONE);
+    esp_log_level_set("vfs_fat_sdmmc", ESP_LOG_NONE);
     uni_agent_log_init();
 
     if (!uni_ui_begin()) {
