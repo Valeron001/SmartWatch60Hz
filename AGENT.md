@@ -744,6 +744,15 @@ Wi-Fi OTA:
   in-place. В `sdkconfig.defaults` задан
   `CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096`; при уменьшении начинается
   stack overflow в `sys_evt` при Wi‑Fi событиях/логировании.
+- **Скорость доставки логов:** активная сессия `uni_agent_log` просыпается по
+  `xTaskNotifyGive()` из `capture_line()` и/или по таймауту 100 мс
+  (`ACTIVE_TASK_INTERVAL_MS`), батчится с debounce 50 мс
+  (`LOG_DEBOUNCE_MS`). При backlog задача не ждёт следующий интервал
+  (`has_unsent_logs()` → немедленный следующий батч). HTTP-клиент
+  переиспользуется между батчами (`esp_http_client_perform`, keep-alive) и
+  сбрасывается в `diag_cleanup()`/при ошибке. `s_suspend` подавляет capture
+  только в задаче, выполняющей NVS/HTTP (логи других задач во время отправки
+  не теряются).
 - **Фильтр шумных логов:** в `main.cpp` после общего `ESP_LOG_INFO` тег
   `gpio` понижен до `WARN`, теги `sdmmc_*`/`sdspi_*`/`vfs_fat_sdmmc` — до
   `NONE`; периодические fps/full/sd-read статистики переведены на `ESP_LOGD`.

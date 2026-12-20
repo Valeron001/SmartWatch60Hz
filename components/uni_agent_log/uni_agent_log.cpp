@@ -69,7 +69,9 @@ constexpr uint32_t BOOT_CAPTURE_MS = 60 * 1000;
 constexpr uint8_t BOOT_CAPTURE_MAX_TRIES = 5;
 constexpr uint32_t NVS_FLUSH_INTERVAL_MS = 10000;
 constexpr uint32_t BOOT_NVS_FLUSH_INTERVAL_MS = 500;
-constexpr uint32_t BOOT_TASK_INTERVAL_MS = 200;
+constexpr uint32_t ACTIVE_TASK_INTERVAL_MS = 100;
+constexpr uint32_t IDLE_TASK_INTERVAL_MS = 1000;
+constexpr uint32_t LOG_DEBOUNCE_MS = 50;
 constexpr uint32_t HEARTBEAT_MS = 10000;
 constexpr const char *NVS_NS = "crashlog";
 constexpr const char *NVS_KEY = "tail";
@@ -110,6 +112,10 @@ int s_head;
 int s_count;
 uint32_t s_next_seq = 1;
 volatile int s_suspend;
+TaskHandle_t volatile s_suspend_owner;
+TaskHandle_t s_log_task;
+volatile uint32_t s_batch_due_ms;
+esp_http_client_handle_t s_http;
 bool s_available;
 bool s_initialized;
 vprintf_like_t s_orig_vprintf;
@@ -138,6 +144,37 @@ uint32_t s_last_send_ms;
 uint32_t now_ms()
 {
     return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+void suspend_begin()
+{
+    if (s_suspend == 0) {
+        s_suspend_owner = xTaskGetCurrentTaskHandle();
+    }
+    s_suspend = s_suspend + 1;
+}
+
+void suspend_end()
+{
+    if (s_suspend > 0) {
+        s_suspend = s_suspend - 1;
+    }
+    if (s_suspend == 0) {
+        s_suspend_owner = nullptr;
+    }
+}
+
+bool capture_suppressed()
+{
+    return s_suspend > 0 &&
+           xTaskGetCurrentTaskHandle() == s_suspend_owner;
+}
+
+void wake_log_task()
+{
+    if (s_log_task) {
+        xTaskNotifyGive(s_log_task);
+    }
 }
 
 
@@ -306,7 +343,7 @@ void flush_nvs_if_due(bool force)
     if (!tail) {
         return;
     }
-    s_suspend = s_suspend + 1;
+    suspend_begin();
     if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
         const int take = s_count < PERSIST_CAP ? s_count : PERSIST_CAP;
         tail->magic = 0x41474C47;
@@ -331,13 +368,13 @@ void flush_nvs_if_due(bool force)
             nvs_close(h);
         }
     }
-    s_suspend = s_suspend - 1;
+    suspend_end();
     heap_caps_free(tail);
 }
 
 void capture_line(uint8_t level, const char *tag, const char *msg)
 {
-    if (!s_available || s_suspend > 0 || !s_mutex) {
+    if (!s_available || capture_suppressed() || !s_mutex) {
         return;
     }
     if (xSemaphoreTake(s_mutex, 0) != pdTRUE) {
@@ -357,7 +394,15 @@ void capture_line(uint8_t level, const char *tag, const char *msg)
     copy_str(line.msg, sizeof(line.msg), msg);
     s_count++;
     s_dirty = true;
+    bool wake = false;
+    if (s_diag_active && s_log_task && s_batch_due_ms == 0) {
+        s_batch_due_ms = now_ms() + LOG_DEBOUNCE_MS;
+        wake = true;
+    }
     xSemaphoreGive(s_mutex);
+    if (wake) {
+        xTaskNotifyGive(s_log_task);
+    }
 }
 
 void parse_and_capture(char *buf)
@@ -425,6 +470,36 @@ int get_mac_str(char *out, size_t len)
                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
+void http_client_reset()
+{
+    if (s_http) {
+        esp_http_client_cleanup(s_http);
+        s_http = nullptr;
+    }
+}
+
+esp_http_client_handle_t http_client_ensure()
+{
+    if (s_http) {
+        return s_http;
+    }
+    esp_http_client_config_t cfg = {};
+    cfg.url = UNI_AGENT_LOG_URL;
+    cfg.method = HTTP_METHOD_POST;
+    cfg.timeout_ms = 10000;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.buffer_size = 2048;
+    cfg.keep_alive_enable = true;
+    cfg.keep_alive_idle = 5;
+    cfg.keep_alive_interval = 5;
+    cfg.keep_alive_count = 3;
+    s_http = esp_http_client_init(&cfg);
+    if (s_http) {
+        esp_http_client_set_header(s_http, "Content-Type", "application/json");
+    }
+    return s_http;
+}
+
 int send_batch(const LogLine *lines, int count, bool prev, const PrevLine *prev_lines,
                int prev_count, bool heartbeat)
 {
@@ -488,40 +563,25 @@ int send_batch(const LogLine *lines, int count, bool prev, const PrevLine *prev_
         return -2;
     }
 
-    s_suspend = s_suspend + 1;
-    esp_http_client_config_t cfg = {};
-    cfg.url = UNI_AGENT_LOG_URL;
-    cfg.method = HTTP_METHOD_POST;
-    cfg.timeout_ms = 10000;
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.buffer_size = 2048;
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    suspend_begin();
     int result = -1;
+    esp_http_client_handle_t client = http_client_ensure();
     if (client) {
-        esp_http_client_set_header(client, "Content-Type", "application/json");
-        esp_err_t err = esp_http_client_open(client, (int)body_len);
-        if (err == ESP_OK) {
-            int written = 0;
-            while (written < (int)body_len) {
-                const int n = esp_http_client_write(client, body + written,
-                                                    (int)body_len - written);
-                if (n <= 0) {
-                    err = ESP_FAIL;
-                    break;
-                }
-                written += n;
-            }
+        const esp_err_t set_err =
+            esp_http_client_set_post_field(client, body, (int)body_len);
+        if (set_err == ESP_OK) {
+            const esp_err_t err = esp_http_client_perform(client);
             if (err == ESP_OK) {
-                if (esp_http_client_fetch_headers(client) >= 0) {
-                    result = esp_http_client_get_status_code(client);
-                }
+                result = esp_http_client_get_status_code(client);
+            } else {
+                http_client_reset();
             }
+        } else {
+            http_client_reset();
         }
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
     }
     free(body);
-    s_suspend = s_suspend - 1;
+    suspend_end();
     return result;
 }
 
@@ -546,6 +606,8 @@ void diag_cleanup()
     if (was_deferred) {
         s_deferred_pending = false;
     }
+    s_batch_due_ms = 0;
+    http_client_reset();
     set_status("IDLE");
 }
 
@@ -600,12 +662,25 @@ void agent_log_task(void *arg)
 {
     (void)arg;
     bool first_loop = true;
+    bool immediate_next = false;
     while (true) {
-        if (!first_loop) {
-            const bool fast = s_boot_capture || s_deferred_session;
-            vTaskDelay(pdMS_TO_TICKS(fast ? BOOT_TASK_INTERVAL_MS : 1000));
+        if (!first_loop && !immediate_next) {
+            const uint32_t wait_ms = s_diag_active ? ACTIVE_TASK_INTERVAL_MS
+                                                   : IDLE_TASK_INTERVAL_MS;
+            const uint32_t notified =
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
+            if (s_diag_active && notified) {
+                const uint32_t due = s_batch_due_ms;
+                if (due != 0) {
+                    const int32_t rem = (int32_t)(due - now_ms());
+                    if (rem > 0) {
+                        vTaskDelay(pdMS_TO_TICKS((uint32_t)rem));
+                    }
+                }
+            }
         }
         first_loop = false;
+        immediate_next = false;
         flush_nvs_if_due(false);
 
         if (!s_diag_active) {
@@ -738,6 +813,7 @@ void agent_log_task(void *arg)
             continue;
         }
         if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+            s_batch_due_ms = 0;
             int count = 0;
             int start = 0;
             for (int i = 0; i < s_count; i++) {
@@ -790,6 +866,9 @@ void agent_log_task(void *arg)
             s_deferred_session = false;
             diag_cleanup();
             continue;
+        }
+        if (sent_any && has_unsent_logs()) {
+            immediate_next = true;
         }
         if (s_boot_capture && now_ms() >= s_boot_deadline_ms) {
             const bool success = s_boot_uploaded &&
@@ -852,7 +931,8 @@ void uni_agent_log_init(void)
     } else if (boot_exhausted) {
         ESP_LOGW(TAG, "boot capture attempts exhausted");
     }
-    xTaskCreate(agent_log_task, "uni_agent_log", 6144, nullptr, 2, nullptr);
+    xTaskCreate(agent_log_task, "uni_agent_log", 6144, nullptr, 2,
+                &s_log_task);
 }
 
 bool uni_agent_log_available(void)
@@ -898,6 +978,7 @@ void uni_agent_log_after_ble_release(void)
     }
     s_boot_capture = false;
     s_boot_uploaded = false;
+    s_batch_due_ms = 0;
     s_deferred_session = true;
     s_diag_stop = false;
     s_diag_deadline_ms = now_ms() + DEFERRED_SESSION_MS;
@@ -905,6 +986,7 @@ void uni_agent_log_after_ble_release(void)
     set_error("");
     set_status("ОТПРАВКА ПОСЛЕ BLE");
     ESP_LOGI(TAG, "deferred upload scheduled after BLE");
+    wake_log_task();
 }
 
 const char *uni_agent_log_deferred_status(void)
@@ -930,6 +1012,7 @@ bool uni_agent_log_suspend(uint32_t timeout_ms)
         return true;
     }
     s_diag_stop = true;
+    wake_log_task();
     uint32_t waited = 0;
     while ((s_diag_active || s_keepalive_held) && waited < timeout_ms) {
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -955,11 +1038,13 @@ esp_err_t uni_agent_log_diag_start(void)
     }
     s_boot_capture = false;
     s_boot_uploaded = false;
+    s_batch_due_ms = 0;
     s_diag_stop = false;
     s_diag_deadline_ms = now_ms() + DIAG_SESSION_MS;
     s_diag_active = true;
     set_error("");
     set_status("STARTING");
+    wake_log_task();
     return ESP_OK;
 }
 
@@ -968,6 +1053,7 @@ void uni_agent_log_diag_stop(void)
     if (s_diag_active) {
         s_diag_stop = true;
         set_status("STOPPING");
+        wake_log_task();
     }
 }
 
