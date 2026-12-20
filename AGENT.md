@@ -815,9 +815,10 @@ Wi-Fi OTA:
   - `ota_validate_task` основной прошивки подтверждает образ через 10 с;
     health-счётчик закрывает падения после подтверждения (bootloop/watchdog),
     кнопка RECOVERY — сломанные Wi‑Fi/OTA при живом UI.
-  - В `uni_wifi` при cross-track OTA в custom запрещён откат версии:
-    для `target_custom` требуется `version_cmp > 0` (нельзя с factory 1.3.0
-    перейти на старый custom 1.2.15); переход custom → factory разрешён.
+  - В `uni_wifi` проверка версии действует только внутри одного трека
+    (`same_track && version_cmp <= 0` → `NO_UPDATE`): origin → custom можно
+    ставить **любую** версию custom (включая старую), custom → origin ставит
+    последнюю заводскую, custom → custom — только более новую.
   - **Прошивка только через `tools/flash_all.ps1`:** IDF `flash` target пишет
     main в первый app-раздел (`factory`), то есть затирает recovery. Скрипт
     пишет recovery в `0x20000`, main в `0x140000`, а также генерирует

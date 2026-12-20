@@ -478,9 +478,10 @@ PONG прошёл путь от проверки вложенных скругл
   подтверждение → `esp_ota_set_boot_partition(factory)` → перезагрузка.
   `main.cpp` вызывает health-guard до инициализации UI/логов; при ошибке
   `uni_ui_begin()` также уходит в factory recovery, если он доступен.
-- В `uni_wifi` исправлен cross-track downgrade: при OTA на custom теперь
-  требуется `version_cmp > 0`; переход `factory 1.3.0 → custom 1.2.15`
-  блокируется, переход custom → factory по-прежнему разрешён.
+- В `uni_wifi` уточнены правила смены трека: проверка версии снова только
+  внутри одного трека (`same_track && version_cmp <= 0` → `NO_UPDATE`);
+  origin → custom разрешает любую версию custom, custom → origin ставит
+  последнюю заводскую, custom → custom — только более новую.
 - Добавлены `tools/flash_all.ps1` и `tools/make_ota_data.py`; `flash-and-monitor.ps1`
   использует их. Обычный `idf.py flash` в корне опасен: IDF пишет main в
   factory-раздел и затирает recovery. Скрипт собирает оба проекта, генерирует

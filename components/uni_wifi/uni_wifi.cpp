@@ -898,13 +898,7 @@ OtaOutcome perform_ota(const char *url, uni_wifi_ota_track_t target_track)
              current_version, current_custom ? "custom" : "factory",
              remote.version, remote_custom ? "custom" : "factory",
              version_cmp, same_track ? 1 : 0);
-    if (target_custom) {
-        if (version_cmp <= 0) {
-            ESP_LOGI(TAG, "OTA skipped: remote version is not newer");
-            esp_https_ota_abort(handle);
-            return OtaOutcome::NoUpdate;
-        }
-    } else if (same_track && version_cmp <= 0) {
+    if (same_track && version_cmp <= 0) {
         ESP_LOGI(TAG, "OTA skipped: remote version is not newer");
         esp_https_ota_abort(handle);
         return OtaOutcome::NoUpdate;
