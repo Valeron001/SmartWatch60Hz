@@ -724,28 +724,6 @@ void ble_config_cb(uint8_t max_point, uint8_t max_serve, uint8_t max_wins,
     cfg_pending = true;
 }
 
-void wifi_off_task(void *)
-{
-    for (int i = 0; i < 50 && uni_wifi_is_busy(); i++) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    uni_wifi_stop();
-    vTaskDelete(nullptr);
-}
-
-void wifi_shutdown_for_ttcounter()
-{
-    if (uni_wifi_is_busy()) {
-        BaseType_t ret =
-            xTaskCreate(wifi_off_task, "ttc_wifi_off", 3072, nullptr, 3, nullptr);
-        if (ret != pdPASS) {
-            ESP_LOGW(TTC_TAG, "wifi off task create failed");
-        }
-    } else {
-        uni_wifi_stop();
-    }
-}
-
 uint8_t game_other(uint8_t player)
 {
     return player == 1 ? 2 : 1;
@@ -1279,9 +1257,6 @@ void game_start()
     tt_counter_imu_stop();
 
     if (!state.display_device) {
-        if (!uni_wifi_is_busy()) {
-            uni_wifi_stop();
-        }
         uni_ttc_ble_set_vibro_cb(ble_vibro_cb);
         uni_ttc_ble_set_battery_cb(ble_battery_mv_cb);
         uni_ttc_ble_set_conn_cb(ble_conn_cb);
@@ -1943,7 +1918,6 @@ bool menu_touch(ui_app_ctx_t *ctx, int phase, int x, int y, int dx, int dy)
 void ui_ttcounter_app_enter(ui_app_ctx_t *ctx)
 {
     (void)ctx;
-    wifi_shutdown_for_ttcounter();
     tt_counter_imu_stop();
     uni_ttc_ble_release();
     settings_load();

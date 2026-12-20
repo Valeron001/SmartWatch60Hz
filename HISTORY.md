@@ -420,3 +420,12 @@ PONG прошёл путь от проверки вложенных скругл
   попыток монтирования SD и периодические fps/full/sd-read логи переведены на
   `DEBUG`; `sd: not mounted` и `sd: no watch-face assets -> galaxy fallback`
   выводятся не чаще раза в 60 с.
+- Добавлен глобальный радиокоординатор `components/uni_radio/`:
+  - перед любым BLE-стеком `uni_radio_acquire_ble()` останавливает
+    диагностику/логи и полностью Wi‑Fi; новые Wi‑Fi API при активном BLE
+    возвращают `ESP_ERR_INVALID_STATE`;
+  - `uni_radio_release_ble()` только разблокирует Wi‑Fi (Wi‑Fi не обязан
+    выключаться/включаться при выходе из приложения);
+  - `uni_ui` при выходе из приложения принудительно освобождает оставшийся
+    BLE и всегда глушит IMU (`tt_counter_imu_stop`, `imu_service_force_release`,
+    `uni_imu_force_release`) для любых приложений.

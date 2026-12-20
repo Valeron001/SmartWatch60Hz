@@ -35,6 +35,7 @@ void imu_service_deinit(void);
  */
 bool imu_service_acquire(void);
 void imu_service_release(void);
+void imu_service_force_release(void);
 
 /**
  * @brief Suspend/resume for deep/light sleep.

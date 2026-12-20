@@ -25,6 +25,7 @@ void uni_agent_log_init(void) {}
 bool uni_agent_log_available(void) { return false; }
 esp_err_t uni_agent_log_arm_boot_capture(void) { return ESP_ERR_NOT_SUPPORTED; }
 bool uni_agent_log_diag_active(void) { return false; }
+bool uni_agent_log_suspend(uint32_t timeout_ms) { (void)timeout_ms; return true; }
 esp_err_t uni_agent_log_diag_start(void) { return ESP_ERR_NOT_SUPPORTED; }
 void uni_agent_log_diag_stop(void) {}
 uint32_t uni_agent_log_diag_remaining_ms(void) { return 0; }
@@ -586,6 +587,12 @@ void agent_log_task(void *arg)
             diag_cleanup();
             continue;
         }
+        if (uni_wifi_is_ble_locked()) {
+            set_error("wifi locked for ble");
+            set_status("BLE ACTIVE");
+            diag_cleanup();
+            continue;
+        }
         const uint32_t now = now_ms();
         const bool boot_expired = s_boot_capture && now >= s_boot_deadline_ms;
         if (!s_boot_capture && now >= s_diag_deadline_ms) {
@@ -825,9 +832,33 @@ bool uni_agent_log_diag_active(void)
     return s_diag_active;
 }
 
+bool uni_agent_log_suspend(uint32_t timeout_ms)
+{
+    if (!s_initialized || !s_available) {
+        return true;
+    }
+    if (!s_diag_active && !s_keepalive_held) {
+        return true;
+    }
+    s_diag_stop = true;
+    uint32_t waited = 0;
+    while ((s_diag_active || s_keepalive_held) && waited < timeout_ms) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        waited += 20;
+    }
+    const bool ok = !s_diag_active && !s_keepalive_held;
+    if (!ok) {
+        ESP_LOGW(TAG, "suspend timeout");
+    }
+    return ok;
+}
+
 esp_err_t uni_agent_log_diag_start(void)
 {
     if (!s_available) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (uni_wifi_is_ble_locked()) {
         return ESP_ERR_INVALID_STATE;
     }
     if (s_diag_active) {

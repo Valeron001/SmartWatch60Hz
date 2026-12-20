@@ -17,7 +17,10 @@
 #include "uni_settings.h"
 #include "uni_audio.h"
 #include "uni_imu.h"
+#include "uni_radio.h"
+#include "imu_service.h"
 #include "imu_service_port.h"
+#include "imu_port.h"
 #include "uni_wifi.h"
 #include "uni_font.h"
 #include "brookesia_fonts.h"
@@ -1995,6 +1998,18 @@ static void ui_app_enter(int index)
     }
 }
 
+static void ui_app_cleanup_resources(int index)
+{
+    if (uni_radio_ble_active()) {
+        ESP_LOGW(UNI_UI_TAG, "app %d exit: BLE still active, forcing shutdown",
+                 index);
+        uni_radio_force_release_ble();
+    }
+    tt_counter_imu_stop();
+    imu_service_force_release();
+    uni_imu_force_release();
+}
+
 static void ui_app_exit(int index)
 {
     const ui_app_t *app = ui_app_at(index);
@@ -2005,6 +2020,7 @@ static void ui_app_exit(int index)
     if (app->exit) {
         app->exit(&ui_app_ctx);
     }
+    ui_app_cleanup_resources(index);
 }
 
 enum {
@@ -3185,6 +3201,11 @@ static void ui_state_load(void)
 static void ui_power_off(void)
 {
     ESP_LOGW(UNI_UI_TAG, "Power off: PMU shutdown");
+    if (ui_screen == UI_SCREEN_APP) {
+        ui_app_exit(ui_app_index);
+    } else {
+        ui_app_cleanup_resources(-1);
+    }
     ui_rtc_sample_t rtc_state;
     if (ui_rtc_sample_read(&rtc_state)) {
         ui_rtc_sample_log("power-off", &rtc_state);

@@ -12,6 +12,7 @@ extern "C" {
 esp_err_t uni_imu_bind_i2c(i2c_master_bus_handle_t bus);
 bool uni_imu_acquire(void);
 void uni_imu_release(void);
+void uni_imu_force_release(void);
 
 bool uni_imu_is_ready(void);
 bool uni_imu_calibrate(void);

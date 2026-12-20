@@ -14,6 +14,7 @@ bool uni_agent_log_available(void);
 esp_err_t uni_agent_log_arm_boot_capture(void);
 
 bool uni_agent_log_diag_active(void);
+bool uni_agent_log_suspend(uint32_t timeout_ms);
 esp_err_t uni_agent_log_diag_start(void);
 void uni_agent_log_diag_stop(void);
 uint32_t uni_agent_log_diag_remaining_ms(void);

@@ -74,7 +74,11 @@ void uni_wifi_get_ota_versions(char *current, size_t current_len,
 bool uni_wifi_has_ota_success(void);
 bool uni_wifi_consume_ota_success(void);
 void uni_wifi_stop(void);
+esp_err_t uni_wifi_stop_wait(uint32_t timeout_ms);
+bool uni_wifi_is_active(void);
 bool uni_wifi_is_busy(void);
+void uni_wifi_set_ble_lock(bool locked);
+bool uni_wifi_is_ble_locked(void);
 void uni_wifi_keepalive_acquire(void);
 void uni_wifi_keepalive_release(void);
 int uni_wifi_keepalive_count(void);

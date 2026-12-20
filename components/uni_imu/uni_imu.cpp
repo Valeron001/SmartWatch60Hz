@@ -174,6 +174,17 @@ void uni_imu_release(void)
     xSemaphoreGive(s_mutex);
 }
 
+void uni_imu_force_release(void)
+{
+    if (!s_mutex) {
+        return;
+    }
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_refcount = 0;
+    deinit_locked();
+    xSemaphoreGive(s_mutex);
+}
+
 bool uni_imu_is_ready(void)
 {
     return s_initialized;

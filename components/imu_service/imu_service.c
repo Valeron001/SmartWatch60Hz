@@ -505,6 +505,19 @@ void imu_service_release(void)
     }
 }
 
+void imu_service_force_release(void)
+{
+    if (!s_inited || !s_mutex) return;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    const bool was_active = s_running || s_refcount > 0;
+    s_refcount = 0;
+    s_running = false;
+    xSemaphoreGive(s_mutex);
+    if (was_active) {
+        ESP_LOGI(TAG, "Force released (ref=0), task stopping");
+    }
+}
+
 /* ============================================================ */
 void imu_service_suspend(void)
 {

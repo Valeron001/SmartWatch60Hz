@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "cJSON.h"
+#include "esp_err.h"
 #include "esp_event.h"
 #include "esp_http_client.h"
 #include "esp_https_ota.h"
@@ -59,6 +60,7 @@ bool s_wifi_started;
 bool s_initialized;
 bool s_deiniting;
 bool s_busy;
+volatile bool s_ble_lock;
 int s_keepalive;
 int s_retry;
 int s_selected_slot;
@@ -477,13 +479,13 @@ void wifi_deinit_impl(void)
     if (s_wifi_started) {
         esp_wifi_disconnect();
         esp_wifi_stop();
+        esp_wifi_deinit();
         s_wifi_started = false;
     }
     if (s_netif) {
         esp_netif_destroy_default_wifi(s_netif);
         s_netif = nullptr;
     }
-    esp_wifi_deinit();
     lock();
     s_ip[0] = '\0';
     s_retry = 0;
@@ -493,6 +495,9 @@ void wifi_deinit_impl(void)
 
 esp_err_t wifi_ensure_started(void)
 {
+    if (s_ble_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
     if (s_wifi_started) {
         return ESP_OK;
     }
@@ -1148,6 +1153,9 @@ const char *uni_wifi_state_text(uni_wifi_state_t state)
 
 esp_err_t uni_wifi_connect(void)
 {
+    if (s_ble_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
     if (uni_wifi_get_state() == UNI_WIFI_CONNECTED) {
         return ESP_OK;
     }
@@ -1184,6 +1192,9 @@ esp_err_t uni_wifi_disconnect(void)
 
 esp_err_t uni_wifi_scan_start(void)
 {
+    if (s_ble_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
     return start_task(scan_task, "UNI_WIFI_SCAN");
 }
 
@@ -1206,6 +1217,9 @@ esp_err_t uni_wifi_connect_ap(const char *ssid, const char *password)
     if (!ssid || !ssid[0] || !password || !password[0]) {
         return ESP_ERR_INVALID_ARG;
     }
+    if (s_ble_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
     ConnectJob *job = static_cast<ConnectJob *>(malloc(sizeof(ConnectJob)));
     if (!job) {
         return ESP_ERR_NO_MEM;
@@ -1225,6 +1239,9 @@ esp_err_t uni_wifi_start_ota(uni_wifi_ota_track_t track)
     if (track != UNI_WIFI_OTA_TRACK_FACTORY &&
         track != UNI_WIFI_OTA_TRACK_CUSTOM) {
         return ESP_ERR_INVALID_ARG;
+    }
+    if (s_ble_lock) {
+        return ESP_ERR_INVALID_STATE;
     }
     const uni_wifi_state_t state = uni_wifi_get_state();
     if (state != UNI_WIFI_CONNECTED && state != UNI_WIFI_OTA_NO_UPDATE &&
@@ -1258,6 +1275,9 @@ uni_wifi_ota_track_t uni_wifi_get_current_track(void)
 
 esp_err_t uni_wifi_sync_time(uint32_t timeout_ms)
 {
+    if (s_ble_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
     if (!s_lock) {
         const esp_err_t init_err = uni_wifi_init();
         if (init_err != ESP_OK) {
@@ -1332,6 +1352,63 @@ void uni_wifi_stop(void)
     unlock();
     wifi_deinit_impl();
     set_state(UNI_WIFI_IDLE);
+}
+
+esp_err_t uni_wifi_stop_wait(uint32_t timeout_ms)
+{
+    if (!s_lock) {
+        return ESP_OK;
+    }
+    uint32_t waited = 0;
+    const uint32_t step = 50;
+    while (true) {
+        lock();
+        const bool busy = s_busy || s_keepalive > 0;
+        if (!busy) {
+            s_busy = true;
+            unlock();
+            break;
+        }
+        unlock();
+        if (waited >= timeout_ms) {
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(pdMS_TO_TICKS(step));
+        waited += step;
+    }
+    wifi_deinit_impl();
+    set_state(UNI_WIFI_IDLE);
+    lock();
+    s_busy = false;
+    unlock();
+    return ESP_OK;
+}
+
+bool uni_wifi_is_active(void)
+{
+    if (!s_lock) {
+        return false;
+    }
+    lock();
+    const bool active = s_wifi_started || s_netif != nullptr || s_busy;
+    unlock();
+    return active;
+}
+
+void uni_wifi_set_ble_lock(bool locked)
+{
+    if (s_lock) {
+        lock();
+        s_ble_lock = locked;
+        unlock();
+    } else {
+        s_ble_lock = locked;
+    }
+}
+
+bool uni_wifi_is_ble_locked(void)
+{
+    return s_ble_lock;
 }
 
 void uni_wifi_get_ota_progress(uni_wifi_ota_progress_t *out)

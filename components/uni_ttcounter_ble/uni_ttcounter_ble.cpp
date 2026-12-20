@@ -13,6 +13,7 @@
 #include "esp_gatts_api.h"
 #include "esp_gatt_common_api.h"
 #include "esp_log.h"
+#include "uni_radio.h"
 #include "nvs_flash.h"
 
 namespace {
@@ -191,6 +192,9 @@ SemaphoreHandle_t done_sem = nullptr;
 TaskHandle_t task_handle = nullptr;
 volatile bool stop_requested = false;
 int acquire_count = 0;
+bool radio_held = false;
+
+void ttc_ble_force_shutdown(void);
 
 uint16_t seq_button1 = 1;
 uint16_t seq_button2 = 1;
@@ -806,29 +810,77 @@ void stack_deinit()
     conn_id = 0;
 }
 
+void ttc_ble_force_shutdown(void)
+{
+    if (!api_lock) {
+        return;
+    }
+    TaskHandle_t task = nullptr;
+    xSemaphoreTake(api_lock, portMAX_DELAY);
+    acquire_count = 0;
+    radio_held = false;
+    if (task_handle != nullptr) {
+        task = task_handle;
+        stop_requested = true;
+    }
+    xSemaphoreGive(api_lock);
+    if (task) {
+        xTaskNotifyGive(task);
+        if (done_sem) {
+            xSemaphoreTake(done_sem, pdMS_TO_TICKS(5000));
+        }
+    }
+}
+
 void ble_task(void *arg)
 {
     (void)arg;
-    const bool ok = stack_init();
-    if (ok) {
-        stack_on = true;
-    } else {
-        stack_on = false;
+    if (!uni_radio_acquire_ble(3000, ttc_ble_force_shutdown)) {
+        ESP_LOGW(TAG, "radio acquire failed: Wi-Fi busy");
+        if (api_lock) {
+            xSemaphoreTake(api_lock, portMAX_DELAY);
+            task_handle = nullptr;
+            xSemaphoreGive(api_lock);
+        }
+        if (done_sem) {
+            xSemaphoreGive(done_sem);
+        }
+        vTaskDelete(nullptr);
+        return;
+    }
+    if (api_lock) {
+        xSemaphoreTake(api_lock, portMAX_DELAY);
+        radio_held = true;
+        xSemaphoreGive(api_lock);
     }
 
+    bool stop_before_init = false;
+    if (api_lock) {
+        xSemaphoreTake(api_lock, portMAX_DELAY);
+        stop_before_init = stop_requested;
+        xSemaphoreGive(api_lock);
+    }
+    const bool ok = !stop_before_init && stack_init();
     if (ok) {
+        stack_on = true;
         while (!stop_requested) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
         }
         stack_deinit();
+    } else {
+        stack_on = false;
     }
 
+    bool release_radio = false;
     if (api_lock) {
         xSemaphoreTake(api_lock, portMAX_DELAY);
-    }
-    task_handle = nullptr;
-    if (api_lock) {
+        release_radio = radio_held;
+        radio_held = false;
+        task_handle = nullptr;
         xSemaphoreGive(api_lock);
+    }
+    if (release_radio) {
+        uni_radio_release_ble();
     }
     if (done_sem) {
         xSemaphoreGive(done_sem);
@@ -854,6 +906,9 @@ bool uni_ttc_ble_acquire(void)
     xSemaphoreTake(api_lock, portMAX_DELAY);
     acquire_count++;
     if (task_handle == nullptr) {
+        if (done_sem) {
+            xSemaphoreTake(done_sem, 0);
+        }
         stop_requested = false;
         const BaseType_t ret =
             xTaskCreatePinnedToCore(ble_task, "ttc_ble", 8192, nullptr, 5,
@@ -888,7 +943,7 @@ void uni_ttc_ble_release(void)
     if (task) {
         xTaskNotifyGive(task);
         if (done_sem) {
-            xSemaphoreTake(done_sem, pdMS_TO_TICKS(3000));
+            xSemaphoreTake(done_sem, pdMS_TO_TICKS(5000));
         }
     }
 }

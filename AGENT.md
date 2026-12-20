@@ -659,7 +659,30 @@ Wi-Fi OTA:
 - Проверка применения: после compile убедиться, что нужные опции реально
   попали в `sdkconfig` и код под `#if CONFIG_...` скомпилирован.
 
-## 12. Proxy (заводская заглушка) и документация
+## 12. Глобальные правила радиоресурсов (BLE / Wi‑Fi / IMU)
+
+- **Wi‑Fi выключается до BLE всегда, для любых приложений.** Любой BLE-компонент
+  перед `esp_bt_controller_init()`/Bluedroid/NimBLE init обязан вызвать
+  `uni_radio_acquire_ble(timeout_ms, release_cb)` из `components/uni_radio/`.
+  Координатор блокирует новые Wi‑Fi API, вызывает `uni_agent_log_suspend()`,
+  полностью останавливает Wi‑Fi (`uni_wifi_stop_wait()`) и только потом
+  разрешает BLE. Пока BLE активно, Wi‑Fi `connect/scan/OTA/sync_time`
+  возвращают `ESP_ERR_INVALID_STATE`.
+- **BLE всегда выключается при выходе из приложения.** `ui_app_exit()` после
+  `app->exit` вызывает `ui_app_cleanup_resources()`; если
+  `uni_radio_ble_active()` ещё true, выполняется
+  `uni_radio_force_release_ble()` через зарегистрированный release-callback.
+  `uni_radio_release_ble()` только снимает запрет Wi‑Fi; Wi‑Fi после выхода из
+  BLE-приложения не обязан включаться или выключаться.
+- **IMU всегда выключается при выходе из приложения.** `ui_app_cleanup_resources()`
+  всегда вызывает `tt_counter_imu_stop()`, `imu_service_force_release()` и
+  `uni_imu_force_release()`. Это действует для `IMU BALL`, `TT Counter`, `SET` и
+  будущих приложений; повторный вызов безопасен.
+- Все переходы из приложения (back, idle, lock, setup, power-off, смена
+  приложения) идут через `ui_app_exit()`; ресурсы BLE/IMU не должны оставаться
+  активными после выхода.
+
+## 13. Proxy (заводская заглушка) и документация
 
 - В заводской прошивке 1.3.0 приложение Proxy — только заглушка: плитка
   `selector` (`PRX` / `SELECTOR`, `ui_generic_app_layout`), без собственного UI
@@ -674,7 +697,7 @@ Wi-Fi OTA:
   `uni_qr_render_rgb565`, `uni_qr_render_fullscreen`; крупные буферы — только
   в PSRAM, не на стеке UI-задачи (6 КБ).
 
-## 13. CUST и диагностические логи
+## 14. CUST и диагностические логи
 
 - **`CUST`** — отдельное приложение в лаунчере (`components/uni_ui/apps/app_cust.cpp`,
   id `cust`). В первой версии: кнопка `КАСТОМНАЯ ПРОШИВКА` (custom OTA с
