@@ -1,4 +1,5 @@
 #include "uni_app.h"
+#include "uni_agent_log.h"
 #include "uni_scene.h"
 #include "uni_wifi.h"
 
@@ -87,6 +88,12 @@ uni_scene::Node main_scan;
 uni_scene::Node main_disconnect;
 uni_scene::Node main_ota_factory;
 int shown_main_connected = -1;
+char main_notice_title[48];
+char main_notice_detail[48];
+uint32_t main_notice_until_ms;
+bool shown_main_colors_valid;
+uint16_t shown_main_state_color;
+uint16_t shown_main_ip_color;
 uni_scene::Node scan_status;
 uni_scene::Node scan_rows[SCAN_ROWS];
 uni_scene::Node kbd_pwd;
@@ -143,6 +150,31 @@ void set_text_if_changed(uni_scene::Node node, char *cache, size_t cache_size,
     memcpy(cache, text, copy);
     cache[copy] = '\0';
     scene->set_text(node, text);
+}
+
+bool main_notice_active(void)
+{
+    if (!main_notice_title[0]) {
+        return false;
+    }
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    return (int32_t)(main_notice_until_ms - now_ms) > 0;
+}
+
+void show_main_notice(const char *title, const char *detail)
+{
+    snprintf(main_notice_title, sizeof(main_notice_title), "%s",
+             title ? title : "");
+    snprintf(main_notice_detail, sizeof(main_notice_detail), "%s",
+             detail ? detail : "");
+    main_notice_until_ms = (uint32_t)(esp_timer_get_time() / 1000) + 4000;
+}
+
+void clear_main_notice(void)
+{
+    main_notice_title[0] = '\0';
+    main_notice_detail[0] = '\0';
+    main_notice_until_ms = 0;
 }
 
 uni_scene::Style normal_key_style(void)
@@ -378,7 +410,18 @@ void set_mode(Mode next)
                                                 uni_scene::EventCode code,
                                                 int, int, int) {
             if (code == uni_scene::EventCode::Pressed) {
-                uni_wifi_disconnect();
+                const esp_err_t err = uni_wifi_disconnect();
+                if (err == ESP_ERR_INVALID_STATE) {
+                    if (uni_agent_log_diag_active() ||
+                        uni_wifi_keepalive_count() > 0) {
+                        show_main_notice("ДИАГНОСТИКА ВКЛЮЧЕНА",
+                                         "DISCONNECT ЗАБЛОКИРОВАН");
+                    } else {
+                        show_main_notice("ОТКЛЮЧЕНИЕ НЕДОСТУПНО", "");
+                    }
+                } else if (err == ESP_OK) {
+                    clear_main_notice();
+                }
                 uni_app_request_redraw();
                 return true;
             }
@@ -422,6 +465,8 @@ void set_mode(Mode next)
         shown_main_selected = -1;
         shown_main_state[0] = '\0';
         shown_main_ip[0] = '\0';
+        clear_main_notice();
+        shown_main_colors_valid = false;
     } else if (mode == Mode::SCAN) {
         scan_count = 0;
         uni_scene::Node title = scene->create(root, uni_scene::Kind::Label);
@@ -710,22 +755,46 @@ void update_main(void)
     if (state == UNI_WIFI_IDLE) {
         state_text = "НАСТРОЕНО";
     }
-    set_text_if_changed(main_state, shown_main_state, sizeof(shown_main_state),
-                        state_text);
+    char ip_text[32] = "";
     if (state == UNI_WIFI_CONNECTING) {
         if (!main_anim_active) {
             main_anim_active = true;
             main_anim_start_us = (uint32_t)esp_timer_get_time();
         }
-        set_text_if_changed(main_ip, shown_main_ip, sizeof(shown_main_ip), "");
     } else {
         main_anim_active = false;
         if (ip[0]) {
-            snprintf(text, sizeof(text), "IP: %s", ip);
+            snprintf(ip_text, sizeof(ip_text), "IP: %s", ip);
         } else {
-            snprintf(text, sizeof(text), "IP: --");
+            snprintf(ip_text, sizeof(ip_text), "IP: --");
         }
-        set_text_if_changed(main_ip, shown_main_ip, sizeof(shown_main_ip), text);
+    }
+
+    const bool notice_active = main_notice_active();
+    if (notice_active) {
+        set_text_if_changed(main_state, shown_main_state,
+                            sizeof(shown_main_state), main_notice_title);
+        set_text_if_changed(main_ip, shown_main_ip, sizeof(shown_main_ip),
+                            main_notice_detail);
+    } else {
+        if (main_notice_title[0]) {
+            clear_main_notice();
+        }
+        set_text_if_changed(main_state, shown_main_state,
+                            sizeof(shown_main_state), state_text);
+        set_text_if_changed(main_ip, shown_main_ip, sizeof(shown_main_ip),
+                            ip_text);
+    }
+    const uint16_t state_color = notice_active ? UI_COLOR_ORANGE : UI_COLOR_BLUE;
+    const uint16_t ip_color = notice_active ? UI_COLOR_ORANGE : UI_COLOR_DIM;
+    if (!shown_main_colors_valid ||
+        shown_main_state_color != state_color ||
+        shown_main_ip_color != ip_color) {
+        shown_main_colors_valid = true;
+        shown_main_state_color = state_color;
+        shown_main_ip_color = ip_color;
+        scene->set_text_color(main_state, state_color);
+        scene->set_text_color(main_ip, ip_color);
     }
 }
 
@@ -1053,7 +1122,8 @@ void ui_wifi_app_layout(ui_app_ctx_t *ctx)
         if (scene->consume_redraw()) uni_app_request_redraw();
         const uni_wifi_state_t state = uni_wifi_get_state();
         if (state == UNI_WIFI_SCANNING || state == UNI_WIFI_CONNECTING ||
-            state == UNI_WIFI_OTA_RUNNING || uni_wifi_is_busy()) {
+            state == UNI_WIFI_OTA_RUNNING || uni_wifi_is_busy() ||
+            main_notice_active()) {
             uni_app_request_redraw();
         }
     }

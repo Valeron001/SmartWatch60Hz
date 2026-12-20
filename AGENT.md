@@ -736,8 +736,12 @@ Wi-Fi OTA:
   после остановки `uni_wifi_keepalive_release()` гасит Wi‑Fi, если он больше
   никому не нужен.
 - **`components/uni_wifi`:** keepalive-API (`uni_wifi_keepalive_acquire/release`,
-  `uni_wifi_is_connected`); `uni_wifi_stop()`/deinit при keepalive>0 не рвёт
-  активное соединение. Диагностика не должна мешать OTA (пауза при busy/OTA).
+  `uni_wifi_keepalive_count`, `uni_wifi_is_connected`); `uni_wifi_stop()`/deinit
+  при keepalive>0 не рвёт активное соединение. Диагностика не должна мешать OTA
+  (пауза при busy/OTA). В `WI-FI OTA` кнопка `DISCONNECT` при активной
+  диагностике/keepalive заблокирована; при нажатии main-статус на 4 с показывает
+  `ДИАГНОСТИКА ВКЛЮЧЕНА` / `DISCONNECT ЗАБЛОКИРОВАН` (при прочих ошибках —
+  `ОТКЛЮЧЕНИЕ НЕДОСТУПНО`).
 - **Диагностика работает в заводской 1.3.0 по умолчанию:** без заголовка
   `uni_agent_log_config.h` компонент включён (`UNI_AGENT_LOG_ENABLED 1`, URL
   ingest по умолчанию). `tools/gen_agent_log_config.py` пишет
