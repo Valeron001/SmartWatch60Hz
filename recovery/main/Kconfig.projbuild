@@ -1,0 +1,13 @@
+menu "Recovery display"
+
+    config UNI_DISPLAY_BAND_ROWS
+        int "Display band rows"
+        range 8 64
+        default 16
+
+    config UNI_DISPLAY_DMA_BUFFERS
+        int "Raw QSPI DMA buffers"
+        range 2 4
+        default 2
+
+endmenu

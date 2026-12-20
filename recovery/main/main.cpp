@@ -12,7 +12,9 @@
 #include "esp_netif.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
+#include "recovery_ui.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
@@ -43,6 +45,7 @@ constexpr uint32_t RETRY_DELAY_MS = 5000;
 EventGroupHandle_t s_events;
 esp_netif_t *s_netif;
 bool s_wifi_started;
+char s_ip[16];
 
 struct Credentials {
     char ssid[33];
@@ -148,6 +151,7 @@ void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id,
         const ip_event_got_ip_t *event =
             static_cast<const ip_event_got_ip_t *>(data);
         if (event && s_events) {
+            snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&event->ip_info.ip));
             xEventGroupSetBits(s_events, WIFI_CONNECTED_BIT);
             ESP_LOGI(TAG, "got IP: " IPSTR, IP2STR(&event->ip_info.ip));
         }
@@ -285,6 +289,8 @@ bool download_and_apply_main(void)
     char url[256] = {};
     load_ota_url(url, sizeof(url));
     ESP_LOGI(TAG, "downloading main firmware: %s", url);
+    recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ЗАГРУЗКА ПРОШИВКИ",
+                       "ПОДГОТОВКА", 0);
 
     esp_http_client_config_t http = {};
     http.url = url;
@@ -299,19 +305,27 @@ bool download_and_apply_main(void)
     esp_err_t err = esp_https_ota_begin(&cfg, &handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OTA begin failed: %s", esp_err_to_name(err));
+        recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ОШИБКА", "ПОВТОР", -1);
         return false;
     }
 
     esp_app_desc_t remote = {};
+    char version_detail[64] = "ЗАГРУЗКА";
     err = esp_https_ota_get_img_desc(handle, &remote);
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "remote version: %s", remote.version);
+        snprintf(version_detail, sizeof(version_detail), "ВЕРСИЯ %s",
+                 remote.version);
     } else {
         ESP_LOGW(TAG, "remote image description unavailable: %s",
                  esp_err_to_name(err));
     }
+    recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ЗАГРУЗКА ПРОШИВКИ",
+                       version_detail, 0);
 
     int last_percent = -1;
+    int ui_percent = -1;
+    int64_t last_ui_us = 0;
     while (true) {
         err = esp_https_ota_perform(handle);
         const int read = esp_https_ota_get_image_len_read(handle);
@@ -323,6 +337,15 @@ bool download_and_apply_main(void)
                 ESP_LOGI(TAG, "OTA progress: %d%% (%d/%d)", percent, read,
                          total);
             }
+            const int64_t now_us = esp_timer_get_time();
+            if (percent != ui_percent &&
+                (percent >= 100 || last_ui_us == 0 ||
+                 now_us - last_ui_us >= 500000)) {
+                ui_percent = percent;
+                last_ui_us = now_us;
+                recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ЗАГРУЗКА ПРОШИВКИ",
+                                   version_detail, percent);
+            }
         }
         if (err != ESP_ERR_HTTPS_OTA_IN_PROGRESS) {
             break;
@@ -331,16 +354,22 @@ bool download_and_apply_main(void)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OTA download failed: %s", esp_err_to_name(err));
         esp_https_ota_abort(handle);
+        recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ОШИБКА ЗАГРУЗКИ",
+                           "ПОВТОР", -1);
         return false;
     }
 
+    recovery_ui_render("ВОССТАНОВЛЕНИЕ", "УСТАНОВКА", version_detail, 100);
     err = esp_https_ota_finish(handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OTA finish failed: %s", esp_err_to_name(err));
+        recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ОШИБКА УСТАНОВКИ",
+                           "ПОВТОР", -1);
         return false;
     }
     ESP_LOGI(TAG, "main firmware installed, rebooting");
-    vTaskDelay(pdMS_TO_TICKS(500));
+    recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ГОТОВО", "ПЕРЕЗАГРУЗКА", 100);
+    vTaskDelay(pdMS_TO_TICKS(900));
     esp_restart();
     return true;
 }
@@ -353,15 +382,24 @@ extern "C" void app_main(void)
     ensure_nvs();
     ESP_LOGW(TAG, "recovery firmware started, fw=%s",
              esp_app_get_description()->version);
+    recovery_ui_init();
+    recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ПОДГОТОВКА", "ЗАПУСК", -1);
 
     uint32_t attempt = 0;
     while (true) {
         attempt++;
         ESP_LOGI(TAG, "recovery attempt %lu", (unsigned long)attempt);
+        recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ПОДКЛЮЧЕНИЕ WI-FI", "",
+                           -1);
         if (connect_any_saved()) {
+            recovery_ui_render("ВОССТАНОВЛЕНИЕ", "WI-FI ПОДКЛЮЧЕН", s_ip,
+                               -1);
             if (download_and_apply_main()) {
                 continue;
             }
+        } else {
+            recovery_ui_render("ВОССТАНОВЛЕНИЕ", "НЕТ WI-FI",
+                               "ПОВТОР ЧЕРЕЗ 5 С", -1);
         }
         vTaskDelay(pdMS_TO_TICKS(RETRY_DELAY_MS));
     }

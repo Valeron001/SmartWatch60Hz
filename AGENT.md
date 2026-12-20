@@ -101,7 +101,7 @@ Get-CimInstance Win32_Process |
 - `components/uni_proxy/` — QR-библиотека: `qrcodegen.c/.h` (Nayuki, MIT, адаптирован без LVGL), `uni_qr.c`, `include/uni_qr.h`, `CMakeLists.txt`; сюда же добавляется backend приложения Proxy.
 - `components/uni_recovery/` — `uni_recovery_available()`, `uni_recovery_reboot()`, `uni_recovery_health_init()` (health-счётчик panic/WDT сбросов в NVS `uni_health/bad`, порог 2, сброс через 60 с стабильной работы).
 - `components/uni_ui/apps/app_recovery.cpp` — приложение лаунчера `RECOVERY`/`REC` с подтверждением перехода в factory recovery.
-- `recovery/` — отдельный минимальный проект recovery-прошивки (Wi‑Fi STA + HTTPS OTA завода, без UI; ~0.83 МБ при лимите раздела 1.125 МБ); `recovery/main/main.cpp`, `recovery/sdkconfig.defaults`, `recovery/version.txt` (`1.0.0`). Использует общий `../partitions.csv`, credentials из `settings` (`wifi_ssid_1/2`, `wifi_pass_1/2`, legacy), URL завода `https://otattcounter.ru/smartWatch_60hz.bin`; тестовое переопределение — NVS `settings/recovery_url`.
+- `recovery/` — отдельный минимальный проект recovery-прошивки (Wi‑Fi STA + HTTPS OTA завода + минимальный экран статуса/прогресса; ~920 КБ при лимите раздела 1.125 МБ); `recovery/main/main.cpp`, `recovery/main/recovery_ui.cpp/.h`, `recovery/main/Kconfig.projbuild`, `recovery/sdkconfig.defaults`, `recovery/version.txt` (`1.0.0`). Использует общий `../partitions.csv`, `components/uni_display_raw` (2 DMA буфера, 16 строк), PMU AXP2101 через I2C1 (GPIO15/14), компактный 5x7 шрифт (латиница + нужная кириллица), credentials из `settings` (`wifi_ssid_1/2`, `wifi_pass_1/2`, legacy), URL завода `https://otattcounter.ru/smartWatch_60hz.bin`; тестовое переопределение — NVS `settings/recovery_url`. Экран показывает `ВОССТАНОВЛЕНИЕ`, статусы подключения/загрузки/ошибки, версию и прогресс-бар `%`.
 - `tools/flash_all.ps1`, `tools/make_ota_data.py` — сборка/прошивка recovery + main и генерация otadata с выбором `ota_0`.
 - `partitions.csv` — `nvs 24K @0x9000`, `otadata 8K @0xf000`, `phy_init 4K @0x11000`, `recovery app/factory 0x120000 @0x20000`, `ota_0 app/ota_0 0x760000 @0x140000`, `ota_1 app/ota_1 0x760000 @0x8a0000`.
 - `docs/RECOVERY_PARTITION.md` — обоснование постоянного recovery-раздела.
@@ -800,10 +800,12 @@ Wi-Fi OTA:
     `ota_0` (`0x140000`, `0x760000`), `ota_1` (`0x8a0000`, `0x760000`).
     `nvs/otadata/phy_init` остались на прежних адресах, поэтому NVS можно
     сохранить при первичной прошивке через USB.
-  - Recovery-проект `recovery/` собирает headless-образ (`1.0.0`) с Wi‑Fi и
-    HTTPS OTA: читает сохранённые credentials из NVS `settings`, подключается
-    и качает заводскую прошивку в `ota_0`, затем перезагружает часы. При
-    ошибке повторяет попытки, не трогая factory. Размер ~871 КБ < 1.125 МБ.
+  - Recovery-проект `recovery/` собирает образ (`1.0.0`) с Wi‑Fi, HTTPS OTA и
+    минимальным экраном статуса/прогресса (дисплей `uni_display_raw` 2×16 строк,
+    PMU AXP2101, компактный 5x7 шрифт): читает сохранённые credentials из NVS
+    `settings`, подключается и качает заводскую прошивку в `ota_0`, затем
+    перезагружает часы. При ошибке повторяет попытки, не трогая factory.
+    Размер ~920 КБ < 1.125 МБ.
   - Переход в recovery: приложение лаунчера `RECOVERY` (`REC`, подтверждение →
     `esp_ota_set_boot_partition(factory)` + `esp_restart()`), падение
     неподтверждённой OTA (bootloader rollback), либо health-счётчик
