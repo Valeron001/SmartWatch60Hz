@@ -14,7 +14,15 @@ namespace {
 constexpr int SCREEN_W = 410;
 constexpr int SCREEN_H = 502;
 
+enum class Screen {
+    Main,
+    Ota,
+};
+
 uni_scene::Scene *scene;
+Screen screen_mode = Screen::Main;
+Screen pending_screen = Screen::Main;
+bool pending_screen_set;
 uni_scene::Node title_lbl;
 uni_scene::Node ota_btn;
 uni_scene::Node diag_btn;
@@ -70,22 +78,39 @@ bool start_custom_ota(void)
         state != UNI_WIFI_OTA_SUCCESS) {
         return false;
     }
+    const esp_err_t err = uni_wifi_start_ota(UNI_WIFI_OTA_TRACK_CUSTOM);
+    if (err != ESP_OK) {
+        return false;
+    }
     pending_ota = false;
-    uni_wifi_start_ota(UNI_WIFI_OTA_TRACK_CUSTOM);
     return true;
 }
 
-void build(void)
+void request_screen(Screen next)
 {
-    if (built) {
+    if (screen_mode == next) {
         return;
     }
-    scene = uni_scene::create_psram_scene();
-    if (!scene) {
-        return;
-    }
-    const uni_scene::Node root = scene->root();
+    pending_screen = next;
+    pending_screen_set = true;
+}
 
+void reset_caches(void)
+{
+    shown_status[0] = '\0';
+    shown_detail[0] = '\0';
+    shown_pct[0] = '\0';
+    shown_diag_btn[0] = '\0';
+    shown_percent = -1;
+    shown_arc_visible = false;
+    shown_pct_visible = false;
+    shown_color_valid = false;
+    notice[0] = '\0';
+    notice_until_ms = 0;
+}
+
+void build_main(const uni_scene::Node &root)
+{
     title_lbl = scene->create(root, uni_scene::Kind::Label);
     scene->set_rect(title_lbl, {18, 14, 374, 44});
     scene->set_text(title_lbl, "CUST");
@@ -112,11 +137,34 @@ void build(void)
             uni_app_request_redraw();
             return true;
         }
-        (void)uni_agent_log_arm_boot_capture();
-        if (!start_custom_ota()) {
-            pending_ota = true;
-            uni_wifi_connect();
+        if (uni_wifi_init() != ESP_OK) {
+            force_notice("ОШИБКА WI-FI");
+            uni_app_request_redraw();
+            return true;
         }
+
+        const uni_wifi_state_t state = uni_wifi_get_state();
+        if (state == UNI_WIFI_OTA_RUNNING) {
+            pending_ota = false;
+            request_screen(Screen::Ota);
+            uni_app_request_redraw();
+            return true;
+        }
+        if (!start_custom_ota()) {
+            if (state != UNI_WIFI_CONNECTING) {
+                const esp_err_t err = uni_wifi_connect();
+                if (err != ESP_OK) {
+                    force_notice(err == ESP_ERR_INVALID_STATE
+                                     ? "НЕДОСТУПНО ПРИ BLE"
+                                     : "ОШИБКА WI-FI");
+                    uni_app_request_redraw();
+                    return true;
+                }
+            }
+            pending_ota = true;
+        }
+        (void)uni_agent_log_arm_boot_capture();
+        request_screen(Screen::Ota);
         uni_app_request_redraw();
         return true;
     }, nullptr);
@@ -167,60 +215,109 @@ void build(void)
     scene->set_text_align(detail_lbl, uni_scene::TextAlign::Center);
     scene->set_text(detail_lbl, "");
 
-    ota_arc = scene->create(root, uni_scene::Kind::Arc);
-    scene->set_rect(ota_arc, {120, 302, 170, 170});
-    scene->set_arc(ota_arc, 0, 100, 0, 14);
-    scene->set_arc_colors(ota_arc, ui_color_be(30, 42, 50),
-                          UI_COLOR_GREEN);
-    scene->set_visible(ota_arc, false);
-
-    pct_lbl = scene->create(root, uni_scene::Kind::Label);
-    scene->set_rect(pct_lbl, {120, 358, 170, 60});
-    scene->set_font(pct_lbl, &uni_font_cyr36);
-    scene->set_text_color(pct_lbl, UI_COLOR_FG);
-    scene->set_text_align(pct_lbl, uni_scene::TextAlign::Center);
-    scene->set_text(pct_lbl, "0%");
-    scene->set_visible(pct_lbl, false);
-
     hint_lbl = scene->create(root, uni_scene::Kind::Label);
     scene->set_rect(hint_lbl, {18, 474, 374, 28});
     scene->set_font(hint_lbl, &uni_font_cyr24);
     scene->set_text_color(hint_lbl, UI_COLOR_DIM);
     scene->set_text_align(hint_lbl, uni_scene::TextAlign::Center);
     scene->set_text(hint_lbl, "WI-FI БЕРЁТСЯ ИЗ WI-FI OTA");
-
-    shown_status[0] = '\0';
-    shown_detail[0] = '\0';
-    shown_pct[0] = '\0';
-    shown_diag_btn[0] = '\0';
-    shown_percent = -1;
-    shown_arc_visible = false;
-    shown_pct_visible = false;
-    shown_color_valid = false;
-    notice[0] = '\0';
-    notice_until_ms = 0;
-    built = true;
 }
 
-void update_view(void)
+void build_ota(const uni_scene::Node &root)
 {
+    title_lbl = scene->create(root, uni_scene::Kind::Label);
+    scene->set_rect(title_lbl, {18, 26, 374, 34});
+    scene->set_text(title_lbl, "ЗАГРУЗКА ПРОШИВКИ");
+    scene->set_font(title_lbl, &uni_font_cyr24);
+    scene->set_text_color(title_lbl, UI_COLOR_GREEN);
+    scene->set_text_align(title_lbl, uni_scene::TextAlign::Center);
+
+    ota_arc = scene->create(root, uni_scene::Kind::Arc);
+    scene->set_rect(ota_arc, {80, 100, 250, 250});
+    scene->set_arc(ota_arc, 0, 100, 0, 18);
+    scene->set_arc_colors(ota_arc, ui_color_be(30, 42, 50),
+                          UI_COLOR_GREEN);
+    scene->set_visible(ota_arc, false);
+
+    pct_lbl = scene->create(root, uni_scene::Kind::Label);
+    scene->set_rect(pct_lbl, {80, 196, 250, 54});
+    scene->set_font(pct_lbl, &uni_font_cyr36);
+    scene->set_text_color(pct_lbl, UI_COLOR_FG);
+    scene->set_text_align(pct_lbl, uni_scene::TextAlign::Center);
+    scene->set_text(pct_lbl, "0%");
+    scene->set_visible(pct_lbl, false);
+
+    status_lbl = scene->create(root, uni_scene::Kind::Label);
+    scene->set_rect(status_lbl, {18, 370, 374, 30});
+    scene->set_font(status_lbl, &uni_font_cyr24);
+    scene->set_text_color(status_lbl, UI_COLOR_BLUE);
+    scene->set_text_align(status_lbl, uni_scene::TextAlign::Center);
+    scene->set_text(status_lbl, "ПОДГОТОВКА...");
+
+    detail_lbl = scene->create(root, uni_scene::Kind::Label);
+    scene->set_rect(detail_lbl, {18, 404, 374, 32});
+    scene->set_font(detail_lbl, &uni_font_cyr24);
+    scene->set_text_color(detail_lbl, UI_COLOR_DIM);
+    scene->set_text_align(detail_lbl, uni_scene::TextAlign::Center);
+    scene->set_text(detail_lbl, "");
+
+    hint_lbl = scene->create(root, uni_scene::Kind::Label);
+    scene->set_rect(hint_lbl, {18, 466, 374, 28});
+    scene->set_font(hint_lbl, &uni_font_cyr24);
+    scene->set_text_color(hint_lbl, UI_COLOR_DIM);
+    scene->set_text_align(hint_lbl, uni_scene::TextAlign::Center);
+    scene->set_text(hint_lbl, "НЕ ВЫКЛЮЧАЙТЕ ПИТАНИЕ");
+}
+
+void build(void)
+{
+    if (built) {
+        return;
+    }
+    scene = uni_scene::create_psram_scene();
     if (!scene) {
         return;
     }
+    const uni_scene::Node root = scene->root();
+    if (screen_mode == Screen::Main) {
+        build_main(root);
+    } else {
+        build_ota(root);
+    }
+    reset_caches();
+    built = true;
+}
+
+void apply_pending_screen(void)
+{
+    if (!pending_screen_set) {
+        return;
+    }
+    pending_screen_set = false;
+    if (pending_screen == screen_mode) {
+        return;
+    }
+    if (scene) {
+        uni_scene::destroy_psram_scene(scene);
+        scene = nullptr;
+    }
+    built = false;
+    screen_mode = pending_screen;
+    build();
+    uni_app_request_redraw();
+}
+
+void update_main_view(void)
+{
     const uni_wifi_state_t state = uni_wifi_get_state();
     const bool connected = state == UNI_WIFI_CONNECTED ||
                            state == UNI_WIFI_OTA_NO_UPDATE ||
                            state == UNI_WIFI_OTA_SUCCESS;
-    if (pending_ota && connected) {
-        start_custom_ota();
-    }
     const bool diag_active = uni_agent_log_diag_active();
     const char *deferred_text = uni_agent_log_deferred_status();
 
     char status[96] = "";
     char detail[160] = "";
-    bool arc_visible = false;
-    int percent = 0;
     uint16_t color = UI_COLOR_BLUE;
 
     if (deferred_text && deferred_text[0]) {
@@ -239,41 +336,29 @@ void update_view(void)
             }
         }
         color = UI_COLOR_PURPLE;
-    } else if (state == UNI_WIFI_OTA_RUNNING) {
-        uni_wifi_ota_progress_t progress = {};
-        uni_wifi_get_ota_progress(&progress);
-        percent = progress.percent;
-        snprintf(status, sizeof(status), "ОБНОВЛЕНИЕ КАСТОМНОЙ...");
-        snprintf(detail, sizeof(detail), "%d%%  %d/%d КБ", progress.percent,
-                 progress.bytes_read / 1024, progress.bytes_total / 1024);
-        arc_visible = true;
-        color = UI_COLOR_GREEN;
-    } else if (state == UNI_WIFI_OTA_SUCCESS) {
-        snprintf(status, sizeof(status), "ОБНОВЛЕНИЕ УСПЕШНО");
-        snprintf(detail, sizeof(detail), "ПЕРЕЗАГРУЗКА...");
-        color = UI_COLOR_GREEN;
-    } else if (state == UNI_WIFI_OTA_NO_UPDATE) {
-        snprintf(status, sizeof(status), "КАСТОМНАЯ АКТУАЛЬНА");
-        color = UI_COLOR_ORANGE;
-    } else if (state == UNI_WIFI_ERROR) {
-        snprintf(status, sizeof(status), "ОШИБКА WI-FI / OTA");
-        color = UI_COLOR_PINK;
-    } else if (state == UNI_WIFI_CONNECTING) {
-        snprintf(status, sizeof(status), "ПОДКЛЮЧЕНИЕ...");
-        color = UI_COLOR_BLUE;
     } else if (diag_active) {
         snprintf(status, sizeof(status), "%s", uni_agent_log_diag_status());
         const uint32_t left = uni_agent_log_diag_remaining_ms() / 1000;
         const char *err = uni_agent_log_last_error();
         if (err && err[0]) {
             snprintf(detail, sizeof(detail), "%02lu:%02lu  %s",
-                     (unsigned long)(left / 60), (unsigned long)(left % 60),
-                     err);
+                     (unsigned long)(left / 60),
+                     (unsigned long)(left % 60), err);
         } else {
             snprintf(detail, sizeof(detail), "ОСТАЛОСЬ %02lu:%02lu",
-                     (unsigned long)(left / 60), (unsigned long)(left % 60));
+                     (unsigned long)(left / 60),
+                     (unsigned long)(left % 60));
         }
         color = UI_COLOR_PURPLE;
+    } else if (state == UNI_WIFI_CONNECTING) {
+        snprintf(status, sizeof(status), "ПОДКЛЮЧЕНИЕ...");
+        color = UI_COLOR_BLUE;
+    } else if (state == UNI_WIFI_ERROR) {
+        snprintf(status, sizeof(status), "ОШИБКА WI-FI");
+        color = UI_COLOR_PINK;
+    } else if (state == UNI_WIFI_OTA_NO_UPDATE) {
+        snprintf(status, sizeof(status), "КАСТОМНАЯ АКТУАЛЬНА");
+        color = UI_COLOR_ORANGE;
     } else if (connected) {
         char ssid[33] = {};
         char ip[16] = {};
@@ -303,24 +388,99 @@ void update_view(void)
     set_text_if_changed(status_lbl, shown_status, sizeof(shown_status), status);
     set_text_if_changed(detail_lbl, shown_detail, sizeof(shown_detail), detail);
 
+    const char *diag_text = diag_active ? "СТОП ДИАГНОСТИКИ"
+                                        : "ДИАГНОСТИКА ЛОГОВ";
+    if (strcmp(shown_diag_btn, diag_text) != 0) {
+        snprintf(shown_diag_btn, sizeof(shown_diag_btn), "%s", diag_text);
+        scene->set_text(diag_btn, shown_diag_btn);
+    }
+}
+
+void update_ota_view(void)
+{
+    const uni_wifi_state_t state = uni_wifi_get_state();
+    const bool connected = state == UNI_WIFI_CONNECTED ||
+                           state == UNI_WIFI_OTA_NO_UPDATE ||
+                           state == UNI_WIFI_OTA_SUCCESS;
+    if (pending_ota && connected) {
+        start_custom_ota();
+    }
+
+    char status[96] = "";
+    char detail[160] = "";
+    bool arc_visible = false;
+    int percent = 0;
+    uint16_t color = UI_COLOR_BLUE;
+
+    if (state == UNI_WIFI_OTA_RUNNING) {
+        uni_wifi_ota_progress_t progress = {};
+        uni_wifi_get_ota_progress(&progress);
+        percent = progress.percent;
+        snprintf(status, sizeof(status), "ОБНОВЛЕНИЕ КАСТОМНОЙ...");
+        snprintf(detail, sizeof(detail), "%d%%  %d/%d КБ", progress.percent,
+                 progress.bytes_read / 1024, progress.bytes_total / 1024);
+        arc_visible = true;
+        color = UI_COLOR_GREEN;
+    } else if (state == UNI_WIFI_OTA_SUCCESS) {
+        percent = 100;
+        snprintf(status, sizeof(status), "ОБНОВЛЕНИЕ УСПЕШНО");
+        snprintf(detail, sizeof(detail), "ПЕРЕЗАГРУЗКА...");
+        color = UI_COLOR_GREEN;
+    } else if (state == UNI_WIFI_OTA_NO_UPDATE) {
+        char current_version[32] = {};
+        char server_version[32] = {};
+        uni_wifi_get_ota_versions(current_version, sizeof(current_version),
+                                  server_version, sizeof(server_version));
+        snprintf(status, sizeof(status), "КАСТОМНАЯ АКТУАЛЬНА");
+        if (server_version[0]) {
+            snprintf(detail, sizeof(detail), "ТЕК: %s  СЕРВ: %s",
+                     current_version[0] ? current_version : "?",
+                     server_version);
+        }
+        color = UI_COLOR_ORANGE;
+    } else if (state == UNI_WIFI_ERROR) {
+        snprintf(status, sizeof(status), "ОШИБКА WI-FI / OTA");
+        snprintf(detail, sizeof(detail), "НАЖМИТЕ НАЗАД");
+        color = UI_COLOR_PINK;
+    } else if (state == UNI_WIFI_CONNECTING) {
+        snprintf(status, sizeof(status), "ПОДКЛЮЧЕНИЕ К WI-FI...");
+        color = UI_COLOR_BLUE;
+    } else {
+        snprintf(status, sizeof(status), "ПОДГОТОВКА...");
+        color = UI_COLOR_BLUE;
+    }
+
+    if (!shown_color_valid || shown_color != color) {
+        shown_color_valid = true;
+        shown_color = color;
+        scene->set_text_color(status_lbl, color);
+    }
+    set_text_if_changed(status_lbl, shown_status, sizeof(shown_status), status);
+    set_text_if_changed(detail_lbl, shown_detail, sizeof(shown_detail), detail);
+
     set_visible_if_changed(ota_arc, shown_arc_visible, arc_visible);
     set_visible_if_changed(pct_lbl, shown_pct_visible, arc_visible);
     if (arc_visible) {
         if (shown_percent != percent) {
             shown_percent = percent;
-            scene->set_arc(ota_arc, 0, 100, percent, 14);
+            scene->set_arc(ota_arc, 0, 100, percent, 18);
             snprintf(shown_pct, sizeof(shown_pct), "%d%%", percent);
             scene->set_text(pct_lbl, shown_pct);
         }
     } else {
         shown_percent = -1;
     }
+}
 
-    const char *diag_text = diag_active ? "СТОП ДИАГНОСТИКИ"
-                                        : "ДИАГНОСТИКА ЛОГОВ";
-    if (strcmp(shown_diag_btn, diag_text) != 0) {
-        snprintf(shown_diag_btn, sizeof(shown_diag_btn), "%s", diag_text);
-        scene->set_text(diag_btn, shown_diag_btn);
+void update_view(void)
+{
+    if (!scene) {
+        return;
+    }
+    if (screen_mode == Screen::Main) {
+        update_main_view();
+    } else {
+        update_ota_view();
     }
 }
 
@@ -330,7 +490,19 @@ void ui_cust_app_enter(ui_app_ctx_t *ctx)
 {
     (void)ctx;
     uni_agent_log_init();
+    (void)uni_wifi_init();
     pending_ota = false;
+    pending_screen_set = false;
+    if (scene) {
+        uni_scene::destroy_psram_scene(scene);
+        scene = nullptr;
+    }
+    built = false;
+    const uni_wifi_state_t state = uni_wifi_get_state();
+    screen_mode = (state == UNI_WIFI_OTA_RUNNING ||
+                   state == UNI_WIFI_OTA_SUCCESS)
+                      ? Screen::Ota
+                      : Screen::Main;
     build();
     uni_app_request_redraw();
 }
@@ -338,6 +510,7 @@ void ui_cust_app_enter(ui_app_ctx_t *ctx)
 void ui_cust_app_exit(ui_app_ctx_t *ctx)
 {
     (void)ctx;
+    pending_screen_set = false;
     if (scene) {
         uni_scene::destroy_psram_scene(scene);
         scene = nullptr;
@@ -357,7 +530,8 @@ void ui_cust_app_layout(ui_app_ctx_t *ctx)
         update_view();
         scene->update(ctx->now_us);
         const uni_wifi_state_t state = uni_wifi_get_state();
-        if (state == UNI_WIFI_OTA_RUNNING ||
+        if (screen_mode == Screen::Ota ||
+            state == UNI_WIFI_OTA_RUNNING ||
             state == UNI_WIFI_CONNECTING || uni_wifi_is_busy() ||
             uni_agent_log_diag_active() ||
             uni_agent_log_deferred_status()[0] != '\0') {
@@ -388,6 +562,9 @@ bool ui_cust_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id, int x, int y,
     else if (phase == UI_TOUCH_CANCEL) p = uni_scene::TouchPhase::Cancel;
     else return false;
     const bool handled = scene->dispatch_touch(p, x, y, dx, dy);
+    if (pending_screen_set) {
+        apply_pending_screen();
+    }
     if (scene && scene->consume_redraw()) {
         uni_app_request_redraw();
     }
@@ -404,13 +581,21 @@ bool ui_cust_app_back(ui_app_ctx_t *ctx)
     if (state == UNI_WIFI_OTA_RUNNING) {
         return true;
     }
+    if (screen_mode == Screen::Ota) {
+        pending_ota = false;
+        request_screen(Screen::Main);
+        apply_pending_screen();
+        uni_app_request_redraw();
+        return true;
+    }
     return false;
 }
 
 uint32_t ui_cust_app_idle_timeout(ui_app_ctx_t *ctx)
 {
     (void)ctx;
-    if (uni_agent_log_diag_active() || uni_wifi_is_busy()) {
+    if (uni_agent_log_diag_active() || uni_wifi_is_busy() ||
+        screen_mode == Screen::Ota) {
         return 0;
     }
     return 45 * 1000;

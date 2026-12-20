@@ -1156,6 +1156,12 @@ esp_err_t uni_wifi_connect(void)
     if (s_ble_lock) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (!s_lock) {
+        const esp_err_t init_err = uni_wifi_init();
+        if (init_err != ESP_OK) {
+            return init_err;
+        }
+    }
     if (uni_wifi_get_state() == UNI_WIFI_CONNECTED) {
         return ESP_OK;
     }
@@ -1195,6 +1201,12 @@ esp_err_t uni_wifi_scan_start(void)
     if (s_ble_lock) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (!s_lock) {
+        const esp_err_t init_err = uni_wifi_init();
+        if (init_err != ESP_OK) {
+            return init_err;
+        }
+    }
     return start_task(scan_task, "UNI_WIFI_SCAN");
 }
 
@@ -1220,6 +1232,12 @@ esp_err_t uni_wifi_connect_ap(const char *ssid, const char *password)
     if (s_ble_lock) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (!s_lock) {
+        const esp_err_t init_err = uni_wifi_init();
+        if (init_err != ESP_OK) {
+            return init_err;
+        }
+    }
     ConnectJob *job = static_cast<ConnectJob *>(malloc(sizeof(ConnectJob)));
     if (!job) {
         return ESP_ERR_NO_MEM;
@@ -1242,6 +1260,12 @@ esp_err_t uni_wifi_start_ota(uni_wifi_ota_track_t track)
     }
     if (s_ble_lock) {
         return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_lock) {
+        const esp_err_t init_err = uni_wifi_init();
+        if (init_err != ESP_OK) {
+            return init_err;
+        }
     }
     const uni_wifi_state_t state = uni_wifi_get_state();
     if (state != UNI_WIFI_CONNECTED && state != UNI_WIFI_OTA_NO_UPDATE &&
