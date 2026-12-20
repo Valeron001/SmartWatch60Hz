@@ -26,6 +26,9 @@ bool uni_agent_log_available(void) { return false; }
 esp_err_t uni_agent_log_arm_boot_capture(void) { return ESP_ERR_NOT_SUPPORTED; }
 bool uni_agent_log_diag_active(void) { return false; }
 bool uni_agent_log_suspend(uint32_t timeout_ms) { (void)timeout_ms; return true; }
+void uni_agent_log_begin_deferred_capture(void) {}
+void uni_agent_log_after_ble_release(void) {}
+const char *uni_agent_log_deferred_status(void) { return ""; }
 esp_err_t uni_agent_log_diag_start(void) { return ESP_ERR_NOT_SUPPORTED; }
 void uni_agent_log_diag_stop(void) {}
 uint32_t uni_agent_log_diag_remaining_ms(void) { return 0; }
@@ -61,6 +64,7 @@ constexpr int PERSIST_MSG_MAX = 80;
 constexpr int PERSIST_TAG_MAX = 12;
 constexpr int BATCH_MAX = 60;
 constexpr uint32_t DIAG_SESSION_MS = 10 * 60 * 1000;
+constexpr uint32_t DEFERRED_SESSION_MS = 30 * 1000;
 constexpr uint32_t BOOT_CAPTURE_MS = 60 * 1000;
 constexpr uint8_t BOOT_CAPTURE_MAX_TRIES = 5;
 constexpr uint32_t NVS_FLUSH_INTERVAL_MS = 10000;
@@ -120,6 +124,8 @@ volatile bool s_diag_active;
 volatile bool s_diag_stop;
 volatile bool s_boot_capture;
 bool s_boot_uploaded;
+volatile bool s_deferred_pending;
+volatile bool s_deferred_session;
 uint8_t s_boot_tries;
 uint32_t s_diag_deadline_ms;
 uint32_t s_boot_deadline_ms;
@@ -174,7 +180,9 @@ void set_status(const char *text)
     if (!text) {
         text = "";
     }
-    if (s_boot_capture && strcmp(text, "IDLE") != 0) {
+    if (s_deferred_session && strcmp(text, "IDLE") != 0) {
+        snprintf(s_diag_status, sizeof(s_diag_status), "ОТПРАВКА ПОСЛЕ BLE");
+    } else if (s_boot_capture && strcmp(text, "IDLE") != 0) {
         snprintf(s_diag_status, sizeof(s_diag_status), "BOOT %s", text);
     } else {
         snprintf(s_diag_status, sizeof(s_diag_status), "%s", text);
@@ -529,11 +537,37 @@ void diag_cleanup()
         }
         uni_wifi_stop();
     }
+    const bool was_deferred = s_deferred_session;
     s_diag_active = false;
     s_diag_stop = false;
     s_boot_capture = false;
     s_boot_uploaded = false;
+    s_deferred_session = false;
+    if (was_deferred) {
+        s_deferred_pending = false;
+    }
     set_status("IDLE");
+}
+
+bool has_unsent_logs()
+{
+    bool unsent = false;
+    if (!s_mutex) {
+        return false;
+    }
+    if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (s_prev_count > 0 && !s_prev_sent) {
+            unsent = true;
+        }
+        if (!unsent && s_count > 0) {
+            const int idx = (s_head + s_count - 1) % RING_CAP;
+            if (s_ring[idx].seq > s_sent_seq) {
+                unsent = true;
+            }
+        }
+        xSemaphoreGive(s_mutex);
+    }
+    return unsent;
 }
 
 void finish_boot_capture(bool success)
@@ -568,8 +602,8 @@ void agent_log_task(void *arg)
     bool first_loop = true;
     while (true) {
         if (!first_loop) {
-            vTaskDelay(pdMS_TO_TICKS(s_boot_capture ? BOOT_TASK_INTERVAL_MS
-                                                    : 1000));
+            const bool fast = s_boot_capture || s_deferred_session;
+            vTaskDelay(pdMS_TO_TICKS(fast ? BOOT_TASK_INTERVAL_MS : 1000));
         }
         first_loop = false;
         flush_nvs_if_due(false);
@@ -596,6 +630,12 @@ void agent_log_task(void *arg)
         const uint32_t now = now_ms();
         const bool boot_expired = s_boot_capture && now >= s_boot_deadline_ms;
         if (!s_boot_capture && now >= s_diag_deadline_ms) {
+            diag_cleanup();
+            continue;
+        }
+        if (s_deferred_session && !has_unsent_logs()) {
+            s_deferred_pending = false;
+            s_deferred_session = false;
             diag_cleanup();
             continue;
         }
@@ -744,6 +784,13 @@ void agent_log_task(void *arg)
         if (sent_any) {
             set_status("ACTIVE");
         }
+        if (s_deferred_session && sent_any && !has_unsent_logs()) {
+            ESP_LOGI(TAG, "deferred upload complete");
+            s_deferred_pending = false;
+            s_deferred_session = false;
+            diag_cleanup();
+            continue;
+        }
         if (s_boot_capture && now_ms() >= s_boot_deadline_ms) {
             const bool success = s_boot_uploaded &&
                                  (s_prev_count == 0 || s_prev_sent) &&
@@ -830,6 +877,48 @@ esp_err_t uni_agent_log_arm_boot_capture(void)
 bool uni_agent_log_diag_active(void)
 {
     return s_diag_active;
+}
+
+void uni_agent_log_begin_deferred_capture(void)
+{
+    if (!s_available) {
+        return;
+    }
+    s_deferred_pending = true;
+    ESP_LOGI(TAG, "BLE active: logs buffered");
+}
+
+void uni_agent_log_after_ble_release(void)
+{
+    if (!s_available || !s_deferred_pending) {
+        return;
+    }
+    if (uni_wifi_is_ble_locked() || s_diag_active) {
+        return;
+    }
+    s_boot_capture = false;
+    s_boot_uploaded = false;
+    s_deferred_session = true;
+    s_diag_stop = false;
+    s_diag_deadline_ms = now_ms() + DEFERRED_SESSION_MS;
+    s_diag_active = true;
+    set_error("");
+    set_status("ОТПРАВКА ПОСЛЕ BLE");
+    ESP_LOGI(TAG, "deferred upload scheduled after BLE");
+}
+
+const char *uni_agent_log_deferred_status(void)
+{
+    if (!s_available) {
+        return "";
+    }
+    if (s_deferred_session) {
+        return "ОТПРАВКА ПОСЛЕ BLE";
+    }
+    if (s_deferred_pending && uni_wifi_is_ble_locked()) {
+        return "ЛОГИ В БУФЕРЕ (BLE)";
+    }
+    return "";
 }
 
 bool uni_agent_log_suspend(uint32_t timeout_ms)

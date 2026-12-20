@@ -142,7 +142,12 @@ void build(void)
         } else if (!uni_agent_log_available()) {
             force_notice("ЛОГГЕР НЕДОСТУПЕН");
         } else {
-            uni_agent_log_diag_start();
+            const esp_err_t err = uni_agent_log_diag_start();
+            if (err == ESP_ERR_INVALID_STATE) {
+                force_notice("НЕДОСТУПНО ПРИ BLE");
+            } else if (err != ESP_OK) {
+                force_notice("ЛОГГЕР НЕДОСТУПЕН");
+            }
         }
         uni_app_request_redraw();
         return true;
@@ -210,6 +215,7 @@ void update_view(void)
         start_custom_ota();
     }
     const bool diag_active = uni_agent_log_diag_active();
+    const char *deferred_text = uni_agent_log_deferred_status();
 
     char status[96] = "";
     char detail[160] = "";
@@ -217,7 +223,23 @@ void update_view(void)
     int percent = 0;
     uint16_t color = UI_COLOR_BLUE;
 
-    if (state == UNI_WIFI_OTA_RUNNING) {
+    if (deferred_text && deferred_text[0]) {
+        snprintf(status, sizeof(status), "%s", deferred_text);
+        if (diag_active) {
+            const uint32_t left = uni_agent_log_diag_remaining_ms() / 1000;
+            const char *err = uni_agent_log_last_error();
+            if (err && err[0]) {
+                snprintf(detail, sizeof(detail), "%02lu:%02lu  %s",
+                         (unsigned long)(left / 60),
+                         (unsigned long)(left % 60), err);
+            } else {
+                snprintf(detail, sizeof(detail), "ОСТАЛОСЬ %02lu:%02lu",
+                         (unsigned long)(left / 60),
+                         (unsigned long)(left % 60));
+            }
+        }
+        color = UI_COLOR_PURPLE;
+    } else if (state == UNI_WIFI_OTA_RUNNING) {
         uni_wifi_ota_progress_t progress = {};
         uni_wifi_get_ota_progress(&progress);
         percent = progress.percent;
@@ -337,7 +359,8 @@ void ui_cust_app_layout(ui_app_ctx_t *ctx)
         const uni_wifi_state_t state = uni_wifi_get_state();
         if (state == UNI_WIFI_OTA_RUNNING ||
             state == UNI_WIFI_CONNECTING || uni_wifi_is_busy() ||
-            uni_agent_log_diag_active()) {
+            uni_agent_log_diag_active() ||
+            uni_agent_log_deferred_status()[0] != '\0') {
             uni_app_request_redraw();
         }
         if (scene->consume_redraw()) {

@@ -65,6 +65,7 @@ bool uni_radio_acquire_ble(uint32_t timeout_ms, void (*release_cb)(void))
     }
     s_ble_refcount = 1;
     s_release_cb = release_cb;
+    uni_agent_log_begin_deferred_capture();
     ESP_LOGI(TAG, "BLE owns radio, Wi-Fi stopped");
     xSemaphoreGive(s_mutex);
     return true;
@@ -75,13 +76,18 @@ void uni_radio_release_ble(void)
     if (!ensure_mutex()) {
         return;
     }
+    bool trigger_deferred = false;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     if (s_ble_refcount > 0 && --s_ble_refcount == 0) {
         s_release_cb = nullptr;
         uni_wifi_set_ble_lock(false);
+        trigger_deferred = true;
         ESP_LOGI(TAG, "BLE released, Wi-Fi unblocked");
     }
     xSemaphoreGive(s_mutex);
+    if (trigger_deferred) {
+        uni_agent_log_after_ble_release();
+    }
 }
 
 void uni_radio_force_release_ble(void)
@@ -108,6 +114,7 @@ void uni_radio_force_release_ble(void)
     uni_wifi_set_ble_lock(false);
     ESP_LOGW(TAG, "BLE force-released on app exit");
     xSemaphoreGive(s_mutex);
+    uni_agent_log_after_ble_release();
 }
 
 bool uni_radio_ble_active(void)

@@ -674,6 +674,14 @@ Wi-Fi OTA:
   `uni_radio_force_release_ble()` через зарегистрированный release-callback.
   `uni_radio_release_ble()` только снимает запрет Wi‑Fi; Wi‑Fi после выхода из
   BLE-приложения не обязан включаться или выключаться.
+- **Отложенная отправка логов после BLE:** при захвате радио
+  `uni_radio` вызывает `uni_agent_log_begin_deferred_capture()` — логи пишутся в
+  RAM/NVS-кольцо, а CUST показывает статус `ЛОГИ В БУФЕРЕ (BLE)`. После
+  последнего `uni_radio_release_ble()` (или force-release) вызывается
+  `uni_agent_log_after_ble_release()`: запускается 30-секундная deferred-сессия
+  (`ОТПРАВКА ПОСЛЕ BLE`), Wi‑Fi поднимается по сохранённым credentials и
+  отправляет накопленный буфер; после успешной отправки всех строк или по
+  таймауту pending снимается, логи остаются в кольце/NVS для ручной отправки.
 - **IMU всегда выключается при выходе из приложения.** `ui_app_cleanup_resources()`
   всегда вызывает `tt_counter_imu_stop()`, `imu_service_force_release()` и
   `uni_imu_force_release()`. Это действует для `IMU BALL`, `TT Counter`, `SET` и
