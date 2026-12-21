@@ -7218,8 +7218,12 @@ bool uni_ui_begin(void)
     }
     ui_update_time();
     if (ui_touch_ok) {
+        /* Keep touch sampling off core0: Bluedroid/BT controller tasks are
+         * pinned to core0 with higher priority and starve touch reads during
+         * BLE activity (missed short taps in TTC menu). Core1 runs only the
+         * UI frame task (prio 8) and short I2C reads here win scheduling. */
         xTaskCreatePinnedToCore(ui_touch_task, "uni_touch", 3072, NULL, 12,
-                                &ui_touch_task_handle, 0);
+                                &ui_touch_task_handle, 1);
     }
     ui_screen = UI_SCREEN_WATCH;
     ui_aod = false;

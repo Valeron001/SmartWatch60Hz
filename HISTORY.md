@@ -487,3 +487,23 @@ PONG прошёл путь от проверки вложенных скругл
   factory-раздел и затирает recovery. Скрипт собирает оба проекта, генерирует
   otadata с выбором `ota_0` (state NEW) и пишет recovery в `0x20000`, main в
   `0x140000`, сохраняя NVS по `0x9000`.
+
+## 2026-12-21: заводская 1.5.0 — TTC HID-брелок S01
+
+- В заводскую прошивку перенесена поддержка внешнего BLE HID-брелока S01 в TTC:
+  - новый общий владелец BLE-стека `components/uni_ble_core/` (refcount
+    контроллера/Bluedroid, диспетчеры GAP/GATTS/GATTC, security, MTU 512);
+  - `uni_ttcounter_ble` переведён на общий стек, задача `ttc_ble`
+    подготавливается до старта BT (`uni_ttc_ble_prepare`), стек 5 КБ;
+  - `components/uni_hid_host/` — HID central: скан 25 % duty окнами 3 с/6 с,
+    неблокирующие `try_acquire`/`release_async`, DEBUG-логи скана;
+  - `app_ttcounter.cpp`: строка «Внешний HID» (`ВЫКЛ/1 БРЕЛОК/2 БРЕЛКА`,
+    `2 БРЕЛКА` — заглушка), автоподключение к S01; кнопки `00 84 43 1F` /
+    `08 F9 71 3E` → WON (игрок 1), `00 64 40 1F` / `08 F9 01 00` → LOST
+    (игрок 2), `08 F4 41 1F` → многократная отмена по истории; повтор отчёта
+    <150 мс игнорируется;
+  - `ui_touch_task` перенесена на core1; зоны нажатия элементов TTC увеличены;
+  - `sdkconfig.defaults`: GATTC, BLE scan, `MAX_ACT=4`, `ACL_CONNECTIONS=2`,
+    `BT_ALLOCATION_FROM_SPIRAM_FIRST=y`.
+- Полная реализация Proxy VPN, `HID TEST` (`app_hid.cpp`) и `uni_prx` в завод
+  не переносились (см. §13).

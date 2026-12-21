@@ -100,6 +100,9 @@ Get-CimInstance Win32_Process |
 - `components/uni_ui/assets/` — шрифты, Slipstream-глифы.
 - `components/uni_proxy/` — QR-библиотека: `qrcodegen.c/.h` (Nayuki, MIT, адаптирован без LVGL), `uni_qr.c`, `include/uni_qr.h`, `CMakeLists.txt`; сюда же добавляется backend приложения Proxy.
 - `components/uni_recovery/` — `uni_recovery_available()`, `uni_recovery_reboot()`, `uni_recovery_health_init()` (health-счётчик panic/WDT сбросов в NVS `uni_health/bad`, порог 2, сброс через 60 с стабильной работы).
+- `components/uni_ble_core/` — общий владелец стека Bluedroid (refcount `uni_ble_core_acquire/release`, GAP/GATTS/GATTC диспетчеры, security, MTU 512); потребители — `uni_ttcounter_ble` и `uni_hid_host`.
+- `components/uni_hid_host/` — BLE HID-хост (central/HOGP) для внешнего брелока S01 в TTC; низкий duty скана, неблокирующие `uni_hid_host_try_acquire()` / `release_async()`.
+- `docs/TTC_HID_брелок_S01.md` — подключение и кнопки брелока S01 в TTC.
 - `components/uni_ui/apps/app_recovery.cpp` — приложение лаунчера `RECOVERY`/`REC` с подтверждением перехода в factory recovery.
 - `recovery/` — отдельный минимальный проект recovery-прошивки (Wi‑Fi STA + HTTPS OTA завода + минимальный экран статуса/прогресса; ~920 КБ при лимите раздела 1.125 МБ); `recovery/main/main.cpp`, `recovery/main/recovery_ui.cpp/.h`, `recovery/main/Kconfig.projbuild`, `recovery/sdkconfig.defaults`, `recovery/version.txt` (`1.0.0`). Использует общий `../partitions.csv`, `components/uni_display_raw` (2 DMA буфера, 16 строк), PMU AXP2101 через I2C1 (GPIO15/14), компактный 5x7 шрифт (латиница + нужная кириллица), credentials из `settings` (`wifi_ssid_1/2`, `wifi_pass_1/2`, legacy), URL завода `https://otattcounter.ru/smartWatch_60hz.bin`; тестовое переопределение — NVS `settings/recovery_url`. Экран показывает `ВОССТАНОВЛЕНИЕ`, статусы подключения/загрузки/ошибки, версию и прогресс-бар `%`.
 - `tools/flash_all.ps1`, `tools/make_ota_data.py` — сборка/прошивка recovery + main и генерация otadata с выбором `ota_0`.
@@ -827,3 +830,34 @@ Wi-Fi OTA:
 - Серверная часть, endpoints, SSE, вкладка «Логи часов» и ограничения —
   `docs/AGENT_DEV_PAGE_DEPLOY.md` (разделы 5.5, 6.10, 9.7, 10.5, 14).
   В логи не писать пароли/токены.
+
+## 15. TTC: внешний HID-брелок S01
+
+- **Приложение TTC (`app_ttcounter.cpp`):** на главной странице меню строка
+  «Внешний HID» с 3-позиционным переключателем `ВЫКЛ` / `1 БРЕЛОК` / `2 БРЕЛКА`
+  (`state.hid_mode`, NVS `uni_ui/ttc_hid`) над «Игра до … побед»; `2 БРЕЛКА` —
+  заглушка (`позже`). Режим «1 БРЕЛОК» ищет в скане устройство `S01`,
+  подключается, при обрыве переподключается (throttle 4 с).
+- **Общий BLE-стек:** HID-хост (central) и TTC GATT-сервер (peripheral)
+  работают одновременно на `components/uni_ble_core/`; `CONFIG_BT_CTRL_BLE_MAX_ACT=4`,
+  `CONFIG_BT_ACL_CONNECTIONS=2`, `CONFIG_BT_GATTC_ENABLE=y`,
+  `CONFIG_BT_BLE_42_SCAN_EN=y`, `CONFIG_BT_CTRL_BLE_SCAN=y`,
+  `CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST=y` (в `sdkconfig.defaults` и в
+  рабочем `sdkconfig`). В режиме «Телефон» `ttc_ble` создаётся заранее
+  (`uni_ttc_ble_prepare`) до старта BT-стека.
+- **Не блокировать UI:** TTC использует `uni_hid_host_try_acquire()` и
+  `uni_hid_host_release_async()`, повтор в `ttc_hid_poll()` (layout ≤250 мс),
+  при `UNI_HID_STATE_ERROR` — асинхронный стоп и повтор через 3 с.
+- **Скан HID:** низкий duty (interval 0x60 / window 0x18 = 25 %), окно 3 с /
+  пауза 6 с; остановка по таймеру в `bt_task`; подключение только при
+  `snap.scanning == true`; `adv`/`scan` — DEBUG.
+- **Кнопки S01 (HID GENERIC, 4 байта):**
+  - WON: `00 84 43 1F` или `08 F9 71 3E` → очко игроку 1;
+  - LOST/проигрыш: `00 64 40 1F` или `08 F9 01 00` → очко игроку 2;
+  - отмена: `08 F4 41 1F` → `game_undo()`, каждое нажатие — шаг по истории.
+  Повтор того же отчёта <150 мс — удержание (игнор), после паузы ≥150 мс —
+  новое нажатие. Работает в игре параллельно кнопкам часов.
+- **Тач:** `ui_touch_task` закреплена на core1 (prio 12); зоны нажатия TTC
+  увеличены (`hid_seg_tap_rect` 124×56, `grow_rect(switch_rect, 16, 12)`).
+- Приложение `HID TEST` (`app_hid.cpp`) в заводскую прошивку не входит;
+  компонент `uni_hid_host` используется только TTC.

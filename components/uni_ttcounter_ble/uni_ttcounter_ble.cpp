@@ -13,6 +13,7 @@
 #include "esp_gatts_api.h"
 #include "esp_gatt_common_api.h"
 #include "esp_log.h"
+#include "uni_ble_core.h"
 #include "uni_radio.h"
 #include "nvs_flash.h"
 
@@ -24,7 +25,6 @@ constexpr uint8_t ESP_APP_ID = 0x55;
 constexpr uint8_t PROFILE_APP_IDX = 0;
 constexpr uint8_t PROFILE_NUM = 1;
 constexpr uint8_t SVC_INST_ID = 0;
-constexpr const char *SAMPLE_DEVICE_NAME = "TT Counter8";
 
 constexpr uint16_t LONG_CHAR_VAL_LEN = 500;
 constexpr uint16_t SHORT_CHAR_VAL_LEN = 10;
@@ -186,11 +186,15 @@ esp_bd_addr_t remote_bda = {};
 bool adv_config_done = 0;
 bool connected = false;
 bool stack_on = false;
+bool shutting_down = false;
+int gap_handler_id = -1;
 
 SemaphoreHandle_t api_lock = nullptr;
 SemaphoreHandle_t done_sem = nullptr;
 TaskHandle_t task_handle = nullptr;
 volatile bool stop_requested = false;
+volatile bool exit_requested = false;
+bool session_active = false;
 int acquire_count = 0;
 bool radio_held = false;
 
@@ -540,12 +544,6 @@ void gatts_profile_event_handler(esp_gatts_cb_event_t event,
 {
     switch (event) {
     case ESP_GATTS_REG_EVT: {
-        const esp_err_t set_name_err =
-            esp_ble_gap_set_device_name(SAMPLE_DEVICE_NAME);
-        if (set_name_err != ESP_OK) {
-            ESP_LOGE(TAG, "set device name failed: %s",
-                     esp_err_to_name(set_name_err));
-        }
         adv_config_done = 0;
         if (esp_ble_gap_config_adv_data(&adv_data) == ESP_OK) {
             adv_config_done |= ADV_CONFIG_FLAG;
@@ -626,7 +624,9 @@ void gatts_profile_event_handler(esp_gatts_cb_event_t event,
         if (conn_cb) {
             conn_cb(false);
         }
-        esp_ble_gap_start_advertising(&adv_params);
+        if (!shutting_down) {
+            esp_ble_gap_start_advertising(&adv_params);
+        }
         break;
     case ESP_GATTS_WRITE_EVT:
         if (!param->write.is_prep) {
@@ -670,9 +670,6 @@ void gap_event_handler(esp_gap_ble_cb_event_t event,
     case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
         ESP_LOGI(TAG, "advertising stopped");
         break;
-    case ESP_GAP_BLE_SEC_REQ_EVT:
-        esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr, true);
-        break;
     case ESP_GAP_BLE_AUTH_CMPL_EVT:
         ESP_LOGI(TAG, "pair status = %s",
                  param->ble_security.auth_cmpl.success ? "success" : "fail");
@@ -706,88 +703,30 @@ void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
 
 bool stack_init()
 {
-    ESP_LOGI(TAG, "heap before BT: int free=%u largest=%u", 
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    esp_err_t err = esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(TAG, "classic BT mem release: %s", esp_err_to_name(err));
-    }
-
-    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-    err = esp_bt_controller_init(&bt_cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "controller init failed: %s", esp_err_to_name(err));
+    if (!uni_ble_core_acquire()) {
+        ESP_LOGE(TAG, "BLE core acquire failed");
         return false;
     }
-    err = esp_bt_controller_enable(ESP_BT_MODE_BLE);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "controller enable failed: %s", esp_err_to_name(err));
-        esp_bt_controller_deinit();
-        return false;
-    }
-
-    esp_bluedroid_config_t bluedroid_cfg = BT_BLUEDROID_INIT_CONFIG_DEFAULT();
-    err = esp_bluedroid_init_with_cfg(&bluedroid_cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "bluedroid init failed: %s", esp_err_to_name(err));
-        esp_bt_controller_disable();
-        esp_bt_controller_deinit();
-        return false;
-    }
-    err = esp_bluedroid_enable();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "bluedroid enable failed: %s", esp_err_to_name(err));
-        esp_bluedroid_deinit();
-        esp_bt_controller_disable();
-        esp_bt_controller_deinit();
-        return false;
-    }
+    shutting_down = false;
+    gap_handler_id = uni_ble_core_add_gap_handler(gap_event_handler);
+    uni_ble_core_set_gatts_handler(gatts_event_handler);
 
     profile_tab[PROFILE_APP_IDX].gatts_cb = gatts_profile_event_handler;
     profile_tab[PROFILE_APP_IDX].gatts_if = ESP_GATT_IF_NONE;
-
-    if (esp_ble_gatts_register_callback(gatts_event_handler) != ESP_OK ||
-        esp_ble_gap_register_callback(gap_event_handler) != ESP_OK) {
-        ESP_LOGE(TAG, "callback register failed");
-        esp_bluedroid_disable();
-        esp_bluedroid_deinit();
-        esp_bt_controller_disable();
-        esp_bt_controller_deinit();
-        return false;
-    }
+    adv_config_done = 0;
 
     if (esp_ble_gatts_app_register(ESP_APP_ID) != ESP_OK) {
         ESP_LOGE(TAG, "gatts app register failed");
-        esp_bluedroid_disable();
-        esp_bluedroid_deinit();
-        esp_bt_controller_disable();
-        esp_bt_controller_deinit();
+        uni_ble_core_set_gatts_handler(nullptr);
+        if (gap_handler_id >= 0) {
+            uni_ble_core_remove_gap_handler(gap_handler_id);
+            gap_handler_id = -1;
+        }
+        uni_ble_core_release();
         return false;
     }
 
-    esp_ble_gatt_set_local_mtu(512);
-
-    esp_ble_auth_req_t auth_req = ESP_LE_AUTH_REQ_SC_BOND;
-    esp_ble_io_cap_t iocap = ESP_IO_CAP_NONE;
-    uint8_t key_size = 16;
-    uint8_t init_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
-    uint8_t rsp_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
-    uint32_t passkey = 123456;
-    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_STATIC_PASSKEY, &passkey,
-                                   sizeof(uint32_t));
-    esp_ble_gap_set_security_param(ESP_BLE_SM_AUTHEN_REQ_MODE, &auth_req,
-                                   sizeof(uint8_t));
-    esp_ble_gap_set_security_param(ESP_BLE_SM_IOCAP_MODE, &iocap,
-                                   sizeof(uint8_t));
-    esp_ble_gap_set_security_param(ESP_BLE_SM_MAX_KEY_SIZE, &key_size,
-                                   sizeof(uint8_t));
-    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_INIT_KEY, &init_key,
-                                   sizeof(uint8_t));
-    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &rsp_key,
-                                   sizeof(uint8_t));
-
-    ESP_LOGI(TAG, "stack ready, advertising %s", SAMPLE_DEVICE_NAME);
+    ESP_LOGI(TAG, "gatts app registering on shared BLE stack");
     return true;
 }
 
@@ -795,19 +734,26 @@ void stack_deinit()
 {
     stack_on = false;
     state_notify_enabled = false;
+    shutting_down = true;
     if (connected) {
         esp_ble_gap_disconnect(remote_bda);
         vTaskDelay(pdMS_TO_TICKS(100));
         connected = false;
     }
     esp_ble_gap_stop_advertising();
-    esp_bluedroid_disable();
-    esp_bluedroid_deinit();
-    esp_bt_controller_disable();
-    esp_bt_controller_deinit();
+    if (profile_tab[PROFILE_APP_IDX].gatts_if != ESP_GATT_IF_NONE) {
+        esp_ble_gatts_app_unregister(profile_tab[PROFILE_APP_IDX].gatts_if);
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    uni_ble_core_set_gatts_handler(nullptr);
+    if (gap_handler_id >= 0) {
+        uni_ble_core_remove_gap_handler(gap_handler_id);
+        gap_handler_id = -1;
+    }
     memset(gatt_db_handle_table, 0, sizeof(gatt_db_handle_table));
     memset(&profile_tab, 0, sizeof(profile_tab));
     conn_id = 0;
+    uni_ble_core_release();
 }
 
 void ttc_ble_force_shutdown(void)
@@ -819,7 +765,7 @@ void ttc_ble_force_shutdown(void)
     xSemaphoreTake(api_lock, portMAX_DELAY);
     acquire_count = 0;
     radio_held = false;
-    if (task_handle != nullptr) {
+    if (session_active && task_handle != nullptr) {
         task = task_handle;
         stop_requested = true;
     }
@@ -832,55 +778,70 @@ void ttc_ble_force_shutdown(void)
     }
 }
 
+// Persistent worker: created once (uni_ttc_ble_prepare / first acquire), runs
+// one BLE session per acquire()..release() pair, idles in between, deleted by
+// uni_ttc_ble_shutdown() on app exit.
 void ble_task(void *arg)
 {
     (void)arg;
-    if (!uni_radio_acquire_ble(3000, ttc_ble_force_shutdown)) {
-        ESP_LOGW(TAG, "radio acquire failed: Wi-Fi busy");
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (exit_requested) {
+            break;
+        }
+        if (!session_active) {
+            continue;
+        }
+        if (uni_radio_acquire_ble(3000, ttc_ble_force_shutdown)) {
+            if (api_lock) {
+                xSemaphoreTake(api_lock, portMAX_DELAY);
+                radio_held = true;
+                xSemaphoreGive(api_lock);
+            }
+
+            bool stop_before_init = false;
+            if (api_lock) {
+                xSemaphoreTake(api_lock, portMAX_DELAY);
+                stop_before_init = stop_requested;
+                xSemaphoreGive(api_lock);
+            }
+            const bool ok = !stop_before_init && stack_init();
+            if (ok) {
+                stack_on = true;
+                while (!stop_requested) {
+                    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+                }
+                stack_deinit();
+            }
+            stack_on = false;
+        } else {
+            ESP_LOGW(TAG, "radio acquire failed: Wi-Fi busy");
+        }
+
+        bool release_radio = false;
         if (api_lock) {
             xSemaphoreTake(api_lock, portMAX_DELAY);
-            task_handle = nullptr;
+            release_radio = radio_held;
+            radio_held = false;
+            session_active = false;
             xSemaphoreGive(api_lock);
+        }
+        if (release_radio) {
+            uni_radio_release_ble();
         }
         if (done_sem) {
             xSemaphoreGive(done_sem);
         }
-        vTaskDelete(nullptr);
-        return;
-    }
-    if (api_lock) {
-        xSemaphoreTake(api_lock, portMAX_DELAY);
-        radio_held = true;
-        xSemaphoreGive(api_lock);
-    }
-
-    bool stop_before_init = false;
-    if (api_lock) {
-        xSemaphoreTake(api_lock, portMAX_DELAY);
-        stop_before_init = stop_requested;
-        xSemaphoreGive(api_lock);
-    }
-    const bool ok = !stop_before_init && stack_init();
-    if (ok) {
-        stack_on = true;
-        while (!stop_requested) {
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+        if (exit_requested) {
+            break;
         }
-        stack_deinit();
-    } else {
-        stack_on = false;
     }
 
-    bool release_radio = false;
     if (api_lock) {
         xSemaphoreTake(api_lock, portMAX_DELAY);
-        release_radio = radio_held;
-        radio_held = false;
         task_handle = nullptr;
+        session_active = false;
         xSemaphoreGive(api_lock);
-    }
-    if (release_radio) {
-        uni_radio_release_ble();
     }
     if (done_sem) {
         xSemaphoreGive(done_sem);
@@ -890,7 +851,7 @@ void ble_task(void *arg)
 
 }  // namespace
 
-bool uni_ttc_ble_acquire(void)
+bool uni_ttc_ble_prepare(void)
 {
     if (!api_lock) {
         api_lock = xSemaphoreCreateMutex();
@@ -904,23 +865,48 @@ bool uni_ttc_ble_acquire(void)
     }
 
     xSemaphoreTake(api_lock, portMAX_DELAY);
-    acquire_count++;
     if (task_handle == nullptr) {
         if (done_sem) {
             xSemaphoreTake(done_sem, 0);
         }
         stop_requested = false;
+        exit_requested = false;
         const BaseType_t ret =
-            xTaskCreatePinnedToCore(ble_task, "ttc_ble", 8192, nullptr, 5,
+            xTaskCreatePinnedToCore(ble_task, "ttc_ble", 5120, nullptr, 5,
                                     &task_handle, 0);
         if (ret != pdPASS) {
             task_handle = nullptr;
-            acquire_count--;
             xSemaphoreGive(api_lock);
+            ESP_LOGE(TAG, "task create failed: int free=%u largest=%u",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL |
+                                                       MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
             return false;
         }
     }
     xSemaphoreGive(api_lock);
+    return true;
+}
+
+bool uni_ttc_ble_acquire(void)
+{
+    if (!uni_ttc_ble_prepare()) {
+        return false;
+    }
+
+    TaskHandle_t task = nullptr;
+    xSemaphoreTake(api_lock, portMAX_DELAY);
+    acquire_count++;
+    stop_requested = false;
+    if (!session_active && task_handle != nullptr) {
+        session_active = true;
+        task = task_handle;
+    }
+    xSemaphoreGive(api_lock);
+    if (task) {
+        xTaskNotifyGive(task);
+    }
     return true;
 }
 
@@ -934,7 +920,30 @@ void uni_ttc_ble_release(void)
     if (acquire_count > 0) {
         acquire_count--;
     }
-    if (acquire_count == 0 && task_handle != nullptr) {
+    if (acquire_count == 0 && session_active && task_handle != nullptr) {
+        task = task_handle;
+        stop_requested = true;
+    }
+    xSemaphoreGive(api_lock);
+
+    if (task) {
+        xTaskNotifyGive(task);
+        if (done_sem) {
+            xSemaphoreTake(done_sem, pdMS_TO_TICKS(5000));
+        }
+    }
+}
+
+void uni_ttc_ble_shutdown(void)
+{
+    if (!api_lock) {
+        return;
+    }
+    TaskHandle_t task = nullptr;
+    xSemaphoreTake(api_lock, portMAX_DELAY);
+    acquire_count = 0;
+    exit_requested = true;
+    if (task_handle != nullptr) {
         task = task_handle;
         stop_requested = true;
     }

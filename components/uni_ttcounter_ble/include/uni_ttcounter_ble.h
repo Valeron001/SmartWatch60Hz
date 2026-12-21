@@ -15,7 +15,13 @@ typedef void (*uni_ttc_ble_config_cb_t)(uint8_t max_point, uint8_t max_serve,
                                         uint8_t max_wins, bool balance);
 
 bool uni_ttc_ble_acquire(void);
+/* Pre-create the BLE worker task without starting BLE (call before the shared
+ * BT stack allocates its memory, otherwise the 8 KB task stack no longer fits
+ * into the internal heap). */
+bool uni_ttc_ble_prepare(void);
 void uni_ttc_ble_release(void);
+/* Stop the session and delete the worker task (call on app exit). */
+void uni_ttc_ble_shutdown(void);
 bool uni_ttc_ble_is_active(void);
 bool uni_ttc_ble_is_connected(void);
 

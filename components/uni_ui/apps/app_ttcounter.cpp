@@ -6,6 +6,7 @@
 #include "uni_wifi.h"
 #include "imu_port.h"
 #include "uni_ttcounter_ble.h"
+#include "uni_hid_host.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -36,10 +37,17 @@ constexpr int PANEL_X = 16;
 constexpr int PANEL_W = 378;
 constexpr int PANEL_R = 14;
 constexpr int ROW_H = 76;
-constexpr int ROW1_Y = 66;
-constexpr int ROW2_Y = 162;
-constexpr int ROW_TOUCH_Y = 258;
-constexpr int ROW3_Y = 354;
+constexpr int ROW_HID_Y = 44;
+constexpr int ROW_HID_H = 92;
+constexpr int HID_SEG_TOP = 44;
+constexpr int HID_SEG_H = 44;
+constexpr int HID_SEG_GAP = 2;
+constexpr int HID_SEG_X = PANEL_X + 2;
+constexpr int HID_SEG_W = PANEL_W - 4;
+constexpr int ROW1_Y = 144;
+constexpr int ROW2_Y = 228;
+constexpr int ROW_TOUCH_Y = 312;
+constexpr int ROW3_Y = 396;
 constexpr int SWITCH_W = 64;
 constexpr int SWITCH_H = 36;
 constexpr int SWITCH_PAD = 14;
@@ -161,6 +169,9 @@ enum : uint16_t {
     HIT_GAME_MENU,
     HIT_MODAL_BLOCK,
     HIT_GAME_BLOCK,
+    HIT_HID_SEG0,
+    HIT_HID_SEG1,
+    HIT_HID_SEG2,
 };
 
 struct RectI {
@@ -185,6 +196,7 @@ struct State {
     bool nvs_loaded = false;
     bool slider_drag = false;
     int last_scroll = -1;
+    uint8_t hid_mode = 0;  // 0 off, 1 one fob, 2 two fobs (stub)
     uint32_t row_wins_press_us = 0;
     Press press = Press::None;
 };
@@ -498,6 +510,9 @@ void settings_load()
     if (nvs_get_u8(handle, "ttc_touch", &value) == ESP_OK) {
         state.touch = value != 0;
     }
+    if (nvs_get_u8(handle, "ttc_hid", &value) == ESP_OK && value <= 2) {
+        state.hid_mode = value;
+    }
     nvs_close(handle);
 
     if (!has_mode_ver) {
@@ -523,6 +538,7 @@ void settings_save()
     nvs_set_u8(handle, "ttc_vib", state.vibration ? 1 : 0);
     nvs_set_u8(handle, "ttc_side", state.side_switch ? 1 : 0);
     nvs_set_u8(handle, "ttc_touch", state.touch ? 1 : 0);
+    nvs_set_u8(handle, "ttc_hid", state.hid_mode);
     nvs_commit(handle);
     nvs_close(handle);
 }
@@ -1304,6 +1320,280 @@ RectI row_rect(int row_y)
     return {PANEL_X, row_y, PANEL_W, ROW_H};
 }
 
+RectI hid_row_rect(int row_y)
+{
+    return {PANEL_X, row_y, PANEL_W, ROW_HID_H};
+}
+
+RectI hid_seg_rect(int idx, int row_y)
+{
+    const int seg_w = (HID_SEG_W - 2 * HID_SEG_GAP) / 3;
+    return {HID_SEG_X + idx * (seg_w + HID_SEG_GAP), row_y + HID_SEG_TOP,
+            seg_w, HID_SEG_H};
+}
+
+RectI grow_rect(RectI r, int pad_x, int pad_y)
+{
+    r.x -= pad_x;
+    r.y -= pad_y;
+    r.w += 2 * pad_x;
+    r.h += 2 * pad_y;
+    return r;
+}
+
+/* Enlarged tap zone for the 3-position HID switch: full third of the row
+ * width below the status line, gaps included. */
+RectI hid_seg_tap_rect(int idx, int row_y)
+{
+    const int cell_w = HID_SEG_W / 3;
+    return {HID_SEG_X + idx * cell_w, row_y + 36, cell_w,
+            ROW_HID_H - 36};
+}
+
+// ---------------------------------------------------------------------------
+// Внешний HID-брелок для TTC (BLE HID клавиатура «S01», 3 кнопки)
+// ---------------------------------------------------------------------------
+
+constexpr const char *HID_FOB_NAME = "S01";
+constexpr size_t HID_FOB_NAME_LEN = 3;
+constexpr int HID_FOB_REPORT_BYTES = 4;
+// Отчёты, снятые в HID TEST:
+//   проигрыш        -> 00 64 40 1F
+//   WON             -> 00 84 43 1F
+//   отмена ввода    -> 08 F4 41 1F
+const uint8_t HID_FOB_LOSE[HID_FOB_REPORT_BYTES] = {0x00, 0x64, 0x40, 0x1F};
+const uint8_t HID_FOB_WON[HID_FOB_REPORT_BYTES] = {0x00, 0x84, 0x43, 0x1F};
+const uint8_t HID_FOB_UNDO[HID_FOB_REPORT_BYTES] = {0x08, 0xF4, 0x41, 0x1F};
+/* Дублирующие коды тех же кнопок (другая рассылка S01): */
+const uint8_t HID_FOB_LOSE_ALT[HID_FOB_REPORT_BYTES] = {0x08, 0xF9, 0x01, 0x00};
+const uint8_t HID_FOB_WON_ALT[HID_FOB_REPORT_BYTES] = {0x08, 0xF9, 0x71, 0x3E};
+constexpr uint32_t HID_FOB_RECONNECT_US = 4 * 1000 * 1000;
+constexpr uint32_t HID_FOB_RADIO_RETRY_US = 3 * 1000 * 1000;
+/* Same 4-byte report repeated with no other report in between: if the gap is
+ * short it is key repeat/hold; if longer it is a fresh press (undo button
+ * sends a single report per press and has no release/intermediate report). */
+constexpr uint32_t HID_FOB_REPEAT_US = 150000;
+
+bool hid_host_active;
+uint32_t hid_last_report_count;
+uint8_t hid_last_bytes[HID_FOB_REPORT_BYTES];
+bool hid_last_bytes_valid;
+uint32_t hid_last_report_us;
+uint8_t hid_try_bda[6];
+uint32_t hid_try_us;
+bool hid_try_valid;
+uint32_t hid_radio_retry_us;
+uint8_t hid_link_state;  // 0 — выкл, 1 — поиск/подключение, 2 — S01 подключён
+
+bool hid_fob_name(const char *name)
+{
+    return name && strncmp(name, HID_FOB_NAME, HID_FOB_NAME_LEN) == 0;
+}
+
+void ttc_hid_release()
+{
+    uni_hid_host_set_notify_cb(nullptr);
+    uni_hid_host_release_async();
+    hid_host_active = false;
+    hid_last_report_count = 0;
+    hid_last_bytes_valid = false;
+    hid_last_report_us = 0;
+    hid_try_valid = false;
+    hid_radio_retry_us = 0;
+    hid_link_state = 0;
+}
+
+void ttc_hid_apply()
+{
+    // HID-хост (central) и uni_ttcounter_ble (peripheral) работают на общем
+    // BLE-стеке (uni_ble_core), поэтому режим «один брелок» доступен и в
+    // «Смарт-часы», и в «Телефон».
+    if (state.hid_mode == 1 && !state.display_device) {
+        // Телефон + брелок: HID-хост поднимет общий стек и заберёт внутреннюю
+        // память, после чего 8 КБ стека задачи ttc_ble может не найтись —
+        // создаём задачу заранее, до старта BLE.
+        if (!uni_ttc_ble_prepare()) {
+            ESP_LOGW(TTC_TAG, "TTC BLE task prepare failed");
+        }
+    }
+    const bool want = state.hid_mode == 1;
+    if (want && !hid_host_active) {
+        // Never block the UI thread on HID task start/stop: try a
+        // non-blocking acquire, otherwise ttc_hid_poll() retries on layout.
+        hid_last_report_count = 0;
+        hid_last_bytes_valid = false;
+        hid_last_report_us = 0;
+        hid_try_valid = false;
+        hid_radio_retry_us = 0;
+        hid_link_state = 1;
+        if (uni_hid_host_try_acquire()) {
+            hid_host_active = true;
+            ESP_LOGI(TTC_TAG, "HID fob mode: host acquired");
+        } else {
+            ESP_LOGI(TTC_TAG, "HID fob mode: host busy, retry in poll");
+        }
+    } else if (!want && hid_host_active) {
+        ttc_hid_release();
+        ESP_LOGI(TTC_TAG, "HID fob mode: host release requested");
+    }
+}
+
+void ttc_hid_shutdown()
+{
+    if (hid_host_active) {
+        ttc_hid_release();
+    }
+    hid_link_state = 0;
+}
+
+void ttc_hid_player_input(uint8_t player)
+{
+    if (state.display_device) {
+        game_input(player, true);
+    } else {
+        game_input_phone(player);
+    }
+}
+
+void ttc_hid_poll(uint32_t now_us)
+{
+    if (state.hid_mode != 1) {
+        if (hid_host_active) {
+            ttc_hid_release();
+        }
+        hid_link_state = 0;
+        return;
+    }
+    if (!hid_host_active) {
+        // Wait for a previous stop to finish before acquiring again.
+        if (hid_radio_retry_us != 0 &&
+            (int32_t)(now_us - hid_radio_retry_us) < 0) {
+            hid_link_state = 1;
+            return;
+        }
+        hid_radio_retry_us = 0;
+        if (!uni_hid_host_try_acquire()) {
+            hid_link_state = 1;
+            return;
+        }
+        hid_host_active = true;
+        hid_last_report_count = 0;
+        hid_last_bytes_valid = false;
+        hid_last_report_us = 0;
+        hid_try_valid = false;
+        hid_link_state = 1;
+        ESP_LOGI(TTC_TAG, "HID fob mode: host acquired (poll)");
+    }
+    uni_hid_snapshot_t snap;
+    uni_hid_host_get(&snap);
+
+    if (snap.state == UNI_HID_STATE_ERROR) {
+        // Do not release+acquire synchronously in the layout path: request
+        // an async stop and retry after a delay.
+        hid_link_state = 1;
+        ttc_hid_release();
+        hid_radio_retry_us = (now_us ? now_us : 1) + HID_FOB_RADIO_RETRY_US;
+        return;
+    }
+    hid_radio_retry_us = 0;
+
+    if (snap.state == UNI_HID_STATE_SCANNING && snap.scanning) {
+        hid_link_state = 1;
+        for (int i = 0; i < snap.device_count; i++) {
+            if (!hid_fob_name(snap.devices[i].name)) {
+                continue;
+            }
+            const bool same_bda =
+                hid_try_valid &&
+                memcmp(hid_try_bda, snap.devices[i].bda, 6) == 0;
+            if (same_bda && (int32_t)(now_us - hid_try_us) >= 0 &&
+                (uint32_t)(now_us - hid_try_us) < HID_FOB_RECONNECT_US) {
+                continue;
+            }
+            memcpy(hid_try_bda, snap.devices[i].bda, 6);
+            hid_try_us = now_us;
+            hid_try_valid = true;
+            ESP_LOGI(TTC_TAG, "HID fob found: %s rssi %d, connecting",
+                     snap.devices[i].name, (int)snap.devices[i].rssi);
+            uni_hid_host_connect(i);
+            break;
+        }
+    } else if (snap.state == UNI_HID_STATE_CONNECTED &&
+               hid_fob_name(snap.device_name)) {
+        hid_link_state = 2;
+        hid_try_valid = false;
+    } else {
+        hid_link_state = 1;
+    }
+
+    if (snap.report_count == hid_last_report_count) {
+        return;
+    }
+    const bool fresh = snap.report_count > hid_last_report_count;
+    hid_last_report_count = snap.report_count;
+    if (!fresh) {
+        hid_last_bytes_valid = false;
+        hid_last_report_us = 0;
+        return;
+    }
+    if (snap.state != UNI_HID_STATE_CONNECTED ||
+        !hid_fob_name(snap.device_name)) {
+        return;
+    }
+    if (snap.report_len < HID_FOB_REPORT_BYTES) {
+        return;
+    }
+    uint8_t bytes[HID_FOB_REPORT_BYTES];
+    memcpy(bytes, snap.report_data, sizeof(bytes));
+    const bool same =
+        hid_last_bytes_valid &&
+        memcmp(bytes, hid_last_bytes, sizeof(bytes)) == 0;
+    const uint32_t gap_us =
+        hid_last_report_us ? (uint32_t)(now_us - hid_last_report_us) : 0xFFFFFFFFu;
+    if (same) {
+        hid_last_report_us = now_us ? now_us : 1;
+        if (gap_us < HID_FOB_REPEAT_US) {
+            return;  // удержание/повтор того же отчёта
+        }
+        // Долгая пауза перед тем же отчётом — это новое нажатие (у кнопки
+        // отмены один отчёт на нажатие, без release/промежуточных).
+    } else {
+        memcpy(hid_last_bytes, bytes, sizeof(bytes));
+        hid_last_bytes_valid = true;
+        hid_last_report_us = now_us ? now_us : 1;
+    }
+    if (!state.game) {
+        return;
+    }
+    if (memcmp(bytes, HID_FOB_WON, sizeof(bytes)) == 0 ||
+        memcmp(bytes, HID_FOB_WON_ALT, sizeof(bytes)) == 0) {
+        ESP_LOGI(TTC_TAG, "HID fob: WON -> player 1");
+        ttc_hid_player_input(1);
+    } else if (memcmp(bytes, HID_FOB_LOSE, sizeof(bytes)) == 0 ||
+               memcmp(bytes, HID_FOB_LOSE_ALT, sizeof(bytes)) == 0) {
+        ESP_LOGI(TTC_TAG, "HID fob: проигрыш -> player 2");
+        ttc_hid_player_input(2);
+    } else if (memcmp(bytes, HID_FOB_UNDO, sizeof(bytes)) == 0) {
+        ESP_LOGI(TTC_TAG, "HID fob: отмена ввода");
+        if (state.display_device) {
+            game_undo();
+        } else {
+            game_undo_phone();
+        }
+    }
+}
+
+void ttc_hid_set_mode(uint8_t mode)
+{
+    if (mode > 2 || state.hid_mode == mode) {
+        return;
+    }
+    state.hid_mode = mode;
+    settings_save();
+    ttc_hid_apply();
+    uni_app_request_redraw();
+}
+
 RectI modal_slider_rect()
 {
     return {MODAL_SLIDER_X, MODAL_SLIDER_Y, MODAL_SLIDER_W, MODAL_SLIDER_H};
@@ -1405,9 +1695,60 @@ void draw_page1(UiBuilder &ui, int scroll)
         return;
     }
 
-    draw_centered(ui, &uni_font_maison_28, page_y + 10, UI_COLOR_GREEN,
+    draw_centered(ui, &uni_font_maison_28, page_y + 4, UI_COLOR_GREEN,
                   "ttcounter");
-    ui.rect(20, page_y + 50, SCREEN_W - 40, 1, COL_PANEL);
+    ui.rect(20, page_y + 40, SCREEN_W - 40, 1, COL_PANEL);
+
+    const RectI hid_row = hid_row_rect(page_y + ROW_HID_Y);
+    ui.rrect(hid_row.x, hid_row.y, hid_row.w, hid_row.h, PANEL_R, COL_PANEL);
+    static const char *const hid_mode_texts[3] = {
+        "Выключено HID",
+        "Режим: один брелок",
+        "Режим: два брелка",
+    };
+    const uint8_t hid_mode = state.hid_mode <= 2 ? state.hid_mode : 0;
+    ui.font(&uni_font_cyr24, hid_row.x + 16, hid_row.y + 5,
+            hid_mode == 0 ? UI_COLOR_DIM : UI_COLOR_GREEN,
+            hid_mode_texts[hid_mode]);
+    const char *hid_link_text = "";
+    uint16_t hid_link_color = UI_COLOR_DIM;
+    if (hid_mode == 1) {
+        if (hid_link_state == 2) {
+            hid_link_text = "S01";
+            hid_link_color = UI_COLOR_GREEN;
+        } else if (hid_link_state == 1) {
+            hid_link_text = "поиск";
+            hid_link_color = UI_COLOR_BLUE;
+        }
+    } else if (hid_mode == 2) {
+        hid_link_text = "позже";
+        hid_link_color = UI_COLOR_ORANGE;
+    }
+    if (hid_link_text[0] != '\0') {
+        const int link_w = ui.font_width(&uni_font_cyr24, hid_link_text);
+        ui.font(&uni_font_cyr24, hid_row.x + hid_row.w - 16 - link_w,
+                hid_row.y + 5, hid_link_color, hid_link_text);
+    }
+    static const char *const hid_seg_labels[3] = {
+        "ВЫКЛ",
+        "1 БРЕЛОК",
+        "2 БРЕЛКА",
+    };
+    for (int i = 0; i < 3; i++) {
+        const RectI seg = hid_seg_rect(i, page_y + ROW_HID_Y);
+        ui.rrect(seg.x, seg.y, seg.w, seg.h, 12,
+                 hid_mode == i ? COL_TOGGLE_ON : COL_TOGGLE_OFF);
+        const int label_w =
+            ui.font_width(&uni_font_cyr24, hid_seg_labels[i]);
+        ui.font(&uni_font_cyr24, seg.x + (seg.w - label_w) / 2,
+                seg.y + (seg.h - 31) / 2, UI_COLOR_FG,
+                hid_seg_labels[i]);
+        ui.hit((uint16_t)(HIT_HID_SEG0 + i),
+               hid_seg_tap_rect(i, page_y + ROW_HID_Y).x,
+               hid_seg_tap_rect(i, page_y + ROW_HID_Y).y,
+               hid_seg_tap_rect(i, page_y + ROW_HID_Y).w,
+               hid_seg_tap_rect(i, page_y + ROW_HID_Y).h);
+    }
 
     const RectI row1 = row_rect(page_y + ROW1_Y);
     const RectI row1_switch = switch_rect(page_y + ROW1_Y);
@@ -1843,12 +2184,22 @@ bool modal_touch(int phase, int x, int y, int dx, int dy)
 bool menu_touch(ui_app_ctx_t *ctx, int phase, int x, int y, int dx, int dy)
 {
     const int scroll = (int)(ctx->scroll_y + 0.5f);
-    const RectI row1_switch = switch_rect(ROW1_Y - scroll);
-    const RectI row2_switch = switch_rect(ROW2_Y - scroll);
-    const RectI row_touch_switch = switch_rect(ROW_TOUCH_Y - scroll);
+    const RectI row1_switch =
+        grow_rect(switch_rect(ROW1_Y - scroll), 16, 12);
+    const RectI row2_switch =
+        grow_rect(switch_rect(ROW2_Y - scroll), 16, 12);
+    const RectI row_touch_switch =
+        grow_rect(switch_rect(ROW_TOUCH_Y - scroll), 16, 12);
     const RectI row3 = row_rect(ROW3_Y - scroll);
 
     if (phase == UI_TOUCH_DOWN) {
+        for (int i = 0; i < 3; i++) {
+            const RectI seg = hid_seg_tap_rect(i, ROW_HID_Y - scroll);
+            if (inside(x, y, seg)) {
+                ttc_hid_set_mode((uint8_t)i);
+                return true;
+            }
+        }
         if (inside(x, y, row1_switch)) {
             state.intuitive = !state.intuitive;
             settings_save();
@@ -1858,6 +2209,7 @@ bool menu_touch(ui_app_ctx_t *ctx, int phase, int x, int y, int dx, int dy)
         if (inside(x, y, row2_switch)) {
             state.display_device = !state.display_device;
             settings_save();
+            ttc_hid_apply();
             uni_app_request_redraw();
             return true;
         }
@@ -1921,6 +2273,7 @@ void ui_ttcounter_app_enter(ui_app_ctx_t *ctx)
     tt_counter_imu_stop();
     uni_ttc_ble_release();
     settings_load();
+    ttc_hid_apply();
     instruction_build();
     state.modal = false;
     state.game = false;
@@ -1951,6 +2304,8 @@ void ui_ttcounter_app_exit(ui_app_ctx_t *ctx)
     tt_counter_imu_stop();
     adv_anim_reset();
     uni_ttc_ble_release();
+    ttc_hid_shutdown();
+    uni_ttc_ble_shutdown();
     state.modal = false;
     state.game = false;
     state.press = Press::None;
@@ -2077,6 +2432,10 @@ void ui_ttcounter_app_layout(ui_app_ctx_t *ctx)
         } else {
             uni_app_request_redraw();
         }
+    }
+
+    if (!ctx->snapshot) {
+        ttc_hid_poll(ctx->now_us);
     }
 
     ui.begin();
