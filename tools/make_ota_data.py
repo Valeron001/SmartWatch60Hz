@@ -12,6 +12,8 @@ def main() -> int:
     seq = 1
     state_new = 0
     seq_bytes = struct.pack("<I", seq)
+    # bootloader_common_ota_select_crc() = esp_rom_crc32_le(UINT32_MAX, seq, 4).
+    # Verified on ESP32-S3: seeding zlib with 0xFFFFFFFF matches the ROM value.
     crc = zlib.crc32(seq_bytes, 0xFFFFFFFF) & 0xFFFFFFFF
     entry = struct.pack("<I20sII", seq, b"\x00" * 20, state_new, crc)
     data = bytearray(b"\xFF" * 8192)
