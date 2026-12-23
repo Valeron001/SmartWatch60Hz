@@ -117,24 +117,24 @@ constexpr int UNDO_MSG_W = 300;
 constexpr int UNDO_MSG_H = 64;
 
 /* Два брелка S01: экран привязки. */
-constexpr int TWO_HEADER_Y = 0;
 constexpr int TWO_CARD_X = 16;
 constexpr int TWO_CARD_W = 378;
 constexpr int TWO_CARD_H = 104;
-constexpr int TWO_CARD1_Y = 62;
-constexpr int TWO_CARD2_Y = 170;
-constexpr int TWO_SEG_Y = 280;
+/* Заголовок «Два брелка» убран, весь экран поднят вверх на 56 px. */
+constexpr int TWO_CARD1_Y = 6;
+constexpr int TWO_CARD2_Y = 114;
+constexpr int TWO_SEG_Y = 224;
 constexpr int TWO_SEG_H = 42;
 constexpr int TWO_SEG_W = 183;
-constexpr int TWO_CAP_Y = 324;
-constexpr int TWO_INFO_Y = 358;
+constexpr int TWO_CAP_Y = 268;
+constexpr int TWO_INFO_Y = 302;
 constexpr int TWO_INFO_H = 80;
-constexpr int TWO_BTN_Y = 444;
+constexpr int TWO_BTN_Y = 388;
 constexpr int TWO_BTN_H = 50;
 constexpr int TWO_RESET_W = 250;
 constexpr int TWO_BACK_X = 278;
 constexpr int TWO_CONFIRM_X = 35;
-constexpr int TWO_CONFIRM_Y = 165;
+constexpr int TWO_CONFIRM_Y = 130;
 constexpr int TWO_CONFIRM_W = 340;
 constexpr int TWO_CONFIRM_H = 172;
 constexpr uint32_t FOB_PAUSE_US = 5u * 1000u * 1000u;
@@ -2703,10 +2703,6 @@ void draw_two_card(UiBuilder &ui, int y, int mac_slot, const char *title,
 
 void draw_two_fobs(UiBuilder &ui)
 {
-    draw_centered(ui, &uni_font_cyr36, TWO_HEADER_Y + 6, UI_COLOR_GREEN,
-                  "Два брелка");
-    ui.rect(20, TWO_HEADER_Y + 58, SCREEN_W - 40, 1, COL_PANEL);
-
     const bool mapped = state.hid_map_valid;
     const int links = hid_cache.link_count;
     const char *st1 = "поиск";
