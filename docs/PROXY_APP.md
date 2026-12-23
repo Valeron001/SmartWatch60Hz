@@ -11,12 +11,14 @@
 > (разделы 3–5, 7–8). Часть про UI там устарела — для UI и полного flow источник истины **этот файл**.
 > **Документ самодостаточен:** не задавай уточняющих вопросов — выполняй шаги по порядку.
 >
-> **Статус (19.12.2026):** разделы 1–10 — базовая спека порта. При реальном
-> развёртывании в custom-прошивке (версии 1.2.6–1.2.13) часть имён и решений
-> изменилась, и были найдены критические проблемы (падение при открытии,
-> нестабильный TLS, неверные координаты, лимит истории, кнопка повторного QR,
-> экраны настроек со ссылками на приложения). **При расхождении приоритет имеет
-> раздел 0 ниже.** Перед повторным развёртыванием прочитать его полностью.
+> **Статус (22.12.2026):** актуальная реализация — custom-прошивка **1.5.4+**
+> на заводской базе **1.5.0** (последняя опубликованная — 1.5.7). Приложение
+> написано заново по этой спецификации: backend `components/uni_proxy/`
+> (`uni_proxy.cpp/.h`, `proxy3xui_client.c/.h`, `shared_crypto.c/.h`,
+> `shared_http_download.c/.h`), UI `components/uni_ui/apps/app_proxy.cpp`,
+> QR `uni_qr.c` + `qrcodegen.c`, плитка `selector` → **PROXY / VPN**. Раздел 0
+> ниже — опыт прежних custom-версий 1.2.6–1.2.13 и обязательные фиксы; при
+> расхождении приоритет у текущей реализации (0.1) и текущего кода.
 
 ---
 
@@ -24,15 +26,21 @@
 
 ### 0.1. Фактическая реализация: имена, файлы, поток
 
-| Что | Фактически в custom-прошивке (1.2.6+) | Базовая спека ниже |
+| Что | Текущая реализация (1.5.4+, база 1.5.0) | Базовая спека ниже |
 |---|---|---|
-| UI-приложение | `components/uni_ui/apps/app_proxy.cpp` | то же |
-| Плитка лаунчера | id **`selector`**, надписи **PROXY / VPN**, иконка `proxy_icon_bin_start` | id `proxy`, `PRX / PROXY` |
-| Backend | **`components/uni_prx/`** (worker, Wi-Fi, HTTPS, AES, JSON, 3x-ui, NVS, очередь событий) | `components/uni_proxy/` |
-| QR | собственный **`qr_code.cpp`** (byte mode, ECC M, версии 1–10; матрицы сверены с эталонным энкодером для всех версий) | `uni_qr.c` + `qrcodegen.c` |
+| UI-приложение | `components/uni_ui/apps/app_proxy.cpp` (immediate-mode `UiBuilder`) | то же |
+| Плитка лаунчера | id **`selector`**, надписи **PROXY / VPN**, иконка `proxy_icon_bin_start`, флаг `UI_APP_FLAG_BACK_ANIM` | id `proxy`, `PRX / PROXY` |
+| Backend | **`components/uni_proxy/`**: `uni_proxy.cpp/.h`, `proxy3xui_client.c/.h`, `shared_crypto.c/.h`, `shared_http_download.c/.h` | `components/uni_proxy/` |
+| QR | **`uni_qr.c` + `qrcodegen.c`** (буферы в PSRAM, полноэкранный QR 410×502) | `uni_qr.c` + `qrcodegen.c` |
 | Email клиента | **`smartWatch8_<unixtime>`** | `sw8_<MACSUM>-<SEQ>` |
-| URL `prx_1.bin` | `settings/ota_url` (или fallback `https://otattcounter.ru`) + `/prx_1.bin` | то же |
-| NVS | история/конфиг панели — по отчёту namespace **`prx`** | namespace `settings`, ключи `prx_*` |
+| URL `prx_1.bin` | `settings/ota_url` + `/prx_1.bin`; если ключа нет — fallback **`https://otattcounter.ru`** (заводская 1.5.0 не пишет `ota_url`) | то же |
+| NVS | namespace **`settings`**: `prx_config`, `prx_hist_count`, `prx_hist_0..3`, `prx_cli_seq` | то же |
+| Worker-задачи | `xTaskCreateStaticPinnedToCore`, стек 12 КБ в PSRAM (fallback — внутренняя RAM) | `xTaskCreatePinnedToCore`, 12 КБ |
+| Свайп назад | `BACK_ANIM` + `ui_proxy_app_back_underlay()` (PSRAM-снимки предыдущих экранов, до 3 уровней) | — |
+
+Прежние custom-версии 1.2.6–1.2.13 использовали `components/uni_prx/`,
+`qr_code.cpp` и (по отчёту) namespace `prx`; в 1.5.x они не используются —
+история и конфиг хранятся в `settings/prx_*` и создаются заново.
 
 Практические выводы:
 
@@ -516,7 +524,10 @@ struct PrxHistoryRecord {
 полный URL прошивки (`https://otattcounter.ru/firmware/agent/smartWatch_60hz.bin` или
 `https://otattcounter.ru/smartWatch_60hz.bin`). Функция `build_config_url(out, out_len)`:
 
-1. Прочитать строку `settings/ota_url` (буфер 256). Если пусто/ошибка — вернуть `false`
+1. Прочитать строку `settings/ota_url` (буфер 256). Если пусто/ошибка — в текущей
+   реализации (1.5.5+) используется fallback `https://otattcounter.ru`
+   (заводская 1.5.0 не пишет `settings/ota_url`; BLE-характеристики Contactor в
+   ней нет). Если и после fallback URL некорректен — вернуть `false`
    (UI покажет `Нет URL настроек.\nОтправьте с телефона.`).
 2. Проверить наличие `://` и непустого хоста; иначе `false`.
 3. Убрать хвостовые `/`.
@@ -537,8 +548,12 @@ struct PrxHistoryRecord {
 
 Общие правила:
 
-- Worker-задачи: `xTaskCreatePinnedToCore(fn, "prx_vpn_create" / "prx_del_client", 12 * 1024,
-  nullptr, 5, nullptr, 1)`. В конце задачи — `vTaskDelete(nullptr)`.
+- Worker-задачи: стек **12 КБ в PSRAM** через `xTaskCreateStaticPinnedToCore`
+  (статические TCB; `heap_caps_aligned_alloc(16, 12*1024, MALLOC_CAP_SPIRAM)`),
+  fallback — `xTaskCreatePinnedToCore` из внутренней RAM; приоритет 5, core 1.
+  Причина: после подъёма Wi-Fi/BT `xTaskCreatePinnedToCore` с 12 КБ не находит
+  непрерывный блок внутренней RAM (ошибка «Ошибка запуска задачи» в 1.5.6).
+  В конце задачи — `vTaskDelete(nullptr)`.
 - Флаги: `volatile bool s_busy`, `s_worker_running`, `s_cancel`.
   `uni_proxy_start_*` отказывает (`ESP_ERR_INVALID_STATE`), если `s_busy || s_worker_running`.
 - Очередь событий: кольцо на 8 элементов `{ uint8_t type; char text[512]; }`, head/tail под
@@ -1243,6 +1258,13 @@ if ((boot & UNI_BOOT_CLICK) && !uni_proxy_is_busy()) {
 ```
 
 На `MAIN` BOOT игнорируется (выход — свайп/back/idle).
+
+**Анимация свайпа назад (1.5.6+):** плитка имеет `UI_APP_FLAG_BACK_ANIM`,
+`ui_proxy_app_back_underlay()` возвращает PSRAM-снимок предыдущего экрана
+(стек до 3 уровней: Main → SetupOS → SetupApp / History → QR; для Main —
+лаунчер). Снимки делаются `uni_ui_copy_current_frame()` при переходах и
+освобождаются в `exit()`. Свайп: History/SetupOS/Error → Main; SetupApp →
+SetupOS; QR → Main / SetupApp / History; Main → выход в лаунчер.
 
 ### 5.7. События и действия
 
