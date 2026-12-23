@@ -507,3 +507,15 @@ PONG прошёл путь от проверки вложенных скругл
     `BT_ALLOCATION_FROM_SPIRAM_FIRST=y`.
 - Полная реализация Proxy VPN, `HID TEST` (`app_hid.cpp`) и `uni_prx` в завод
   не переносились (см. §13).
+
+## 2026-12-23: заводская 1.6.0 — запас internal RAM и защита BLE
+
+- Массивы UI `ui_watch_items`/`ui_launcher_items`/`ui_app_items`/`ui_sys_items`
+  (4×18 560 Б) и `ui_faces_paths` (7 200 Б) перенесены в PSRAM через
+  `EXT_RAM_BSS_ATTR`; включён `CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y`.
+- `uni_ble_core::stack_up()` перед инициализацией BT проверяет запас internal
+  RAM (`free >= 64 КБ`, `largest >= 12 КБ`), логирует и безопасно отказывает
+  при нехватке, не запуская Bluedroid с последующим OOM/assert в HID.
+- Проверка по map: `.dram0.bss` 138 656 → 31 432 Б, `_bss_end`
+  `0x3FCCB670` → `0x3FCB13B8` (+107 КБ internal heap).
+- Версия поднята до `1.6.0`.

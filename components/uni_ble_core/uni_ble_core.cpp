@@ -20,6 +20,8 @@ constexpr int MAX_GAP_HANDLERS = 4;
 constexpr const char *LOCAL_DEVICE_NAME = "TT Counter8";
 constexpr uint16_t LOCAL_MTU = 512;
 constexpr uint32_t STATIC_PASSKEY = 123456;
+constexpr size_t BT_MIN_INTERNAL_FREE = 64 * 1024;
+constexpr size_t BT_MIN_INTERNAL_LARGEST = 12 * 1024;
 
 struct GapSlot {
     bool used;
@@ -121,6 +123,21 @@ bool stack_up(void)
     esp_err_t err = esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(TAG, "classic BT mem release: %s", esp_err_to_name(err));
+    }
+
+    const size_t int_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL |
+                                                    MALLOC_CAP_8BIT);
+    const size_t int_largest = heap_caps_get_largest_free_block(
+        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (int_free < BT_MIN_INTERNAL_FREE ||
+        int_largest < BT_MIN_INTERNAL_LARGEST) {
+        ESP_LOGE(TAG,
+                 "BT init aborted: int free=%u largest=%u (need free>=%u "
+                 "largest>=%u)",
+                 (unsigned)int_free, (unsigned)int_largest,
+                 (unsigned)BT_MIN_INTERNAL_FREE,
+                 (unsigned)BT_MIN_INTERNAL_LARGEST);
+        return false;
     }
 
     esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();

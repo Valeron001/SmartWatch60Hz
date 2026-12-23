@@ -43,6 +43,7 @@ extern "C" const uint8_t proxy_icon_bin_start[] asm("_binary_proxy_icon_bin_star
 extern "C" const uint8_t wifi_icon_bin_start[] asm("_binary_wifi_icon_bin_start");
 extern "C" const uint8_t settings_icon_bin_start[] asm("_binary_settings_icon_bin_start");
 
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
@@ -139,7 +140,7 @@ static uint32_t ui_bh_reload_gen;
 static uint32_t ui_bh_pp_gen = 0xFFFFFFFFu;
 static uint32_t ui_bh_pp_cycle;
 static bool ui_bh_pp_wake_pending;
-static char ui_faces_paths[UI_FACES_MAX][UI_FACE_PATH_MAX];
+static EXT_RAM_BSS_ATTR char ui_faces_paths[UI_FACES_MAX][UI_FACE_PATH_MAX];
 static char ui_faces_names[UI_FACES_MAX][UI_FACE_NAME_MAX];
 static int ui_faces_count;
 static int ui_faces_active = -1;
@@ -1045,16 +1046,16 @@ typedef struct {
     bool shown;
 } unitem;
 
-static unitem ui_watch_items[UNITEM_MAX];
+static EXT_RAM_BSS_ATTR unitem ui_watch_items[UNITEM_MAX];
 static int ui_watch_item_count;
-static unitem ui_launcher_items[UNITEM_MAX];
+static EXT_RAM_BSS_ATTR unitem ui_launcher_items[UNITEM_MAX];
 static int ui_launcher_item_count;
-static unitem ui_app_items[UNITEM_MAX];
+static EXT_RAM_BSS_ATTR unitem ui_app_items[UNITEM_MAX];
 static int ui_app_item_count;
 static UiBuilder ui_app_builder(ui_app_items, &ui_app_item_count);
 static const unitem *ui_app_draw_items;
 static int ui_app_draw_count;
-static unitem ui_sys_items[UNITEM_MAX];
+static EXT_RAM_BSS_ATTR unitem ui_sys_items[UNITEM_MAX];
 static int ui_sys_item_count;
 static UiBuilder ui_sys_builder(ui_sys_items, &ui_sys_item_count);
 static const unitem *ui_sys_draw_items;
