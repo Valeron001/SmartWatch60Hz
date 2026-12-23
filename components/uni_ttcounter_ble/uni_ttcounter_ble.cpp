@@ -93,6 +93,11 @@ uint8_t char_game_config_uuid[ESP_UUID_LEN_128] = {
     0xee, 0x11, 0x66, 0xf0, 0x0b, 0xff, 0x00, 0x00
 };
 
+uint8_t char_fob_state_uuid[ESP_UUID_LEN_128] = {
+    0x25, 0xcf, 0xa6, 0xcc, 0x9e, 0xeb, 0x21, 0x85,
+    0xee, 0x11, 0x66, 0xf0, 0x0c, 0xff, 0x00, 0x00
+};
+
 esp_ble_adv_data_t adv_data = {
     .set_scan_rsp = false,
     .include_name = false,
@@ -142,6 +147,7 @@ const uint8_t char_prop_write = ESP_GATT_CHAR_PROP_BIT_WRITE;
 
 constexpr uint16_t GAME_STATE_VAL_LEN = 20;
 constexpr uint16_t GAME_CONFIG_VAL_LEN = 8;
+constexpr uint16_t FOB_STATE_VAL_LEN = 20;
 
 const uint8_t char1_name[] = "Characteristic_button1";
 const uint8_t char2_name[] = "Characteristic_button2";
@@ -157,6 +163,7 @@ const uint8_t char_value_mpu_auto[2] = {0x01, 0x02};
 const uint8_t payment_ticket[6] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
 const uint8_t game_state_default[GAME_STATE_VAL_LEN] = {};
 const uint8_t game_config_default[GAME_CONFIG_VAL_LEN] = {};
+const uint8_t fob_state_default[FOB_STATE_VAL_LEN] = {};
 
 enum {
     IDX_SVC,
@@ -170,6 +177,7 @@ enum {
     IDX_CHAR_I, IDX_CHAR_VAL_I, IDX_CHAR_CFG_I_2,
     IDX_CHAR_STATE, IDX_CHAR_VAL_STATE, IDX_CHAR_CFG_STATE,
     IDX_CHAR_CONFIG, IDX_CHAR_VAL_CONFIG,
+    IDX_CHAR_FOB, IDX_CHAR_VAL_FOB, IDX_CHAR_CFG_FOB,
     HRS_IDX_NB,
 };
 
@@ -209,6 +217,7 @@ uni_ttc_ble_conn_cb_t conn_cb = nullptr;
 uni_ttc_ble_mpu_auto_cb_t mpu_auto_cb = nullptr;
 uni_ttc_ble_config_cb_t config_cb = nullptr;
 volatile bool state_notify_enabled = false;
+volatile bool fob_notify_enabled = false;
 
 uint16_t char_index_for(uint8_t ch)
 {
@@ -413,6 +422,24 @@ const esp_gatts_attr_db_t gatt_db[HRS_IDX_NB] = {
          {ESP_UUID_LEN_128, (uint8_t *)char_game_config_uuid,
           ESP_GATT_PERM_WRITE, GAME_CONFIG_VAL_LEN,
           sizeof(game_config_default), (uint8_t *)game_config_default}},
+
+    [IDX_CHAR_FOB] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid,
+          ESP_GATT_PERM_READ, CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE,
+          (uint8_t *)&char_prop_read_notify}},
+
+    [IDX_CHAR_VAL_FOB] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_128, (uint8_t *)char_fob_state_uuid,
+          ESP_GATT_PERM_READ, FOB_STATE_VAL_LEN,
+          sizeof(fob_state_default), (uint8_t *)fob_state_default}},
+
+    [IDX_CHAR_CFG_FOB] =
+        {{ESP_GATT_AUTO_RSP},
+         {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid,
+          ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE, sizeof(uint16_t),
+          sizeof(char_ccc), (uint8_t *)char_ccc}},
 };
 
 void send_battery_value(bool indicate)
@@ -460,6 +487,28 @@ void send_game_state_value()
     }
 }
 
+void send_fob_state_value()
+{
+    if (!connected || !stack_on || !fob_notify_enabled ||
+        gatt_db_handle_table[IDX_CHAR_VAL_FOB] == 0) {
+        return;
+    }
+    const uint8_t *value = nullptr;
+    uint16_t length = 0;
+    if (esp_ble_gatts_get_attr_value(gatt_db_handle_table[IDX_CHAR_VAL_FOB],
+                                     &length, &value) != ESP_OK ||
+        value == nullptr || length == 0) {
+        return;
+    }
+    const esp_err_t err = esp_ble_gatts_send_indicate(
+        profile_tab[PROFILE_APP_IDX].gatts_if, conn_id,
+        gatt_db_handle_table[IDX_CHAR_VAL_FOB], length, (uint8_t *)value,
+        false);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "fob state notify failed: %s", esp_err_to_name(err));
+    }
+}
+
 void handle_write(esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
 {
     const uint16_t handle = param->write.handle;
@@ -491,6 +540,20 @@ void handle_write(esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
         } else if (descr_value == 0x0000) {
             state_notify_enabled = false;
             ESP_LOGI(TAG, "game state notify disabled");
+        }
+    }
+
+    if (handle == gatt_db_handle_table[IDX_CHAR_CFG_FOB] &&
+        param->write.len == 2) {
+        const uint16_t descr_value =
+            (uint16_t)(param->write.value[1] << 8 | param->write.value[0]);
+        if (descr_value == 0x0001) {
+            fob_notify_enabled = true;
+            send_fob_state_value();
+            ESP_LOGI(TAG, "fob state notify enabled");
+        } else if (descr_value == 0x0000) {
+            fob_notify_enabled = false;
+            ESP_LOGI(TAG, "fob state notify disabled");
         }
     }
 
@@ -620,6 +683,7 @@ void gatts_profile_event_handler(esp_gatts_cb_event_t event,
         connected = false;
         conn_id = 0;
         state_notify_enabled = false;
+        fob_notify_enabled = false;
         ESP_LOGI(TAG, "disconnected, restart advertising");
         if (conn_cb) {
             conn_cb(false);
@@ -708,6 +772,8 @@ bool stack_init()
         return false;
     }
     shutting_down = false;
+    state_notify_enabled = false;
+    fob_notify_enabled = false;
     gap_handler_id = uni_ble_core_add_gap_handler(gap_event_handler);
     uni_ble_core_set_gatts_handler(gatts_event_handler);
 
@@ -734,6 +800,7 @@ void stack_deinit()
 {
     stack_on = false;
     state_notify_enabled = false;
+    fob_notify_enabled = false;
     shutting_down = true;
     if (connected) {
         esp_ble_gap_disconnect(remote_bda);
@@ -1026,6 +1093,25 @@ bool uni_ttc_ble_publish_game_state(const uint8_t *data, uint16_t len)
 bool uni_ttc_ble_is_game_state_sync_enabled(void)
 {
     return state_notify_enabled;
+}
+
+bool uni_ttc_ble_publish_fob_state(const uint8_t *data, uint16_t len)
+{
+    if (!stack_on || data == nullptr || len == 0) {
+        return false;
+    }
+    const uint16_t handle = gatt_db_handle_table[IDX_CHAR_VAL_FOB];
+    if (handle == 0) {
+        return false;
+    }
+    if (len > FOB_STATE_VAL_LEN) {
+        len = FOB_STATE_VAL_LEN;
+    }
+    if (esp_ble_gatts_set_attr_value(handle, len, data) != ESP_OK) {
+        return false;
+    }
+    send_fob_state_value();
+    return true;
 }
 
 bool uni_ttc_ble_set_char_value(uint8_t ch, const uint8_t *data, uint16_t len)

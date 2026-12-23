@@ -31,6 +31,8 @@ void uni_ttc_ble_notify_battery(void);
 
 bool uni_ttc_ble_publish_game_state(const uint8_t *data, uint16_t len);
 bool uni_ttc_ble_is_game_state_sync_enabled(void);
+/* FF0C: состояние режима брелков (20 байт) для Android-приложения. */
+bool uni_ttc_ble_publish_fob_state(const uint8_t *data, uint16_t len);
 
 bool uni_ttc_ble_set_char_value(uint8_t ch, const uint8_t *data, uint16_t len);
 bool uni_ttc_ble_send_notification(uint8_t ch, const uint8_t *data,

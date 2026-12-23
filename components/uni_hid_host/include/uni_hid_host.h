@@ -7,9 +7,9 @@
 extern "C" {
 #endif
 
-#define UNI_HID_MAX_DEVICES 4
+#define UNI_HID_MAX_DEVICES 8
+#define UNI_HID_MAX_LINKS 2
 #define UNI_HID_MAX_REPORT 8
-#define UNI_HID_HISTORY 4
 
 typedef enum {
     UNI_HID_STATE_IDLE = 0,
@@ -20,6 +20,11 @@ typedef enum {
 } uni_hid_state_t;
 
 typedef struct {
+    uint8_t bda[6];
+    uint8_t addr_type;
+} uni_hid_target_t;
+
+typedef struct {
     char name[32];
     uint8_t bda[6];
     uint8_t addr_type;
@@ -27,33 +32,42 @@ typedef struct {
 } uni_hid_device_t;
 
 typedef struct {
-    char usage[16];
-    uint16_t report_id;
-    uint16_t report_len;
-    uint8_t data[UNI_HID_MAX_REPORT];
-} uni_hid_report_t;
-
-typedef struct {
-    int state;
-    bool scanning;
-    char status[64];
-    char device_name[32];
-    int device_count;
-    uni_hid_device_t devices[UNI_HID_MAX_DEVICES];
+    bool used;
+    uint8_t bda[6];
+    uint8_t addr_type;
+    char name[32];
+    int8_t rssi;
+    bool encrypted;
     uint32_t report_count;
     uint32_t press_count;
     uint16_t report_id;
     uint16_t report_len;
     uint8_t report_data[UNI_HID_MAX_REPORT];
     char usage[16];
-    bool encrypted;
-    uni_hid_report_t history[UNI_HID_HISTORY];
     uint8_t close_reason;
+} uni_hid_link_t;
+
+typedef struct {
+    int state;
+    bool scanning;
+    bool connecting;
+    uint8_t connecting_bda[6];
+    char status[64];
+    int link_count;
+    uni_hid_link_t links[UNI_HID_MAX_LINKS];
+    int device_count;
+    uni_hid_device_t devices[UNI_HID_MAX_DEVICES];
 } uni_hid_snapshot_t;
 
 typedef void (*uni_hid_notify_cb_t)(void);
 
 void uni_hid_host_set_notify_cb(uni_hid_notify_cb_t cb);
+
+/* Desired set: fixed MAC targets plus wildcard S01 links.  Total count must
+ * not exceed UNI_HID_MAX_LINKS.  Safe to call before acquire() and while the
+ * host is running (connected links are reconciled by bt_task). */
+bool uni_hid_host_set_targets(const uni_hid_target_t *fixed, int fixed_count,
+                              int wildcard_count);
 
 bool uni_hid_host_acquire(void);
 void uni_hid_host_release(void);
@@ -65,8 +79,6 @@ void uni_hid_host_release_async(void);
 bool uni_hid_host_is_active(void);
 
 void uni_hid_host_scan_restart(void);
-bool uni_hid_host_connect(int index);
-void uni_hid_host_disconnect(void);
 void uni_hid_host_get(uni_hid_snapshot_t *out);
 
 #ifdef __cplusplus
