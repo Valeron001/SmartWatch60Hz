@@ -38,6 +38,7 @@ typedef struct {
     char name[32];
     int8_t rssi;
     bool encrypted;
+    uint8_t battery; // 0..100%, 0xFF = unknown
     uint32_t report_count;
     uint32_t press_count;
     uint16_t report_id;

@@ -116,11 +116,11 @@ constexpr int ADV_DOT_SPACING = 16;
 constexpr int UNDO_MSG_W = 300;
 constexpr int UNDO_MSG_H = 64;
 
-/* Два брелка S01: экран привязки. */
+/* Два пульта S01: экран привязки. */
 constexpr int TWO_CARD_X = 16;
 constexpr int TWO_CARD_W = 378;
 constexpr int TWO_CARD_H = 104;
-/* Заголовок «Два брелка» убран, весь экран поднят вверх на 56 px. */
+/* Заголовок «Два пульта» убран, весь экран поднят вверх на 56 px. */
 constexpr int TWO_CARD1_Y = 6;
 constexpr int TWO_CARD2_Y = 114;
 constexpr int TWO_SEG_Y = 224;
@@ -131,8 +131,14 @@ constexpr int TWO_INFO_Y = 302;
 constexpr int TWO_INFO_H = 80;
 constexpr int TWO_BTN_Y = 388;
 constexpr int TWO_BTN_H = 50;
-constexpr int TWO_RESET_W = 250;
-constexpr int TWO_BACK_X = 278;
+constexpr int TWO_RESET_W = TWO_CARD_W;
+constexpr int TWO_COLOR_PROMPT_Y = 302;
+constexpr int TWO_COLOR_X = 16;
+constexpr int TWO_COLOR_Y = 338;
+constexpr int TWO_COLOR_W = 183;
+constexpr int TWO_COLOR_H = 54;
+constexpr int TWO_COLOR_GAP_X = 12;
+constexpr int TWO_COLOR_GAP_Y = 6;
 constexpr int TWO_CONFIRM_X = 35;
 constexpr int TWO_CONFIRM_Y = 130;
 constexpr int TWO_CONFIRM_W = 340;
@@ -141,6 +147,18 @@ constexpr uint32_t FOB_PAUSE_US = 5u * 1000u * 1000u;
 constexpr uint32_t FOB_WON_WINDOW_US = 400u * 1000u;
 constexpr uint32_t FOB_HINT_US = 2000000u;
 constexpr uint32_t FOB_ERROR_MSG_US = 2000000u;
+/* Низкий заряд пульта: предупреждение в нижней части экрана. */
+constexpr uint8_t FOB_LOW_THRESHOLD = 20;  // ниже 20% — предупреждение
+constexpr uint32_t FOB_LOW_SHOW_US = 8u * 1000u * 1000u;
+constexpr uint32_t FOB_LOW_REPEAT_US = 5u * 60u * 1000u * 1000u;
+/* ВРЕМЕННО ДЛЯ ТЕСТА: предупреждение показывается постоянно, пока пульт
+ * подключён. После проверки вернуть false. */
+constexpr bool FOB_LOW_TEST_ALWAYS = true;
+constexpr int FOB_LOW_BANNER_X = 16;
+constexpr int FOB_LOW_BANNER_W = 378;
+constexpr int FOB_LOW_BANNER_H = 64;
+constexpr int FOB_LOW_BANNER_GAP = 8;
+constexpr int FOB_LOW_BANNER_BOTTOM = 12;
 
 const uint16_t COL_GAME_BLUE = ui_color_be(11, 26, 46);
 const uint16_t COL_GAME_RED = ui_color_be(46, 11, 11);
@@ -170,7 +188,10 @@ const uint16_t COL_MODAL_GAME_PRESSED = ui_color_be(160, 30, 30);
 const uint16_t COL_SLIDER_OFF = ui_color_be(70, 76, 84);
 const uint16_t COL_SLIDER_OFF_THUMB = ui_color_be(120, 126, 134);
 const uint16_t COL_FOB_WHITE = ui_color_be(240, 240, 228);
-const uint16_t COL_FOB_YELLOW = ui_color_be(184, 134, 11);
+const uint16_t COL_FOB_ORANGE = ui_color_be(255, 138, 36);
+const uint16_t COL_FOB_BLACK = ui_color_be(22, 22, 26);
+const uint16_t COL_FOB_PINK = ui_color_be(246, 118, 178);
+const uint16_t COL_FOB_DARK_TEXT = ui_color_be(16, 20, 24);
 const uint16_t COL_TWO_CARD = ui_color_be(28, 36, 48);
 const uint16_t COL_TWO_CARD_FRAME = ui_color_be(62, 78, 96);
 
@@ -183,6 +204,29 @@ enum class Press : uint8_t {
     ModalVibration,
     ModalSide,
     GameMenu,
+};
+
+/* Цвета корпуса пультов S01 (выбор пользователя при первой привязке). */
+enum {
+    HID_COLOR_WHITE = 0,
+    HID_COLOR_ORANGE = 1,
+    HID_COLOR_BLACK = 2,
+    HID_COLOR_PINK = 3,
+    HID_COLOR_COUNT = 4,
+};
+
+/* Роли (слоты) двух пультов: порядок выбора цвета и привязки MAC. */
+enum {
+    HID_FOB_SLOT1 = 0,
+    HID_FOB_SLOT2 = 1,
+};
+
+/* Этапы первого определения пультов на экране «Два пульта». */
+enum {
+    HID_PAIR_COLOR1 = 0,  // шаг 1: цвет первого пульта
+    HID_PAIR_PRESS1 = 1,  // нажатие кнопки на первом пульте
+    HID_PAIR_COLOR2 = 2,  // шаг 2: цвет второго пульта
+    HID_PAIR_PRESS2 = 3,  // нажатие кнопки на втором пульте
 };
 
 enum : uint16_t {
@@ -205,10 +249,13 @@ enum : uint16_t {
     HIT_TWO_MODE_A,
     HIT_TWO_MODE_B,
     HIT_TWO_RESET,
-    HIT_TWO_BACK,
     HIT_TWO_CONFIRM_YES,
     HIT_TWO_CONFIRM_NO,
     HIT_TWO_CONFIRM_BLOCK,
+    HIT_TWO_COLOR0,
+    HIT_TWO_COLOR1,
+    HIT_TWO_COLOR2,
+    HIT_TWO_COLOR3,
 };
 
 struct RectI {
@@ -235,13 +282,17 @@ struct State {
     int last_scroll = -1;
     uint8_t hid_mode = 0;      // 0 off, 1 one fob, 2 two fobs
     uint8_t hid_ab_mode = 0;   // 0 = A (WON/LOST по ролям), 1 = B (кнопка = владелец)
-    bool two_screen = false;   // открыт экран «Два брелка»
+    bool two_screen = false;   // открыт экран «Два пульта»
     bool two_reset_confirm = false;
     bool hid_map_valid = false;
-    bool hid_pair_white_set = false;
-    uint8_t hid_map_white[6] = {};
-    uint8_t hid_map_yellow[6] = {};
-    uint8_t hid_pair_white[6] = {};
+    uint8_t hid_pair_stage = HID_PAIR_COLOR1;
+    uint8_t hid_pair_color1 = HID_COLOR_WHITE;
+    uint8_t hid_pair_color2 = HID_COLOR_ORANGE;
+    uint8_t hid_pair_mac1[6] = {};
+    uint8_t hid_color1 = HID_COLOR_WHITE;
+    uint8_t hid_color2 = HID_COLOR_ORANGE;
+    uint8_t hid_map_fob1[6] = {};
+    uint8_t hid_map_fob2[6] = {};
     uint32_t row_wins_press_us = 0;
     Press press = Press::None;
 };
@@ -294,6 +345,7 @@ uint32_t adv_anim_start_us;
 bool adv_anim_active;
 int adv_dots_state;
 uint16_t *game_back_underlay;
+uint16_t *two_back_underlay;
 
 uint32_t phone_last_us;
 bool ble_was_connected;
@@ -327,6 +379,8 @@ void ttc_hid_release();
 void ttc_hid_shutdown();
 void ttc_hid_publish_state();
 void ttc_hid_cancel_pending();
+void ttc_hid_update_low_battery(uint32_t now_us);
+void hid_pair_reset();
 bool ttc_hid_two_ready();
 bool ttc_hid_two_connected();
 extern bool fob_pub_valid;
@@ -608,8 +662,18 @@ void settings_load()
         ylen == sizeof(ymac) && !mac_is_zero(wmac) &&
         !mac_is_zero(ymac) && !mac_equal(wmac, ymac)) {
         state.hid_map_valid = true;
-        memcpy(state.hid_map_white, wmac, 6);
-        memcpy(state.hid_map_yellow, ymac, 6);
+        memcpy(state.hid_map_fob1, wmac, 6);
+        memcpy(state.hid_map_fob2, ymac, 6);
+        /* Старые привязки без сохранённых цветов: белый + оранжевый. */
+        uint8_t color = 0;
+        if (nvs_get_u8(handle, "ttc_col1", &color) == ESP_OK &&
+            color < HID_COLOR_COUNT) {
+            state.hid_color1 = color;
+        }
+        if (nvs_get_u8(handle, "ttc_col2", &color) == ESP_OK &&
+            color < HID_COLOR_COUNT) {
+            state.hid_color2 = color;
+        }
     } else {
         state.hid_map_valid = false;
     }
@@ -644,7 +708,8 @@ void settings_save()
     nvs_close(handle);
 }
 
-void hid_mapping_save(const uint8_t *wmac, const uint8_t *ymac)
+void hid_mapping_save(const uint8_t *wmac, const uint8_t *ymac, uint8_t c1,
+                      uint8_t c2)
 {
     nvs_handle_t handle;
     if (nvs_open("uni_ui", NVS_READWRITE, &handle) != ESP_OK) {
@@ -652,6 +717,8 @@ void hid_mapping_save(const uint8_t *wmac, const uint8_t *ymac)
     }
     nvs_set_blob(handle, "ttc_wmac", wmac, 6);
     nvs_set_blob(handle, "ttc_ymac", ymac, 6);
+    nvs_set_u8(handle, "ttc_col1", c1);
+    nvs_set_u8(handle, "ttc_col2", c2);
     nvs_set_u8(handle, "ttc_hid_map", 1);
     nvs_commit(handle);
     nvs_close(handle);
@@ -672,6 +739,17 @@ void game_full_redraw()
 {
     uni_app_request_damage(0, 0, SCREEN_W - 1, SCREEN_H - 1);
     uni_app_request_redraw();
+}
+
+void two_screen_capture_underlay()
+{
+    if (!two_back_underlay) {
+        two_back_underlay = (uint16_t *)heap_caps_malloc(
+            (size_t)SCREEN_W * SCREEN_H * 2, MALLOC_CAP_SPIRAM);
+    }
+    if (two_back_underlay) {
+        (void)uni_ui_copy_current_frame(two_back_underlay, SCREEN_W);
+    }
 }
 
 bool game_advertising()
@@ -1211,7 +1289,7 @@ void game_add_point(uint8_t player)
         game.score_p2++;
     }
     game.total_points++;
-    /* Пауза 5 с между очками: блокирует только начисление с брелков. */
+    /* Пауза 5 с между очками: блокирует только начисление с пультов. */
     fob_pause_us = game_now_us ? game_now_us : 1;
     two_pending_won = false;
     game_update_serving();
@@ -1322,7 +1400,7 @@ void game_input_phone(uint8_t player)
 }
 
 /* Локальный ввод (кнопки часов, тач, телефон, IMU) имеет приоритет над
- * ожидающим 400-мс WON с брелка: ожидание отменяется без ошибки. */
+ * ожидающим 400-мс WON с пульта: ожидание отменяется без ошибки. */
 void game_local_input(uint8_t player, bool feedback)
 {
     ttc_hid_cancel_pending();
@@ -1455,8 +1533,9 @@ void game_update_timers(uint32_t now_us)
 bool game_start()
 {
     if (!ttc_hid_two_ready()) {
-        /* В режиме «2 брелка» игра доступна только с сохранённой привязкой
-         * и двумя подключёнными брелками. */
+        /* В режиме «2 пульта» игра доступна только с сохранённой привязкой
+         * и двумя подключёнными пультами. */
+        two_screen_capture_underlay();
         state.modal = false;
         state.two_screen = true;
         state.two_reset_confirm = false;
@@ -1525,11 +1604,11 @@ void game_exit_to_menu()
     state.press = Press::None;
     state.two_reset_confirm = false;
     state.two_screen = false;
-    /* При выходе из игрового экрана режим «2 брелка» снимается на ВЫКЛ.
+    /* При выходе из игрового экрана режим «2 пульта» снимается на ВЫКЛ.
      * Сохранённая привязка MAC при этом остаётся. */
     if (state.hid_mode == 2) {
         state.hid_mode = 0;
-        state.hid_pair_white_set = false;
+        hid_pair_reset();
         settings_save();
         ttc_hid_apply();
         ESP_LOGI(TTC_TAG, "exit game: two-fob mode -> OFF");
@@ -1579,7 +1658,7 @@ RectI hid_seg_tap_rect(int idx, int row_y)
 }
 
 // ---------------------------------------------------------------------------
-// Внешние HID-брелки для TTC (BLE HID клавиатура «S01», до двух подключений)
+// Внешние HID-пульты для TTC (BLE HID клавиатура «S01», до двух подключений)
 // ---------------------------------------------------------------------------
 
 constexpr const char *HID_FOB_NAME = "S01";
@@ -1609,11 +1688,6 @@ enum {
     HID_FOB_UNKNOWN_BTN = 3,
 };
 
-enum {
-    HID_COLOR_WHITE = 0,
-    HID_COLOR_YELLOW = 1,
-};
-
 struct HidRuntime {
     bool used;
     uint8_t bda[6];
@@ -1626,12 +1700,24 @@ struct HidRuntime {
 struct HidCache {
     int link_count;
     uint8_t links[HID_RT_MAX][6];
+    uint8_t batteries[HID_RT_MAX];
     bool connecting;
     uint8_t connecting_bda[6];
 };
 
+struct FobLowState {
+    bool low;
+    bool active;
+    uint8_t percent;
+    uint8_t color;
+    bool red;
+    uint8_t warned_percent;
+    uint32_t shown_us;
+};
+
 HidRuntime hid_rt[HID_RT_MAX];
 HidCache hid_cache;
+FobLowState fob_low[2];
 
 bool hid_host_active;
 bool hid_host_error;
@@ -1641,11 +1727,51 @@ uint8_t hid_link_state;  // 0 — выкл, 1 — поиск/подключен�
 char hid_two_hint[48];
 uint32_t hid_two_hint_us;
 bool fob_pub_valid;
-uint8_t fob_last_pub[20];
+uint8_t fob_last_pub[22];
 uint32_t two_view_sig_last;
 bool two_view_sig_valid;
 uint32_t menu_view_sig_last;
 bool menu_view_sig_valid;
+
+const char *const HID_COLOR_NAMES[HID_COLOR_COUNT] = {
+    "Белый", "Оранжевый", "Чёрный", "Розовый"};
+const char *const HID_COLOR_ON_FOB[HID_COLOR_COUNT] = {
+    "на белом пульте", "на оранжевом пульте", "на чёрном пульте",
+    "на розовом пульте"};
+
+const char *hid_color_name(uint8_t color)
+{
+    return color < HID_COLOR_COUNT ? HID_COLOR_NAMES[color]
+                                   : HID_COLOR_NAMES[HID_COLOR_WHITE];
+}
+
+uint16_t hid_color_swatch(uint8_t color)
+{
+    switch (color) {
+    case HID_COLOR_ORANGE:
+        return COL_FOB_ORANGE;
+    case HID_COLOR_BLACK:
+        return COL_FOB_BLACK;
+    case HID_COLOR_PINK:
+        return COL_FOB_PINK;
+    default:
+        return COL_FOB_WHITE;
+    }
+}
+
+uint16_t hid_color_fg(uint8_t color)
+{
+    return color == HID_COLOR_BLACK ? UI_COLOR_FG : COL_FOB_DARK_TEXT;
+}
+
+void hid_pair_reset()
+{
+    state.hid_pair_stage = HID_PAIR_COLOR1;
+    state.hid_pair_color1 = HID_COLOR_WHITE;
+    state.hid_pair_color2 = HID_COLOR_ORANGE;
+    memset(state.hid_pair_mac1, 0, 6);
+    hid_two_hint_us = 0;
+}
 
 bool hid_fob_name(const char *name)
 {
@@ -1682,6 +1808,121 @@ HidRuntime *hid_rt_find(const uint8_t *bda, bool create)
 void hid_cache_clear()
 {
     memset(&hid_cache, 0, sizeof(hid_cache));
+    for (int i = 0; i < HID_RT_MAX; i++) {
+        hid_cache.batteries[i] = 0xFF;
+    }
+}
+
+bool hid_cache_has(const uint8_t *bda);
+bool hid_cache_connecting(const uint8_t *bda);
+
+uint8_t hid_cache_battery(const uint8_t *bda)
+{
+    for (int i = 0; i < hid_cache.link_count && i < HID_RT_MAX; i++) {
+        if (mac_equal(hid_cache.links[i], bda)) {
+            return hid_cache.batteries[i];
+        }
+    }
+    return 0xFF;
+}
+
+uint8_t hid_cache_battery_any()
+{
+    for (int i = 0; i < hid_cache.link_count && i < HID_RT_MAX; i++) {
+        if (hid_cache.batteries[i] != 0xFF) {
+            return hid_cache.batteries[i];
+        }
+    }
+    return 0xFF;
+}
+
+void fob_low_apply_slot(int slot, bool low, uint8_t pct, uint8_t color,
+                        bool red, uint32_t now_us)
+{
+    FobLowState &s = fob_low[slot];
+    bool redraw = false;
+    if (!low) {
+        if (s.low || s.active) {
+            redraw = true;
+        }
+        s.low = false;
+        s.active = false;
+        s.warned_percent = 0xFF;
+        if (redraw) {
+            game_full_redraw();
+        }
+        return;
+    }
+    const bool changed = !s.low || s.warned_percent != pct;
+    s.low = true;
+    s.percent = pct;
+    s.color = color;
+    s.red = red;
+    if (now_us == 0) {
+        now_us = 1;
+    }
+    if (changed || FOB_LOW_TEST_ALWAYS) {
+        if (!s.active || changed) {
+            redraw = true;
+        }
+        s.active = true;
+        s.warned_percent = pct;
+        s.shown_us = now_us;
+    } else if (s.active) {
+        if ((uint32_t)(now_us - s.shown_us) >= FOB_LOW_SHOW_US) {
+            s.active = false;
+            redraw = true;
+        }
+    } else if ((uint32_t)(now_us - s.shown_us) >= FOB_LOW_REPEAT_US) {
+        s.active = true;
+        s.shown_us = now_us;
+        redraw = true;
+    }
+    if (redraw) {
+        game_full_redraw();
+    }
+}
+
+void ttc_hid_update_low_battery(uint32_t now_us)
+{
+    bool low0 = false;
+    bool low1 = false;
+    uint8_t p0 = 0;
+    uint8_t p1 = 0;
+    uint8_t c0 = 0;
+    uint8_t c1 = 0;
+    bool red0 = false;
+    if (state.hid_mode == 1) {
+        const uint8_t b = hid_cache_battery_any();
+        if (b != 0xFF && (b < FOB_LOW_THRESHOLD || FOB_LOW_TEST_ALWAYS)) {
+            low0 = true;
+            p0 = b;
+            red0 = true;
+        } else if (FOB_LOW_TEST_ALWAYS && hid_cache.link_count > 0) {
+            low0 = true;
+            p0 = 15;
+            red0 = true;
+        }
+    } else if (state.hid_mode == 2 && state.hid_map_valid) {
+        const uint8_t b1 = hid_cache_battery(state.hid_map_fob1);
+        if (hid_cache_has(state.hid_map_fob1) &&
+            (b1 == 0xFF ? FOB_LOW_TEST_ALWAYS
+                        : (b1 < FOB_LOW_THRESHOLD || FOB_LOW_TEST_ALWAYS))) {
+            low0 = true;
+            p0 = b1 == 0xFF ? 15 : b1;
+            c0 = state.hid_color1;
+        }
+        const uint8_t b2 = hid_cache_battery(state.hid_map_fob2);
+        if (hid_cache_has(state.hid_map_fob2) &&
+            (b2 == 0xFF ? FOB_LOW_TEST_ALWAYS
+                        : (b2 < FOB_LOW_THRESHOLD || FOB_LOW_TEST_ALWAYS))) {
+            low1 = true;
+            p1 = b2 == 0xFF ? 15 : b2;
+            c1 = state.hid_color2;
+        }
+    }
+    fob_low_apply_slot(0, low0, p0, c0, red0, now_us);
+    fob_low_apply_slot(1, low1, p1, c1, false, now_us);
 }
 
 bool hid_cache_has(const uint8_t *bda);
@@ -1694,7 +1935,7 @@ uint32_t view_hash_mix(uint32_t h, uint32_t v)
     return h;
 }
 
-/* Динамический текст экрана «Два брелка» и строки HID в меню рисуется
+/* Динамический текст экрана «Два пульта» и строки HID в меню рисуется
  * напрямую через ui.font(), поэтому при любом изменении состояния делаем
  * полный redraw: иначе остаются хвосты старых глифов (ghost-артефакты). */
 void ttc_hid_check_view_redraw(uint32_t now_us)
@@ -1708,7 +1949,13 @@ void ttc_hid_check_view_redraw(uint32_t now_us)
         uint32_t h = 2166136261u;
         h = view_hash_mix(h, state.hid_ab_mode);
         h = view_hash_mix(h, state.hid_map_valid ? 1u : 0u);
-        h = view_hash_mix(h, state.hid_pair_white_set ? 1u : 0u);
+        h = view_hash_mix(h, state.hid_pair_stage);
+        h = view_hash_mix(h, state.hid_pair_color1);
+        h = view_hash_mix(h, state.hid_pair_color2);
+        h = view_hash_mix(h, state.hid_color1);
+        h = view_hash_mix(h, state.hid_color2);
+        const bool pair_mac_set = !mac_is_zero(state.hid_pair_mac1);
+        h = view_hash_mix(h, pair_mac_set ? 1u : 0u);
         h = view_hash_mix(h, (uint32_t)hid_cache.link_count);
         h = view_hash_mix(h, hid_cache.connecting ? 1u : 0u);
         for (int i = 0; i < hid_cache.link_count && i < HID_RT_MAX; i++) {
@@ -1717,15 +1964,19 @@ void ttc_hid_check_view_redraw(uint32_t now_us)
                                      ((uint32_t)hid_cache.links[i][5] << 16));
         }
         h = view_hash_mix(h,
-                          state.hid_pair_white_set &&
-                                  hid_cache_has(state.hid_pair_white)
+                          pair_mac_set && hid_cache_has(state.hid_pair_mac1)
                               ? 1u
                               : 0u);
-        h = view_hash_mix(h,
-                          state.hid_pair_white_set &&
-                                  hid_cache_connecting(state.hid_pair_white)
-                              ? 1u
-                              : 0u);
+        h = view_hash_mix(
+            h,
+            pair_mac_set && hid_cache_connecting(state.hid_pair_mac1) ? 1u
+                                                                    : 0u);
+        h = view_hash_mix(
+            h, state.hid_map_valid && hid_cache_has(state.hid_map_fob1) ? 1u
+                                                                        : 0u);
+        h = view_hash_mix(
+            h, state.hid_map_valid && hid_cache_has(state.hid_map_fob2) ? 1u
+                                                                        : 0u);
         const bool hint_active =
             hid_two_hint_us != 0 &&
             (uint32_t)(now_us - hid_two_hint_us) < FOB_HINT_US;
@@ -1784,12 +2035,12 @@ void ttc_hid_configure_targets()
     }
     if (state.hid_map_valid) {
         uni_hid_target_t targets[2] = {};
-        memcpy(targets[0].bda, state.hid_map_white, 6);
-        memcpy(targets[1].bda, state.hid_map_yellow, 6);
+        memcpy(targets[0].bda, state.hid_map_fob1, 6);
+        memcpy(targets[1].bda, state.hid_map_fob2, 6);
         uni_hid_host_set_targets(targets, 2, 0);
-    } else if (state.hid_pair_white_set) {
+    } else if (!mac_is_zero(state.hid_pair_mac1)) {
         uni_hid_target_t target = {};
-        memcpy(target.bda, state.hid_pair_white, 6);
+        memcpy(target.bda, state.hid_pair_mac1, 6);
         uni_hid_host_set_targets(&target, 1, 1);
     } else {
         uni_hid_host_set_targets(nullptr, 0, 2);
@@ -1820,7 +2071,7 @@ void ttc_hid_apply()
     // «Смарт-часы», и в «Телефон».
     const bool want = state.hid_mode == 1 || state.hid_mode == 2;
     if (want && !state.display_device) {
-        // Телефон + брелок(и): HID-хост поднимет общий стек и заберёт
+        // Телефон + пульт(и): HID-хост поднимет общий стек и заберёт
         // внутреннюю память, после чего стек задачи ttc_ble может не найтись —
         // создаём задачу заранее, до старта BLE.
         if (!uni_ttc_ble_prepare()) {
@@ -1858,7 +2109,7 @@ void ttc_hid_apply()
 void ttc_hid_shutdown()
 {
     ttc_hid_release();
-    state.hid_pair_white_set = false;
+    hid_pair_reset();
     state.two_reset_confirm = false;
     hid_link_state = 0;
 }
@@ -1869,7 +2120,7 @@ void ttc_hid_publish_state()
         fob_pub_valid = false;
         return;
     }
-    uint8_t buf[20] = {};
+    uint8_t buf[22] = {};
     uint8_t ws = 0;
     uint8_t ys = 0;
     buf[0] = 1;
@@ -1877,16 +2128,16 @@ void ttc_hid_publish_state()
                        ((state.hid_ab_mode & 0x01) << 2) |
                        (state.hid_map_valid ? (1u << 3) : 0u));
     if (state.hid_mode == 2 && state.hid_map_valid) {
-        if (hid_cache_has(state.hid_map_white)) {
+        if (hid_cache_has(state.hid_map_fob1)) {
             ws = 3;
-        } else if (hid_cache_connecting(state.hid_map_white)) {
+        } else if (hid_cache_connecting(state.hid_map_fob1)) {
             ws = 2;
         } else {
             ws = 1;
         }
-        if (hid_cache_has(state.hid_map_yellow)) {
+        if (hid_cache_has(state.hid_map_fob2)) {
             ys = 3;
-        } else if (hid_cache_connecting(state.hid_map_yellow)) {
+        } else if (hid_cache_connecting(state.hid_map_fob2)) {
             ys = 2;
         } else {
             ys = 1;
@@ -1896,14 +2147,22 @@ void ttc_hid_publish_state()
     }
     buf[2] = ws;
     buf[3] = ys;
-    if (state.hid_mode == 2 && state.hid_map_valid) {
-        memcpy(&buf[4], state.hid_map_white, 6);
-        memcpy(&buf[10], state.hid_map_yellow, 6);
-    }
     buf[16] = fob_input_error_code;
     buf[17] = (uint8_t)(fob_input_error_seq & 0xFF);
     buf[18] = (uint8_t)((fob_input_error_seq >> 8) & 0xFF);
     buf[19] = 0;
+    buf[20] = 0xFF;
+    buf[21] = 0xFF;
+    if (state.hid_mode == 2 && state.hid_map_valid) {
+        memcpy(&buf[4], state.hid_map_fob1, 6);
+        memcpy(&buf[10], state.hid_map_fob2, 6);
+        buf[19] = (uint8_t)((state.hid_color1 & 0x03) |
+                            ((state.hid_color2 & 0x03) << 2));
+        buf[20] = hid_cache_battery(state.hid_map_fob1);
+        buf[21] = hid_cache_battery(state.hid_map_fob2);
+    } else if (state.hid_mode == 1) {
+        buf[20] = hid_cache_battery_any();
+    }
     if (fob_pub_valid && memcmp(buf, fob_last_pub, sizeof(buf)) == 0) {
         return;
     }
@@ -1949,14 +2208,14 @@ bool ttc_hid_two_ready()
     if (!state.hid_map_valid || !hid_host_active) {
         return false;
     }
-    return hid_cache_has(state.hid_map_white) &&
-           hid_cache_has(state.hid_map_yellow);
+    return hid_cache_has(state.hid_map_fob1) &&
+           hid_cache_has(state.hid_map_fob2);
 }
 
 bool ttc_hid_two_connected()
 {
-    return state.hid_map_valid && hid_cache_has(state.hid_map_white) &&
-           hid_cache_has(state.hid_map_yellow);
+    return state.hid_map_valid && hid_cache_has(state.hid_map_fob1) &&
+           hid_cache_has(state.hid_map_fob2);
 }
 
 void ttc_hid_two_error(uint32_t now_us)
@@ -1976,30 +2235,31 @@ void ttc_hid_reset_mapping()
 {
     hid_mapping_clear_nvs();
     state.hid_map_valid = false;
-    state.hid_pair_white_set = false;
-    memset(state.hid_map_white, 0, 6);
-    memset(state.hid_map_yellow, 0, 6);
-    memset(state.hid_pair_white, 0, 6);
-    hid_two_hint_us = 0;
+    state.hid_color1 = HID_COLOR_WHITE;
+    state.hid_color2 = HID_COLOR_ORANGE;
+    memset(state.hid_map_fob1, 0, 6);
+    memset(state.hid_map_fob2, 0, 6);
+    hid_pair_reset();
     ttc_hid_cancel_pending();
     ttc_hid_configure_targets();
+    fob_pub_valid = false;
     ESP_LOGI(TTC_TAG, "HID two-fob: MAC mapping cleared");
     two_view_sig_valid = false;
     game_full_redraw();
 }
 
-uint8_t ttc_hid_two_player_for(uint8_t fob_color, uint8_t button)
+uint8_t ttc_hid_two_player_for(uint8_t fob_slot, uint8_t button)
 {
     if (state.hid_ab_mode == 1) {
-        return fob_color == HID_COLOR_WHITE ? 1 : 2;
+        return fob_slot == HID_FOB_SLOT1 ? 1 : 2;
     }
-    if (fob_color == HID_COLOR_WHITE) {
+    if (fob_slot == HID_FOB_SLOT1) {
         return button == HID_FOB_WON_BTN ? 1 : 2;
     }
     return button == HID_FOB_WON_BTN ? 2 : 1;
 }
 
-void ttc_hid_two_press(uint8_t fob_color, uint8_t button, uint32_t now_us)
+void ttc_hid_two_press(uint8_t fob_slot, uint8_t button, uint32_t now_us)
 {
     now_us = now_us ? now_us : 1;
     if (button == HID_FOB_UNDO_BTN) {
@@ -2014,10 +2274,10 @@ void ttc_hid_two_press(uint8_t fob_color, uint8_t button, uint32_t now_us)
         return;
     }
     if (two_pending_won) {
-        /* Режим B: WON с другого брелка в пределах 400 мс — ошибка ввода.
+        /* Режим B: WON с другого пульта в пределах 400 мс — ошибка ввода.
          * Остальные нажатия в окне ожидания игнорируются. */
         if (state.hid_ab_mode == 1 && button == HID_FOB_WON_BTN &&
-            fob_color != two_pending_fob) {
+            fob_slot != two_pending_fob) {
             ttc_hid_two_error(now_us);
         }
         return;
@@ -2027,26 +2287,26 @@ void ttc_hid_two_press(uint8_t fob_color, uint8_t button, uint32_t now_us)
     }
     if (game.serving == 0) {
         /* Выбор подачи обрабатывается сразу и паузу не запускает. */
-        ttc_hid_player_input(ttc_hid_two_player_for(fob_color, button));
+        ttc_hid_player_input(ttc_hid_two_player_for(fob_slot, button));
         return;
     }
     if (fob_pause_us != 0 &&
         (uint32_t)(now_us - fob_pause_us) < FOB_PAUSE_US) {
-        return;  // пауза 5 с: молча игнорируем начисление очка с брелков
+        return;  // пауза 5 с: молча игнорируем начисление очка с пультов
     }
     if (state.hid_ab_mode == 0) {
-        ttc_hid_player_input(ttc_hid_two_player_for(fob_color, button));
+        ttc_hid_player_input(ttc_hid_two_player_for(fob_slot, button));
         return;
     }
     /* Режим B: WON подтверждается окном 400 мс, LOST засчитывается сразу. */
-    const uint8_t owner = fob_color == HID_COLOR_WHITE ? 1 : 2;
+    const uint8_t owner = fob_slot == HID_FOB_SLOT1 ? 1 : 2;
     if (button == HID_FOB_LOSE_BTN) {
         ttc_hid_player_input(owner);
         return;
     }
     two_pending_won = true;
     two_pending_owner = owner;
-    two_pending_fob = fob_color;
+    two_pending_fob = fob_slot;
     two_pending_us = now_us;
     ESP_LOGI(TTC_TAG, "HID two-fob: WON p%u pending 400 ms", owner);
 }
@@ -2095,42 +2355,61 @@ void ttc_hid_identify_press(const uint8_t *bda, uint32_t now_us)
         state.hid_map_valid) {
         return;
     }
-    if (hid_cache.link_count < 2) {
+    if (hid_cache.link_count < 1) {
         return;
     }
-    if (!state.hid_pair_white_set) {
-        memcpy(state.hid_pair_white, bda, 6);
-        state.hid_pair_white_set = true;
+    /* В шагах выбора цвета нажатия пультов игнорируются: сначала цвет. */
+    if (state.hid_pair_stage == HID_PAIR_COLOR1 ||
+        state.hid_pair_stage == HID_PAIR_COLOR2) {
+        return;
+    }
+    if (state.hid_pair_stage == HID_PAIR_PRESS1) {
+        memcpy(state.hid_pair_mac1, bda, 6);
+        state.hid_pair_stage = HID_PAIR_COLOR2;
         hid_two_hint_us = 0;
         ttc_hid_configure_targets();
         char mac[24] = {};
         hid_format_mac(mac, sizeof(mac), bda);
-        ESP_LOGI(TTC_TAG, "HID two-fob: white detected %s", mac);
+        ESP_LOGI(TTC_TAG, "HID two-fob: fob 1 detected %s color=%s", mac,
+                 hid_color_name(state.hid_pair_color1));
+        fob_pub_valid = false;
         two_view_sig_valid = false;
         game_full_redraw();
         return;
     }
-    if (mac_equal(bda, state.hid_pair_white)) {
+    if (state.hid_pair_stage != HID_PAIR_PRESS2) {
+        return;
+    }
+    if (hid_cache.link_count < 2) {
+        return;
+    }
+    if (mac_equal(bda, state.hid_pair_mac1)) {
         snprintf(hid_two_hint, sizeof(hid_two_hint),
-                 "Это уже белый брелок");
+                 "Это уже пульт 1");
         hid_two_hint_us = (now_us ? now_us : 1);
         two_view_sig_valid = false;
         game_full_redraw();
         return;
     }
-    memcpy(state.hid_map_white, state.hid_pair_white, 6);
-    memcpy(state.hid_map_yellow, bda, 6);
+    memcpy(state.hid_map_fob1, state.hid_pair_mac1, 6);
+    memcpy(state.hid_map_fob2, bda, 6);
+    state.hid_color1 = state.hid_pair_color1;
+    state.hid_color2 = state.hid_pair_color2;
     state.hid_map_valid = true;
-    state.hid_pair_white_set = false;
-    hid_mapping_save(state.hid_map_white, state.hid_map_yellow);
+    state.hid_pair_stage = HID_PAIR_COLOR1;
+    memset(state.hid_pair_mac1, 0, 6);
+    hid_mapping_save(state.hid_map_fob1, state.hid_map_fob2,
+                     state.hid_color1, state.hid_color2);
     hid_two_hint_us = 0;
     ttc_hid_configure_targets();
-    char wmac[24] = {};
-    char ymac[24] = {};
-    hid_format_mac(wmac, sizeof(wmac), state.hid_map_white);
-    hid_format_mac(ymac, sizeof(ymac), state.hid_map_yellow);
-    ESP_LOGI(TTC_TAG, "HID two-fob: mapping saved white=%s yellow=%s", wmac,
-             ymac);
+    char mac1[24] = {};
+    char mac2[24] = {};
+    hid_format_mac(mac1, sizeof(mac1), state.hid_map_fob1);
+    hid_format_mac(mac2, sizeof(mac2), state.hid_map_fob2);
+    ESP_LOGI(TTC_TAG,
+             "HID two-fob: mapping saved %s=%s %s=%s",
+             hid_color_name(state.hid_color1), mac1,
+             hid_color_name(state.hid_color2), mac2);
     fob_pub_valid = false;
     two_view_sig_valid = false;
     game_full_redraw();
@@ -2157,14 +2436,14 @@ uint8_t ttc_hid_classify_game(const uni_hid_link_t &l, uint32_t now_us,
         return btn;
     }
     if (state.hid_mode == 2 && state.hid_map_valid) {
-        int color = -1;
-        if (mac_equal(l.bda, state.hid_map_white)) {
-            color = HID_COLOR_WHITE;
-        } else if (mac_equal(l.bda, state.hid_map_yellow)) {
-            color = HID_COLOR_YELLOW;
+        int slot = -1;
+        if (mac_equal(l.bda, state.hid_map_fob1)) {
+            slot = HID_FOB_SLOT1;
+        } else if (mac_equal(l.bda, state.hid_map_fob2)) {
+            slot = HID_FOB_SLOT2;
         }
-        if (color >= 0) {
-            ttc_hid_two_press((uint8_t)color, btn, now_us);
+        if (slot >= 0) {
+            ttc_hid_two_press((uint8_t)slot, btn, now_us);
         }
     }
     return btn;
@@ -2247,6 +2526,7 @@ void ttc_hid_poll(uint32_t now_us)
         hid_cache_clear();
         hid_rt_clear();
         two_pending_won = false;
+        ttc_hid_update_low_battery(now_us);
         ttc_hid_check_view_redraw(now_us);
         return;
     }
@@ -2259,6 +2539,7 @@ void ttc_hid_poll(uint32_t now_us)
             (int32_t)(now_us - hid_radio_retry_us) < 0) {
             hid_link_state = 1;
             hid_cache_clear();
+            ttc_hid_update_low_battery(now_us);
             ttc_hid_check_view_redraw(now_us);
             ttc_hid_publish_state();
             return;
@@ -2267,6 +2548,7 @@ void ttc_hid_poll(uint32_t now_us)
         if (!uni_hid_host_try_acquire()) {
             hid_link_state = 1;
             hid_cache_clear();
+            ttc_hid_update_low_battery(now_us);
             ttc_hid_check_view_redraw(now_us);
             ttc_hid_publish_state();
             return;
@@ -2290,6 +2572,7 @@ void ttc_hid_poll(uint32_t now_us)
         hid_link_state = 1;
         hid_host_error = true;
         hid_radio_retry_us = (now_us ? now_us : 1) + HID_FOB_RADIO_RETRY_US;
+        ttc_hid_update_low_battery(now_us);
         ttc_hid_check_view_redraw(now_us);
         ttc_hid_publish_state();
         return;
@@ -2310,9 +2593,12 @@ void ttc_hid_poll(uint32_t now_us)
     for (int i = 0; i < snap.link_count && hid_cache.link_count < HID_RT_MAX;
          i++) {
         const uni_hid_link_t &l = snap.links[i];
-        memcpy(hid_cache.links[hid_cache.link_count], l.bda, 6);
+        const int ci = hid_cache.link_count;
+        memcpy(hid_cache.links[ci], l.bda, 6);
+        hid_cache.batteries[ci] = l.battery;
         hid_cache.link_count++;
     }
+    ttc_hid_update_low_battery(now_us);
 
     bool seen[HID_RT_MAX] = {};
     for (int i = 0; i < snap.link_count; i++) {
@@ -2369,11 +2655,14 @@ void ttc_hid_set_mode(uint8_t mode)
     if (mode > 2 || state.hid_mode == mode) {
         return;
     }
-    if (mode != 2) {
-        state.hid_pair_white_set = false;
+    if (mode == 2) {
+        if (state.hid_mode != 2) {
+            hid_pair_reset();
+        }
+    } else {
+        hid_pair_reset();
         state.two_screen = false;
         state.two_reset_confirm = false;
-        hid_two_hint_us = 0;
     }
     state.hid_mode = mode;
     settings_save();
@@ -2490,8 +2779,8 @@ void draw_page1(UiBuilder &ui, int scroll)
     ui.rrect(hid_row.x, hid_row.y, hid_row.w, hid_row.h, PANEL_R, COL_PANEL);
     static const char *const hid_mode_texts[3] = {
         "Выключено HID",
-        "Режим: один брелок",
-        "Режим: два брелка",
+        "Режим: один пульт",
+        "Режим: два пульта",
     };
     const uint8_t hid_mode = state.hid_mode <= 2 ? state.hid_mode : 0;
     ui.font(&uni_font_cyr24, hid_row.x + 16, hid_row.y + 5,
@@ -2526,8 +2815,8 @@ void draw_page1(UiBuilder &ui, int scroll)
     }
     static const char *const hid_seg_labels[3] = {
         "ВЫКЛ",
-        "1 БРЕЛОК",
-        "2 БРЕЛКА",
+        "1 ПУЛЬТ",
+        "2 ПУЛЬТА",
     };
     for (int i = 0; i < 3; i++) {
         const RectI seg = hid_seg_rect(i, page_y + ROW_HID_Y);
@@ -2641,12 +2930,6 @@ RectI two_reset_rect()
     return {TWO_CARD_X, TWO_BTN_Y, TWO_RESET_W, TWO_BTN_H};
 }
 
-RectI two_back_rect()
-{
-    return {TWO_BACK_X, TWO_BTN_Y, SCREEN_W - TWO_CARD_X - TWO_BACK_X,
-            TWO_BTN_H};
-}
-
 RectI two_confirm_yes_rect()
 {
     return {TWO_CONFIRM_X + TWO_CONFIRM_W / 2 + 6, TWO_CONFIRM_Y + 108,
@@ -2657,6 +2940,29 @@ RectI two_confirm_no_rect()
 {
     return {TWO_CONFIRM_X + 16, TWO_CONFIRM_Y + 108,
             TWO_CONFIRM_W / 2 - 22, 46};
+}
+
+RectI two_color_rect(int idx)
+{
+    const int col = idx & 1;
+    const int row = idx >> 1;
+    return {TWO_COLOR_X + col * (TWO_COLOR_W + TWO_COLOR_GAP_X),
+            TWO_COLOR_Y + row * (TWO_COLOR_H + TWO_COLOR_GAP_Y), TWO_COLOR_W,
+            TWO_COLOR_H};
+}
+
+bool two_color_pick_stage()
+{
+    if (state.hid_map_valid) {
+        return false;
+    }
+    if (state.hid_pair_stage == HID_PAIR_COLOR1) {
+        return hid_cache.link_count >= 1;
+    }
+    if (state.hid_pair_stage == HID_PAIR_COLOR2) {
+        return hid_cache.link_count >= 2;
+    }
+    return false;
 }
 
 void two_fob_status_mapped(const uint8_t *mac, const char **text,
@@ -2709,8 +3015,8 @@ void draw_two_fobs(UiBuilder &ui)
     const char *st2 = "поиск";
     uint16_t col1 = UI_COLOR_BLUE;
     uint16_t col2 = UI_COLOR_BLUE;
-    const char *title1 = "Брелок 1";
-    const char *title2 = "Брелок 2";
+    const char *title1 = "Пульт 1";
+    const char *title2 = "Пульт 2";
     uint16_t sw1 = ui_color_be(120, 128, 138);
     uint16_t sw2 = ui_color_be(120, 128, 138);
     const uint8_t *mac1 = nullptr;
@@ -2719,34 +3025,32 @@ void draw_two_fobs(UiBuilder &ui)
     bool show_mac2 = false;
 
     if (mapped) {
-        title1 = "Белый";
-        title2 = "Тёмно-жёлтый";
-        sw1 = COL_FOB_WHITE;
-        sw2 = COL_FOB_YELLOW;
-        mac1 = state.hid_map_white;
-        mac2 = state.hid_map_yellow;
+        title1 = hid_color_name(state.hid_color1);
+        title2 = hid_color_name(state.hid_color2);
+        sw1 = hid_color_swatch(state.hid_color1);
+        sw2 = hid_color_swatch(state.hid_color2);
+        mac1 = state.hid_map_fob1;
+        mac2 = state.hid_map_fob2;
         show_mac1 = true;
         show_mac2 = true;
         two_fob_status_mapped(mac1, &st1, &col1);
         two_fob_status_mapped(mac2, &st2, &col2);
-    } else if (state.hid_pair_white_set) {
-        title1 = "Белый";
-        sw1 = COL_FOB_WHITE;
-        mac1 = state.hid_pair_white;
-        show_mac1 = true;
-        two_fob_status_mapped(mac1, &st1, &col1);
-        if (links >= 2) {
-            st2 = "подключён";
-            col2 = UI_COLOR_GREEN;
-        } else if (hid_cache.connecting) {
-            st2 = "подключение";
-            col2 = UI_COLOR_BLUE;
-        } else {
-            st2 = "поиск";
-            col2 = UI_COLOR_BLUE;
-        }
     } else {
-        if (links >= 1) {
+        const bool c1_known = state.hid_pair_stage != HID_PAIR_COLOR1;
+        const bool c2_known = state.hid_pair_stage == HID_PAIR_PRESS2;
+        if (c1_known) {
+            title1 = hid_color_name(state.hid_pair_color1);
+            sw1 = hid_color_swatch(state.hid_pair_color1);
+        }
+        if (c2_known) {
+            title2 = hid_color_name(state.hid_pair_color2);
+            sw2 = hid_color_swatch(state.hid_pair_color2);
+        }
+        if (!mac_is_zero(state.hid_pair_mac1)) {
+            mac1 = state.hid_pair_mac1;
+            show_mac1 = true;
+            two_fob_status_mapped(mac1, &st1, &col1);
+        } else if (links >= 1) {
             st1 = "подключён";
             col1 = UI_COLOR_GREEN;
         } else if (hid_cache.connecting) {
@@ -2784,72 +3088,90 @@ void draw_two_fobs(UiBuilder &ui)
                           : "B: любая кнопка - себе";
     draw_centered(ui, &uni_font_cyr24, TWO_CAP_Y, UI_COLOR_DIM, cap);
 
-    // Информационная панель: подключение / шаги определения / готовность.
-    ui.rrect(TWO_CARD_X - 1, TWO_INFO_Y - 1, TWO_CARD_W + 2, TWO_INFO_H + 2,
-             16, COL_TWO_CARD_FRAME);
-    ui.rrect(TWO_CARD_X, TWO_INFO_Y, TWO_CARD_W, TWO_INFO_H, 15, COL_TWO_CARD);
-    const char *line1 = "";
-    const char *line2 = "";
-    uint16_t c1 = UI_COLOR_FG;
-    uint16_t c2 = UI_COLOR_DIM;
-    if (mapped) {
-        if (ttc_hid_two_connected()) {
-            line1 = "Оба брелка подключены";
-            c1 = UI_COLOR_GREEN;
-            line2 = "Привязка MAC сохранена";
-            c2 = UI_COLOR_FG;
-        } else {
-            line1 = "Ожидание брелков";
-            c1 = UI_COLOR_BLUE;
-            line2 = "Подключите оба брелка";
-            c2 = UI_COLOR_ORANGE;
+    const bool color_pick = two_color_pick_stage();
+    if (color_pick) {
+        const char *prompt =
+            state.hid_pair_stage == HID_PAIR_COLOR1
+                ? "Шаг 1: выберите цвет"
+                : "Шаг 2: выберите цвет";
+        draw_centered(ui, &uni_font_cyr24, TWO_COLOR_PROMPT_Y, UI_COLOR_YELLOW,
+                      prompt);
+        for (int i = 0; i < HID_COLOR_COUNT; i++) {
+            const RectI r = two_color_rect(i);
+            const uint8_t color = (uint8_t)i;
+            ui.rrect(r.x - 2, r.y - 2, r.w + 4, r.h + 4, 14,
+                     COL_TWO_CARD_FRAME);
+            ui.rrect(r.x, r.y, r.w, r.h, 12, hid_color_swatch(color));
+            const char *label = hid_color_name(color);
+            const int lw = ui.font_width(&uni_font_cyr24, label);
+            ui.font(&uni_font_cyr24, r.x + (r.w - lw) / 2,
+                    r.y + (r.h - 31) / 2, hid_color_fg(color), label);
+            ui.hit((uint16_t)(HIT_TWO_COLOR0 + i), r.x, r.y, r.w, r.h);
         }
-    } else if (links < 2) {
-        line1 = "Подключение брелков...";
-        c1 = UI_COLOR_BLUE;
-        if (links == 0) {
-            line2 = "Идёт поиск S01";
-        } else {
-            line2 = "Найден 1 из 2, ждите второй";
-        }
-        c2 = UI_COLOR_DIM;
-    } else if (!state.hid_pair_white_set) {
-        line1 = "Шаг 1 из 2: БЕЛЫЙ";
-        c1 = UI_COLOR_YELLOW;
-        line2 = "Нажмите кнопку на белом";
-        c2 = UI_COLOR_FG;
     } else {
-        line1 = "Шаг 2 из 2: ТЁМНО-ЖЁЛТЫЙ";
-        c1 = UI_COLOR_YELLOW;
-        const uint32_t now_us = (uint32_t)esp_timer_get_time();
-        if (hid_two_hint_us != 0 && hid_two_hint[0] != '\0' &&
-            (uint32_t)(now_us - hid_two_hint_us) < FOB_HINT_US) {
-            line2 = hid_two_hint;
-            c2 = UI_COLOR_ORANGE;
-        } else {
-            line2 = "Нажмите кнопку на жёлтом";
+        // Информационная панель: подключение / шаги определения / готовность.
+        ui.rrect(TWO_CARD_X - 1, TWO_INFO_Y - 1, TWO_CARD_W + 2,
+                 TWO_INFO_H + 2, 16, COL_TWO_CARD_FRAME);
+        ui.rrect(TWO_CARD_X, TWO_INFO_Y, TWO_CARD_W, TWO_INFO_H, 15,
+                 COL_TWO_CARD);
+        const char *line1 = "";
+        const char *line2 = "";
+        uint16_t c1 = UI_COLOR_FG;
+        uint16_t c2 = UI_COLOR_DIM;
+        if (mapped) {
+            if (ttc_hid_two_connected()) {
+                line1 = "Оба пульта подключены";
+                c1 = UI_COLOR_GREEN;
+                line2 = "Привязка MAC сохранена";
+                c2 = UI_COLOR_FG;
+            } else {
+                line1 = "Ожидание пультов";
+                c1 = UI_COLOR_BLUE;
+                line2 = "Подключите оба пульта";
+                c2 = UI_COLOR_ORANGE;
+            }
+        } else if (links == 0) {
+            line1 = "Подключение пультов...";
+            c1 = UI_COLOR_BLUE;
+            line2 = "Идёт поиск S01";
+            c2 = UI_COLOR_DIM;
+        } else if (state.hid_pair_stage == HID_PAIR_PRESS1) {
+            line1 = "Шаг 1: нажмите кнопку";
+            c1 = UI_COLOR_YELLOW;
+            line2 = HID_COLOR_ON_FOB[state.hid_pair_color1];
             c2 = UI_COLOR_FG;
+        } else if (state.hid_pair_stage == HID_PAIR_PRESS2 && links >= 2) {
+            line1 = "Шаг 2: нажмите кнопку";
+            c1 = UI_COLOR_YELLOW;
+            const uint32_t now_us = (uint32_t)esp_timer_get_time();
+            if (hid_two_hint_us != 0 && hid_two_hint[0] != '\0' &&
+                (uint32_t)(now_us - hid_two_hint_us) < FOB_HINT_US) {
+                line2 = hid_two_hint;
+                c2 = UI_COLOR_ORANGE;
+            } else {
+                line2 = HID_COLOR_ON_FOB[state.hid_pair_color2];
+                c2 = UI_COLOR_FG;
+            }
+        } else {
+            line1 = "Ожидание второго пульта";
+            c1 = UI_COLOR_BLUE;
+            line2 = "Найден 1 из 2, ждите второй";
+            c2 = UI_COLOR_DIM;
         }
+        draw_centered(ui, &uni_font_cyr24, TWO_INFO_Y + 5, c1, line1);
+        draw_centered(ui, &uni_font_cyr24, TWO_INFO_Y + 40, c2, line2);
+
+        const RectI reset = two_reset_rect();
+        const bool reset_on =
+            state.hid_map_valid || !mac_is_zero(state.hid_pair_mac1);
+        ui.rrect(reset.x, reset.y, reset.w, reset.h, 14,
+                 reset_on ? COL_BACK : COL_TOGGLE_OFF);
+        const int rlw = ui.font_width(&uni_font_cyr24, "ПЕРЕНАЗНАЧИТЬ");
+        ui.font(&uni_font_cyr24, reset.x + (reset.w - rlw) / 2,
+                reset.y + (reset.h - 31) / 2,
+                reset_on ? UI_COLOR_FG : UI_COLOR_DIM, "ПЕРЕНАЗНАЧИТЬ");
+        ui.hit(HIT_TWO_RESET, reset.x, reset.y, reset.w, reset.h);
     }
-    draw_centered(ui, &uni_font_cyr24, TWO_INFO_Y + 5, c1, line1);
-    draw_centered(ui, &uni_font_cyr24, TWO_INFO_Y + 40, c2, line2);
-
-    const RectI reset = two_reset_rect();
-    const bool reset_on = state.hid_map_valid || state.hid_pair_white_set;
-    ui.rrect(reset.x, reset.y, reset.w, reset.h, 14,
-             reset_on ? COL_BACK : COL_TOGGLE_OFF);
-    const int rlw = ui.font_width(&uni_font_cyr24, "ПЕРЕНАЗНАЧИТЬ");
-    ui.font(&uni_font_cyr24, reset.x + (reset.w - rlw) / 2,
-            reset.y + (reset.h - 31) / 2,
-            reset_on ? UI_COLOR_FG : UI_COLOR_DIM, "ПЕРЕНАЗНАЧИТЬ");
-    ui.hit(HIT_TWO_RESET, reset.x, reset.y, reset.w, reset.h);
-
-    const RectI back = two_back_rect();
-    ui.rrect(back.x, back.y, back.w, back.h, 14, COL_BACK);
-    const int blw = ui.font_width(&uni_font_cyr24, "НАЗАД");
-    ui.font(&uni_font_cyr24, back.x + (back.w - blw) / 2,
-            back.y + (back.h - 31) / 2, UI_COLOR_FG, "НАЗАД");
-    ui.hit(HIT_TWO_BACK, back.x, back.y, back.w, back.h);
 
     if (state.two_reset_confirm) {
         ui.hit(HIT_TWO_CONFIRM_BLOCK, 0, 0, SCREEN_W, SCREEN_H);
@@ -2940,6 +3262,70 @@ void draw_modal(UiBuilder &ui)
     ui.font(&uni_font_cyr24, game_btn.x + (game_btn.w - game_w) / 2,
             game_btn.y + (game_btn.h - 31) / 2, UI_COLOR_FG, "ИГРА");
     ui.hit(HIT_MODAL_GAME, game_btn.x, game_btn.y, game_btn.w, game_btn.h);
+}
+
+RectI fob_low_banner_rect(int visual_idx, int count)
+{
+    const int total_h =
+        count * FOB_LOW_BANNER_H + (count - 1) * FOB_LOW_BANNER_GAP;
+    /* В меню (не в игре) предупреждение выводится по центру экрана,
+     * в игре — в нижней части экрана. */
+    const int y0 = state.game ? SCREEN_H - FOB_LOW_BANNER_BOTTOM - total_h
+                              : (SCREEN_H - total_h) / 2;
+    return {FOB_LOW_BANNER_X,
+            y0 + visual_idx * (FOB_LOW_BANNER_H + FOB_LOW_BANNER_GAP),
+            FOB_LOW_BANNER_W, FOB_LOW_BANNER_H};
+}
+
+void draw_fob_low_banners(UiBuilder &ui)
+{
+    int active_slots[2] = {};
+    int count = 0;
+    for (int i = 0; i < 2; i++) {
+        if (fob_low[i].active) {
+            active_slots[count++] = i;
+        }
+    }
+    if (count == 0) {
+        return;
+    }
+    static char low_text[2][64];
+    for (int j = 0; j < count; j++) {
+        const FobLowState &s = fob_low[active_slots[j]];
+        const RectI r = fob_low_banner_rect(j, count);
+        const uint16_t bg =
+            s.red ? COL_MODAL_GAME : hid_color_swatch(s.color);
+        const uint16_t fg = s.red ? UI_COLOR_FG : hid_color_fg(s.color);
+        ui.rrect(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 17,
+                 COL_TWO_CARD_FRAME);
+        ui.rrect(r.x, r.y, r.w, r.h, 16, bg);
+        snprintf(low_text[j], sizeof(low_text[j]), "Заряд %u%% низкий",
+                 (unsigned)s.percent);
+        const int tw = ui.font_width(&uni_font_cyr24, low_text[j]);
+        ui.font(&uni_font_cyr24, r.x + (r.w - tw) / 2,
+                r.y + (r.h - 31) / 2, fg, low_text[j]);
+    }
+}
+
+bool fob_low_dismiss_touch(int x, int y)
+{
+    int active_slots[2] = {};
+    int count = 0;
+    for (int i = 0; i < 2; i++) {
+        if (fob_low[i].active) {
+            active_slots[count++] = i;
+        }
+    }
+    for (int j = 0; j < count; j++) {
+        if (inside(x, y, fob_low_banner_rect(j, count))) {
+            if (!FOB_LOW_TEST_ALWAYS) {
+                fob_low[active_slots[j]].active = false;
+                game_full_redraw();
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 void draw_game(UiBuilder &ui)
@@ -3268,18 +3654,36 @@ bool two_fobs_touch(int phase, int x, int y)
         }
         return true;
     }
-    if (inside(x, y, two_reset_rect())) {
-        if (state.hid_map_valid || state.hid_pair_white_set) {
-            state.two_reset_confirm = true;
+    if (two_color_pick_stage()) {
+        for (int i = 0; i < HID_COLOR_COUNT; i++) {
+            if (!inside(x, y, two_color_rect(i))) {
+                continue;
+            }
+            const uint8_t color = (uint8_t)i;
+            if (state.hid_pair_stage == HID_PAIR_COLOR1) {
+                state.hid_pair_color1 = color;
+                state.hid_pair_stage = HID_PAIR_PRESS1;
+                ESP_LOGI(TTC_TAG, "HID two-fob: fob 1 color %s",
+                         hid_color_name(color));
+            } else if (state.hid_pair_stage == HID_PAIR_COLOR2) {
+                state.hid_pair_color2 = color;
+                state.hid_pair_stage = HID_PAIR_PRESS2;
+                ESP_LOGI(TTC_TAG, "HID two-fob: fob 2 color %s",
+                         hid_color_name(color));
+            }
+            hid_two_hint_us = 0;
+            fob_pub_valid = false;
+            two_view_sig_valid = false;
             game_full_redraw();
+            return true;
         }
         return true;
     }
-    if (inside(x, y, two_back_rect())) {
-        state.two_screen = false;
-        state.two_reset_confirm = false;
-        two_view_sig_valid = false;
-        game_full_redraw();
+    if (inside(x, y, two_reset_rect())) {
+        if (state.hid_map_valid || !mac_is_zero(state.hid_pair_mac1)) {
+            state.two_reset_confirm = true;
+            game_full_redraw();
+        }
         return true;
     }
     return true;
@@ -3301,6 +3705,7 @@ bool menu_touch(ui_app_ctx_t *ctx, int phase, int x, int y, int dx, int dy)
             const RectI seg = hid_seg_tap_rect(i, ROW_HID_Y - scroll);
             if (inside(x, y, seg)) {
                 if (i == 2) {
+                    two_screen_capture_underlay();
                     if (state.hid_mode != 2) {
                         ttc_hid_set_mode(2);
                     }
@@ -3394,8 +3799,8 @@ void ui_ttcounter_app_enter(ui_app_ctx_t *ctx)
     settings_load();
     state.two_screen = false;
     state.two_reset_confirm = false;
-    state.hid_pair_white_set = false;
-    hid_two_hint_us = 0;
+    hid_pair_reset();
+    memset(fob_low, 0, sizeof(fob_low));
     fob_pub_valid = false;
     ttc_hid_apply();
     instruction_build();
@@ -3429,7 +3834,7 @@ void ui_ttcounter_app_exit(ui_app_ctx_t *ctx)
     adv_anim_reset();
     uni_ttc_ble_release();
     /* Выход из приложения прямо с игрового экрана тоже снимает режим
-     * «2 брелка» на ВЫКЛ; сохранённая привязка MAC остаётся. */
+     * «2 пульта» на ВЫКЛ; сохранённая привязка MAC остаётся. */
     if (state.hid_mode == 2 && state.game) {
         state.hid_mode = 0;
         settings_save();
@@ -3447,6 +3852,10 @@ void ui_ttcounter_app_exit(ui_app_ctx_t *ctx)
     if (game_back_underlay) {
         heap_caps_free(game_back_underlay);
         game_back_underlay = nullptr;
+    }
+    if (two_back_underlay) {
+        heap_caps_free(two_back_underlay);
+        two_back_underlay = nullptr;
     }
     if (instr_lines) {
         heap_caps_free(instr_lines);
@@ -3580,11 +3989,13 @@ void ui_ttcounter_app_layout(ui_app_ctx_t *ctx)
 
     if (state.game) {
         draw_game(ui);
+        draw_fob_low_banners(ui);
         return;
     }
 
     if (state.two_screen) {
         draw_two_fobs(ui);
+        draw_fob_low_banners(ui);
         return;
     }
 
@@ -3597,6 +4008,7 @@ void ui_ttcounter_app_layout(ui_app_ctx_t *ctx)
             request_modal_repaint();
         }
     }
+    draw_fob_low_banners(ui);
 }
 
 float ui_ttcounter_app_max(ui_app_ctx_t *ctx)
@@ -3611,6 +4023,9 @@ bool ui_ttcounter_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
                             int x, int y, int dx, int dy)
 {
     (void)id;
+    if (phase == UI_TOUCH_DOWN && fob_low_dismiss_touch(x, y)) {
+        return true;
+    }
     if (state.game) {
         return game_touch(phase, x, y, dx, dy);
     }
@@ -3651,13 +4066,19 @@ bool ui_ttcounter_app_back(ui_app_ctx_t *ctx)
 bool ui_ttcounter_app_back_priority(ui_app_ctx_t *ctx)
 {
     (void)ctx;
-    return state.game;
+    return state.game || state.two_screen;
 }
 
 const uint16_t *ui_ttcounter_app_back_underlay(ui_app_ctx_t *ctx)
 {
     (void)ctx;
-    return state.game ? game_back_underlay : nullptr;
+    if (state.game) {
+        return game_back_underlay;
+    }
+    if (state.two_screen) {
+        return two_back_underlay;
+    }
+    return nullptr;
 }
 
 uint32_t ui_ttcounter_app_idle_timeout(ui_app_ctx_t *ctx)

@@ -15,6 +15,7 @@
 #include "esp_hid_common.h"
 #include "esp_hidh.h"
 #include "esp_hidh_gattc.h"
+#include "esp_private/esp_hidh_private.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 
@@ -33,6 +34,8 @@ constexpr int BT_TASK_STACK = 6144;
 constexpr uint32_t DEV_FRESH_MS = 8000;
 constexpr uint32_t FAIL_BACKOFF_MS = 2500;
 constexpr int MAX_BACKOFF = 4;
+constexpr uint8_t BATTERY_UNKNOWN = 0xFF;
+constexpr uint32_t BATTERY_READ_RETRY_MS = 5000;
 
 struct DevSlot {
     bool used;
@@ -52,6 +55,9 @@ struct LinkSlot {
     char name[32];
     int8_t rssi;
     bool encrypted;
+    uint8_t battery;
+    bool battery_read_sent;
+    uint32_t battery_read_next_ms;
     uint32_t report_count;
     uint32_t press_count;
     uint16_t report_id;
@@ -103,6 +109,19 @@ int s_gap_handler = -1;
 
 uint32_t s_next_scan_ms = 0;
 uint32_t s_scan_started_ms = 0;
+esp_gatt_if_t s_gattc_if = ESP_GATT_IF_NONE;
+
+struct BatteryReadPending {
+    bool used;
+    uint16_t conn_id;
+    uint16_t handle;
+    uint8_t bda[6];
+};
+BatteryReadPending s_batt_reads[UNI_HID_MAX_LINKS];
+
+void battery_store(const uint8_t *bda, uint8_t level, esp_hidh_dev_t *dev,
+                   const char *name);
+void battery_read_failed(const uint8_t *bda);
 
 uint32_t now_ms(void)
 {
@@ -416,6 +435,41 @@ void gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
 void gattc_cb(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
               esp_ble_gattc_cb_param_t *param)
 {
+    if (gattc_if != ESP_GATT_IF_NONE) {
+        s_gattc_if = gattc_if;
+    }
+    if (event == ESP_GATTC_READ_CHAR_EVT) {
+        bool matched = false;
+        bool ok = false;
+        uint8_t level = 0;
+        uint8_t bda[6] = {};
+        lock_state();
+        for (int i = 0; i < UNI_HID_MAX_LINKS; i++) {
+            BatteryReadPending &p = s_batt_reads[i];
+            if (!p.used || p.conn_id != param->read.conn_id ||
+                p.handle != param->read.handle) {
+                continue;
+            }
+            p.used = false;
+            memcpy(bda, p.bda, 6);
+            ok = (param->read.status == ESP_GATT_OK && param->read.value &&
+                  param->read.value_len >= 1);
+            if (ok) {
+                level = param->read.value[0];
+            }
+            matched = true;
+            break;
+        }
+        unlock_state();
+        if (matched) {
+            if (ok) {
+                battery_store(bda, level, nullptr, nullptr);
+            } else {
+                battery_read_failed(bda);
+            }
+            return; // handled locally, don't pass to esp_hidh
+        }
+    }
     if (event == ESP_GATTC_CONNECT_EVT) {
         ESP_LOGI(TAG, "gattc connect, request encryption");
         const esp_err_t err = esp_ble_set_encryption(
@@ -443,6 +497,9 @@ int ensure_link_locked(const uint8_t *bda, uint8_t addr_type,
         l.addr_type = addr_type;
         l.dev = dev;
         l.closing = false;
+        l.battery = BATTERY_UNKNOWN;
+        l.battery_read_sent = false;
+        l.battery_read_next_ms = 0;
         snprintf(l.name, sizeof(l.name), "%s", is_fob_name(name) ? name : FOB_NAME);
         return idx;
     }
@@ -457,6 +514,140 @@ int ensure_link_locked(const uint8_t *bda, uint8_t addr_type,
         snprintf(l.name, sizeof(l.name), "%s", FOB_NAME);
     }
     return idx;
+}
+
+void battery_pending_clear_locked(const uint8_t *bda)
+{
+    for (int i = 0; i < UNI_HID_MAX_LINKS; i++) {
+        BatteryReadPending &p = s_batt_reads[i];
+        if (p.used && memcmp(p.bda, bda, 6) == 0) {
+            p.used = false;
+        }
+    }
+}
+
+void battery_store(const uint8_t *bda, uint8_t level, esp_hidh_dev_t *dev,
+                   const char *name)
+{
+    if (!bda) {
+        return;
+    }
+    if (level > 100) {
+        level = 100;
+    }
+    bool changed = false;
+    lock_state();
+    int idx = find_link_by_bda_locked(bda);
+    if (idx < 0 && dev) {
+        idx = ensure_link_locked(bda, 0, dev, name);
+    }
+    if (idx >= 0) {
+        LinkSlot &l = s.links[idx];
+        if (l.battery != level) {
+            l.battery = level;
+            changed = true;
+        }
+        l.battery_read_sent = true;
+    }
+    unlock_state();
+    if (changed) {
+        ESP_LOGI(TAG, "battery %u%% %02x:%02x:%02x:%02x:%02x:%02x",
+                 (unsigned)level, bda[0], bda[1], bda[2], bda[3], bda[4],
+                 bda[5]);
+        notify_ui();
+    }
+}
+
+void battery_read_failed(const uint8_t *bda)
+{
+    if (!bda) {
+        return;
+    }
+    lock_state();
+    int idx = find_link_by_bda_locked(bda);
+    if (idx >= 0) {
+        LinkSlot &l = s.links[idx];
+        l.battery_read_sent = false;
+        l.battery_read_next_ms = now_ms() + BATTERY_READ_RETRY_MS;
+    }
+    unlock_state();
+}
+
+void request_battery_reads(uint32_t now)
+{
+    if (s_gattc_if == ESP_GATT_IF_NONE) {
+        return;
+    }
+    for (int pass = 0; pass < UNI_HID_MAX_LINKS; pass++) {
+        bool found = false;
+        uint8_t bda[6] = {};
+        uint16_t conn_id = 0;
+        uint16_t handle = 0;
+        lock_state();
+        for (int i = 0; i < UNI_HID_MAX_LINKS; i++) {
+            LinkSlot &l = s.links[i];
+            if (!l.used || l.closing || !l.dev) {
+                continue;
+            }
+            if (l.battery != BATTERY_UNKNOWN || l.battery_read_sent) {
+                continue;
+            }
+            if ((int32_t)(now - l.battery_read_next_ms) < 0) {
+                continue;
+            }
+            bool pending = false;
+            for (int p = 0; p < UNI_HID_MAX_LINKS; p++) {
+                if (s_batt_reads[p].used &&
+                    memcmp(s_batt_reads[p].bda, l.bda, 6) == 0) {
+                    pending = true;
+                    break;
+                }
+            }
+            if (pending) {
+                continue;
+            }
+            const int dev_conn = l.dev->ble.conn_id;
+            const uint16_t battery_handle = l.dev->ble.battery_handle;
+            if (dev_conn < 0 || battery_handle == 0) {
+                // Battery Service/characteristic not available.
+                l.battery_read_sent = true;
+                continue;
+            }
+            int free_slot = -1;
+            for (int p = 0; p < UNI_HID_MAX_LINKS; p++) {
+                if (!s_batt_reads[p].used) {
+                    free_slot = p;
+                    break;
+                }
+            }
+            if (free_slot < 0) {
+                continue;
+            }
+            BatteryReadPending &pr = s_batt_reads[free_slot];
+            pr.used = true;
+            pr.conn_id = (uint16_t)dev_conn;
+            pr.handle = battery_handle;
+            memcpy(pr.bda, l.bda, 6);
+            l.battery_read_sent = true;
+            memcpy(bda, l.bda, 6);
+            conn_id = (uint16_t)dev_conn;
+            handle = battery_handle;
+            found = true;
+            break;
+        }
+        unlock_state();
+        if (!found) {
+            break;
+        }
+        const esp_err_t err = esp_ble_gattc_read_char(
+            s_gattc_if, conn_id, handle, ESP_GATT_AUTH_REQ_NO_MITM);
+        if (err != ESP_OK) {
+            lock_state();
+            battery_pending_clear_locked(bda);
+            unlock_state();
+            battery_read_failed(bda);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -558,6 +749,7 @@ void hidh_cb(void *arg, esp_event_base_t base, int32_t id, void *event_data)
         }
         if (idx >= 0) {
             memcpy(rbda, s.links[idx].bda, 6);
+            battery_pending_clear_locked(rbda);
             s.links[idx].close_reason = (uint8_t)param->close.reason;
             s.links[idx].used = false;
             s.links[idx].closing = false;
@@ -576,7 +768,9 @@ void hidh_cb(void *arg, esp_event_base_t base, int32_t id, void *event_data)
         break;
     }
     case ESP_HIDH_BATTERY_EVENT:
-        ESP_LOGI(TAG, "battery %u%%", (unsigned)param->battery.level);
+        battery_store(esp_hidh_dev_bda_get(param->battery.dev),
+                      param->battery.level, param->battery.dev,
+                      esp_hidh_dev_name_get(param->battery.dev));
         break;
     default:
         break;
@@ -693,6 +887,7 @@ void stack_deinit(void)
     lock_state();
     memset(s.links, 0, sizeof(s.links));
     memset(s.devs, 0, sizeof(s.devs));
+    memset(s_batt_reads, 0, sizeof(s_batt_reads));
     s.connecting = false;
     unlock_state();
     s_scanning = false;
@@ -951,6 +1146,8 @@ void bt_task(void *arg)
             continue;
         }
 
+        request_battery_reads(now);
+
         const bool need_more = (desired > 0) && (fm > 0 || wm > 0);
         if (!need_more) {
             if (s_scanning) {
@@ -1092,6 +1289,7 @@ bool start_task_locked(void)
     s.connecting = false;
     memset(s.links, 0, sizeof(s.links));
     memset(s.devs, 0, sizeof(s.devs));
+    memset(s_batt_reads, 0, sizeof(s_batt_reads));
     clear_backoff_locked();
     s_targets_dirty = true;
     s_acq = 1;
@@ -1240,6 +1438,7 @@ void uni_hid_host_get(uni_hid_snapshot_t *out)
         snprintf(d.name, sizeof(d.name), "%s", l.name);
         d.rssi = l.rssi;
         d.encrypted = l.encrypted;
+        d.battery = l.battery;
         d.report_count = l.report_count;
         d.press_count = l.press_count;
         d.report_id = l.report_id;

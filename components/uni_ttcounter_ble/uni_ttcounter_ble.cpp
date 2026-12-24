@@ -147,7 +147,7 @@ const uint8_t char_prop_write = ESP_GATT_CHAR_PROP_BIT_WRITE;
 
 constexpr uint16_t GAME_STATE_VAL_LEN = 20;
 constexpr uint16_t GAME_CONFIG_VAL_LEN = 8;
-constexpr uint16_t FOB_STATE_VAL_LEN = 20;
+constexpr uint16_t FOB_STATE_VAL_LEN = 22;
 
 const uint8_t char1_name[] = "Characteristic_button1";
 const uint8_t char2_name[] = "Characteristic_button2";
