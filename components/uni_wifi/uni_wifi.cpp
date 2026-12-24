@@ -73,7 +73,15 @@ uni_wifi_ap_t s_scan[WIFI_SCAN_MAX_AP];
 int s_scan_count;
 uni_wifi_ota_progress_t s_ota_progress;
 char s_ota_remote_version[32];
+uni_wifi_version_state_t s_version_state = UNI_WIFI_VERSION_IDLE;
+char s_version_server[32];
 volatile bool s_sntp_sync_done;
+
+void reset_version_info(void);
+void begin_version_check(void);
+void run_version_check(void);
+void update_version_info_from_remote(const char *current,
+                                     const char *remote);
 
 void lock(void)
 {
@@ -725,7 +733,16 @@ void connect_task(void *arg)
 
     set_state(UNI_WIFI_CONNECTING);
     const esp_err_t err = wifi_connect_impl(ssid, password);
-    set_state(err == ESP_OK ? UNI_WIFI_CONNECTED : UNI_WIFI_ERROR);
+    if (err == ESP_OK) {
+        /* Сначала показываем «подключено», затем в этой же задаче (s_busy
+         * остаётся true) проверяем версию на сервере. */
+        begin_version_check();
+        set_state(UNI_WIFI_CONNECTED);
+        run_version_check();
+    } else {
+        reset_version_info();
+        set_state(UNI_WIFI_ERROR);
+    }
     lock();
     s_busy = false;
     unlock();
@@ -772,8 +789,13 @@ void connect_ap_task(void *arg)
         lock();
         s_selected_slot = slot;
         unlock();
+        begin_version_check();
+        set_state(UNI_WIFI_CONNECTED);
+        run_version_check();
+    } else {
+        reset_version_info();
+        set_state(UNI_WIFI_ERROR);
     }
-    set_state(err == ESP_OK ? UNI_WIFI_CONNECTED : UNI_WIFI_ERROR);
     lock();
     s_busy = false;
     unlock();
@@ -850,6 +872,96 @@ bool version_is_custom(const char *version)
     return parts.patch > 0;
 }
 
+void reset_version_info(void)
+{
+    lock();
+    s_version_state = UNI_WIFI_VERSION_IDLE;
+    s_version_server[0] = '\0';
+    unlock();
+}
+
+void begin_version_check(void)
+{
+    lock();
+    s_version_state = UNI_WIFI_VERSION_CHECKING;
+    s_version_server[0] = '\0';
+    unlock();
+}
+
+uni_wifi_version_state_t classify_versions(const char *current,
+                                           const char *remote)
+{
+    if (!remote || remote[0] == '\0') {
+        return UNI_WIFI_VERSION_ERROR;
+    }
+    const bool current_custom = version_is_custom(current ? current : "");
+    const bool remote_custom = version_is_custom(remote);
+    if (current_custom != remote_custom) {
+        return UNI_WIFI_VERSION_OTHER_TRACK;
+    }
+    if (compare_versions(remote, current ? current : "") > 0) {
+        return UNI_WIFI_VERSION_UPDATE;
+    }
+    return UNI_WIFI_VERSION_ACTUAL;
+}
+
+void update_version_info_from_remote(const char *current, const char *remote)
+{
+    if (!remote || remote[0] == '\0') {
+        return;
+    }
+    const uni_wifi_version_state_t result =
+        classify_versions(current, remote);
+    lock();
+    snprintf(s_version_server, sizeof(s_version_server), "%s", remote);
+    s_version_state = result;
+    unlock();
+}
+
+/* Читает только заголовок заводской прошивки (без скачивания тела) и
+ * сравнивает версию сервера с текущей. Вызывается из задач подключения,
+ * пока s_busy == true. */
+void run_version_check(void)
+{
+    begin_version_check();
+    const esp_app_desc_t *app = esp_app_get_description();
+    const char *current = app ? app->version : "";
+
+    esp_http_client_config_t http = {};
+    http.url = DEFAULT_OTA_URL;
+    http.timeout_ms = 15000;
+    http.crt_bundle_attach = esp_crt_bundle_attach;
+    esp_https_ota_config_t cfg = {};
+    cfg.http_config = &http;
+    esp_https_ota_handle_t handle = nullptr;
+    esp_err_t err = esp_https_ota_begin(&cfg, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "version check begin failed: %s",
+                 esp_err_to_name(err));
+        lock();
+        s_version_state = UNI_WIFI_VERSION_ERROR;
+        unlock();
+        return;
+    }
+    esp_app_desc_t remote = {};
+    err = esp_https_ota_get_img_desc(handle, &remote);
+    esp_https_ota_abort(handle);
+    if (err != ESP_OK || remote.version[0] == '\0') {
+        ESP_LOGW(TAG, "version check image desc failed: %s",
+                 esp_err_to_name(err));
+        lock();
+        s_version_state = UNI_WIFI_VERSION_ERROR;
+        unlock();
+        return;
+    }
+    update_version_info_from_remote(current, remote.version);
+    lock();
+    const uni_wifi_version_state_t result = s_version_state;
+    unlock();
+    ESP_LOGI(TAG, "version check: current=%s server=%s state=%d",
+             current, remote.version, (int)result);
+}
+
 OtaOutcome perform_ota(const char *url, uni_wifi_ota_track_t target_track)
 {
     esp_http_client_config_t http = {};
@@ -881,6 +993,9 @@ OtaOutcome perform_ota(const char *url, uni_wifi_ota_track_t target_track)
     snprintf(s_ota_remote_version, sizeof(s_ota_remote_version), "%s",
              remote.version);
     unlock();
+    if (target_track == UNI_WIFI_OTA_TRACK_FACTORY) {
+        update_version_info_from_remote(current_version, remote.version);
+    }
 
     const bool target_custom = target_track == UNI_WIFI_OTA_TRACK_CUSTOM;
     const bool remote_custom = version_is_custom(remote.version);
@@ -958,6 +1073,7 @@ void ota_task(void *arg)
     char url[320] = {};
     const bool resolved = resolve_ota_url(track, url, sizeof(url));
     reset_ota_progress();
+    reset_version_info();
     clear_ota_success();
     set_state(UNI_WIFI_OTA_RUNNING);
     if (!resolved) {
@@ -1189,6 +1305,7 @@ esp_err_t uni_wifi_disconnect(void)
 
     wifi_deinit_impl();
     set_state(UNI_WIFI_IDLE);
+    reset_version_info();
 
     lock();
     s_busy = false;
@@ -1376,6 +1493,7 @@ void uni_wifi_stop(void)
     unlock();
     wifi_deinit_impl();
     set_state(UNI_WIFI_IDLE);
+    reset_version_info();
 }
 
 esp_err_t uni_wifi_stop_wait(uint32_t timeout_ms)
@@ -1472,6 +1590,30 @@ void uni_wifi_get_ota_versions(char *current, size_t current_len,
     }
     if (remote && remote_len) {
         snprintf(remote, remote_len, "%s", stored_remote);
+    }
+}
+
+uni_wifi_version_state_t uni_wifi_get_version_state(void)
+{
+    lock();
+    const uni_wifi_version_state_t state = s_version_state;
+    unlock();
+    return state;
+}
+
+void uni_wifi_get_version_info(char *current, size_t current_len,
+                               char *server, size_t server_len)
+{
+    const esp_app_desc_t *app = esp_app_get_description();
+    char stored_server[32] = {};
+    lock();
+    snprintf(stored_server, sizeof(stored_server), "%s", s_version_server);
+    unlock();
+    if (current && current_len) {
+        snprintf(current, current_len, "%s", app ? app->version : "");
+    }
+    if (server && server_len) {
+        snprintf(server, server_len, "%s", stored_server);
     }
 }
 

@@ -46,6 +46,15 @@ typedef enum {
     UNI_WIFI_OTA_TRACK_CUSTOM = 1,
 } uni_wifi_ota_track_t;
 
+typedef enum {
+    UNI_WIFI_VERSION_IDLE = 0,
+    UNI_WIFI_VERSION_CHECKING,
+    UNI_WIFI_VERSION_ACTUAL,
+    UNI_WIFI_VERSION_UPDATE,
+    UNI_WIFI_VERSION_OTHER_TRACK,
+    UNI_WIFI_VERSION_ERROR,
+} uni_wifi_version_state_t;
+
 esp_err_t uni_wifi_init(void);
 
 bool uni_wifi_has_credentials(void);
@@ -71,6 +80,11 @@ uni_wifi_time_sync_stage_t uni_wifi_get_time_sync_stage(void);
 void uni_wifi_get_ota_progress(uni_wifi_ota_progress_t *out);
 void uni_wifi_get_ota_versions(char *current, size_t current_len,
                                char *remote, size_t remote_len);
+/* Версия прошивки на заводском сервере: проверяется в фоне после подключения
+ * Wi-Fi (читается только заголовок OTA-образа, без скачивания). */
+uni_wifi_version_state_t uni_wifi_get_version_state(void);
+void uni_wifi_get_version_info(char *current, size_t current_len,
+                               char *server, size_t server_len);
 bool uni_wifi_has_ota_success(void);
 bool uni_wifi_consume_ota_success(void);
 void uni_wifi_stop(void);

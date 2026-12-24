@@ -87,6 +87,15 @@ uni_scene::Node main_connect;
 uni_scene::Node main_scan;
 uni_scene::Node main_disconnect;
 uni_scene::Node main_ota_factory;
+uni_scene::Node main_ver_panel;
+uni_scene::Node main_ver_current;
+uni_scene::Node main_ver_server;
+uni_scene::Node main_ver_status;
+char shown_main_ver_current[64];
+char shown_main_ver_server[64];
+char shown_main_ver_status[96];
+uint16_t shown_main_ver_color;
+bool shown_main_ver_color_valid;
 int shown_main_connected = -1;
 char main_notice_title[48];
 char main_notice_detail[48];
@@ -275,6 +284,25 @@ void destroy_scene(void)
     }
 }
 
+/* Подключено: вместо кнопок выбора точек доступа показываем блок версий.
+ * Не подключено: кнопки сетей видны, блок версий скрыт. */
+void apply_main_connected_visibility(bool connected)
+{
+    if (!scene) {
+        return;
+    }
+    scene->set_visible(main_connect, !connected);
+    scene->set_visible(main_scan, !connected);
+    scene->set_visible(main_net[0], !connected);
+    scene->set_visible(main_net[1], !connected);
+    scene->set_visible(main_disconnect, connected);
+    scene->set_visible(main_ota_factory, connected);
+    scene->set_visible(main_ver_panel, connected);
+    scene->set_visible(main_ver_current, connected);
+    scene->set_visible(main_ver_server, connected);
+    scene->set_visible(main_ver_status, connected);
+}
+
 void set_mode(Mode next)
 {
     destroy_scene();
@@ -362,6 +390,30 @@ void set_mode(Mode next)
         scene->set_text_color(main_ip, UI_COLOR_DIM);
         scene->set_text_align(main_ip, uni_scene::TextAlign::Center);
 
+        main_ver_panel = scene->create(root, uni_scene::Kind::Panel);
+        scene->set_rect(main_ver_panel, {18, 78, 374, 114});
+        const uni_scene::Style ver_panel_style = {UI_COLOR_BAR, UI_COLOR_DIM,
+                                                  UI_COLOR_FG, 10, 1};
+        scene->set_style(main_ver_panel, ver_panel_style);
+
+        main_ver_current = scene->create(root, uni_scene::Kind::Label);
+        scene->set_rect(main_ver_current, {26, 86, 358, 30});
+        scene->set_font(main_ver_current, &uni_font_cyr24);
+        scene->set_text_color(main_ver_current, UI_COLOR_FG);
+        scene->set_text_align(main_ver_current, uni_scene::TextAlign::Center);
+
+        main_ver_server = scene->create(root, uni_scene::Kind::Label);
+        scene->set_rect(main_ver_server, {26, 118, 358, 30});
+        scene->set_font(main_ver_server, &uni_font_cyr24);
+        scene->set_text_color(main_ver_server, UI_COLOR_FG);
+        scene->set_text_align(main_ver_server, uni_scene::TextAlign::Center);
+
+        main_ver_status = scene->create(root, uni_scene::Kind::Label);
+        scene->set_rect(main_ver_status, {26, 150, 358, 30});
+        scene->set_font(main_ver_status, &uni_font_cyr24);
+        scene->set_text_color(main_ver_status, UI_COLOR_BLUE);
+        scene->set_text_align(main_ver_status, uni_scene::TextAlign::Center);
+
         main_connect = scene->create(root, uni_scene::Kind::Button);
         scene->set_rect(main_connect, {18, 280, 374, 64});
         const uni_scene::Style cstyle = {UI_COLOR_GREEN, UI_COLOR_BG,
@@ -401,8 +453,8 @@ void set_mode(Mode next)
 
         main_disconnect = scene->create(root, uni_scene::Kind::Button);
         scene->set_rect(main_disconnect, {18, 280, 374, 64});
-        const uni_scene::Style dstyle = {ui_color_be(183, 28, 28),
-                                         UI_COLOR_BG, UI_COLOR_BG, 12, 0};
+        const uni_scene::Style dstyle = {UI_COLOR_BLUE, UI_COLOR_BG,
+                                         UI_COLOR_BG, 12, 0};
         scene->set_style(main_disconnect, dstyle);
         scene->set_text(main_disconnect, "DISCONNECT");
         scene->set_font(main_disconnect, &uni_font_cyr36);
@@ -412,10 +464,14 @@ void set_mode(Mode next)
             if (code == uni_scene::EventCode::Pressed) {
                 const esp_err_t err = uni_wifi_disconnect();
                 if (err == ESP_ERR_INVALID_STATE) {
-                    if (uni_agent_log_diag_active() ||
-                        uni_wifi_keepalive_count() > 0) {
+                    if (uni_wifi_get_version_state() ==
+                        UNI_WIFI_VERSION_CHECKING) {
+                        show_main_notice("ИДЁТ ПРОВЕРКА ВЕРСИИ",
+                                         "DISCONNECT ПОЗЖЕ");
+                    } else if (uni_agent_log_diag_active() ||
+                               uni_wifi_keepalive_count() > 0) {
                         show_main_notice("ДИАГНОСТИКА ВКЛЮЧЕНА",
-                                         "DISCONNECT ЗАБЛОКИРОВАН");
+                                         "DISCONNECT UNAVAILABLE");
                     } else {
                         show_main_notice("ОТКЛЮЧЕНИЕ НЕДОСТУПНО", "");
                     }
@@ -440,8 +496,21 @@ void set_mode(Mode next)
                                                   uni_scene::EventCode code,
                                                   int, int, int) {
             if (code == uni_scene::EventCode::Pressed) {
+                if (uni_wifi_get_version_state() ==
+                    UNI_WIFI_VERSION_CHECKING) {
+                    show_main_notice("ИДЁТ ПРОВЕРКА ВЕРСИИ", "");
+                    uni_app_request_redraw();
+                    return true;
+                }
                 capture_ota_underlay_from_current();
-                uni_wifi_start_ota(UNI_WIFI_OTA_TRACK_FACTORY);
+                const esp_err_t err =
+                    uni_wifi_start_ota(UNI_WIFI_OTA_TRACK_FACTORY);
+                if (err != ESP_OK) {
+                    free_ota_underlay();
+                    show_main_notice("OTA НЕДОСТУПНО", "");
+                    uni_app_request_redraw();
+                    return true;
+                }
                 pending_target = Mode::OTA;
                 pending_mode = true;
                 return true;
@@ -453,10 +522,7 @@ void set_mode(Mode next)
         const bool connected = initial_state == UNI_WIFI_CONNECTED ||
                                initial_state == UNI_WIFI_OTA_NO_UPDATE;
         shown_main_connected = connected ? 1 : 0;
-        scene->set_visible(main_connect, !connected);
-        scene->set_visible(main_scan, !connected);
-        scene->set_visible(main_disconnect, connected);
-        scene->set_visible(main_ota_factory, connected);
+        apply_main_connected_visibility(connected);
 
         for (int i = 0; i < NETWORK_SLOTS; i++) {
             shown_main_net[i][0] = '\0';
@@ -465,6 +531,10 @@ void set_mode(Mode next)
         shown_main_selected = -1;
         shown_main_state[0] = '\0';
         shown_main_ip[0] = '\0';
+        shown_main_ver_current[0] = '\0';
+        shown_main_ver_server[0] = '\0';
+        shown_main_ver_status[0] = '\0';
+        shown_main_ver_color_valid = false;
         clear_main_notice();
         shown_main_colors_valid = false;
     } else if (mode == Mode::SCAN) {
@@ -709,10 +779,7 @@ void update_main(void)
     const int connected_value = connected ? 1 : 0;
     if (shown_main_connected != connected_value) {
         shown_main_connected = connected_value;
-        scene->set_visible(main_connect, !connected);
-        scene->set_visible(main_scan, !connected);
-        scene->set_visible(main_disconnect, connected);
-        scene->set_visible(main_ota_factory, connected);
+        apply_main_connected_visibility(connected);
     }
 
     const int selected = uni_wifi_get_selected_slot();
@@ -795,6 +862,73 @@ void update_main(void)
         shown_main_ip_color = ip_color;
         scene->set_text_color(main_state, state_color);
         scene->set_text_color(main_ip, ip_color);
+    }
+
+    if (connected) {
+        const uni_wifi_version_state_t vstate = uni_wifi_get_version_state();
+        char current_version[32] = {};
+        char server_version[32] = {};
+        uni_wifi_get_version_info(current_version, sizeof(current_version),
+                                  server_version, sizeof(server_version));
+        char cur_text[64];
+        char srv_text[64];
+        char status_text[96];
+        snprintf(cur_text, sizeof(cur_text), "Текущая версия: %s",
+                 current_version[0] ? current_version : "—");
+        if (vstate == UNI_WIFI_VERSION_CHECKING) {
+            snprintf(srv_text, sizeof(srv_text), "Версия сервера: ...");
+        } else {
+            snprintf(srv_text, sizeof(srv_text), "Версия сервера: %s",
+                     server_version[0] ? server_version : "—");
+        }
+        uint16_t status_color = UI_COLOR_BLUE;
+        switch (vstate) {
+        case UNI_WIFI_VERSION_CHECKING:
+            snprintf(status_text, sizeof(status_text), "Проверка версии...");
+            status_color = UI_COLOR_BLUE;
+            break;
+        case UNI_WIFI_VERSION_ACTUAL:
+            snprintf(status_text, sizeof(status_text), "Актуальная версия");
+            status_color = UI_COLOR_GREEN;
+            break;
+        case UNI_WIFI_VERSION_UPDATE:
+            snprintf(status_text, sizeof(status_text), "Доступно обновление");
+            status_color = UI_COLOR_ORANGE;
+            break;
+        case UNI_WIFI_VERSION_OTHER_TRACK:
+            if (server_version[0]) {
+                snprintf(status_text, sizeof(status_text),
+                         "Доступна заводская %s", server_version);
+            } else {
+                snprintf(status_text, sizeof(status_text),
+                         "Доступна другая версия");
+            }
+            status_color = UI_COLOR_ORANGE;
+            break;
+        case UNI_WIFI_VERSION_ERROR:
+            snprintf(status_text, sizeof(status_text),
+                     "Ошибка проверки версии");
+            status_color = UI_COLOR_PINK;
+            break;
+        case UNI_WIFI_VERSION_IDLE:
+        default:
+            snprintf(status_text, sizeof(status_text),
+                     "Версия не проверялась");
+            status_color = UI_COLOR_DIM;
+            break;
+        }
+        set_text_if_changed(main_ver_current, shown_main_ver_current,
+                            sizeof(shown_main_ver_current), cur_text);
+        set_text_if_changed(main_ver_server, shown_main_ver_server,
+                            sizeof(shown_main_ver_server), srv_text);
+        set_text_if_changed(main_ver_status, shown_main_ver_status,
+                            sizeof(shown_main_ver_status), status_text);
+        if (!shown_main_ver_color_valid ||
+            shown_main_ver_color != status_color) {
+            shown_main_ver_color_valid = true;
+            shown_main_ver_color = status_color;
+            scene->set_text_color(main_ver_status, status_color);
+        }
     }
 }
 
