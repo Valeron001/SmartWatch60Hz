@@ -330,6 +330,10 @@ void load_prev_tail()
 
 void flush_nvs_if_due(bool force)
 {
+    if (uni_wifi_is_busy() ||
+        uni_wifi_get_state() == UNI_WIFI_OTA_RUNNING) {
+        return;
+    }
     if (!s_dirty) {
         return;
     }
