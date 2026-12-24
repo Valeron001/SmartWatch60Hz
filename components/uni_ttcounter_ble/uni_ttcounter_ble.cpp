@@ -197,6 +197,13 @@ bool stack_on = false;
 bool shutting_down = false;
 int gap_handler_id = -1;
 
+constexpr uint32_t ADV_RETRY_DELAY_MS = 150;
+constexpr uint32_t ADV_RETRY_MAX_MS = 1000;
+volatile bool adv_start_pending = false;
+volatile bool adv_start_inflight = false;
+volatile uint32_t adv_retry_at_ms = 0;
+uint32_t adv_retry_delay_ms = ADV_RETRY_DELAY_MS;
+
 SemaphoreHandle_t api_lock = nullptr;
 SemaphoreHandle_t done_sem = nullptr;
 TaskHandle_t task_handle = nullptr;
@@ -232,6 +239,58 @@ uint16_t char_index_for(uint8_t ch)
     case 26: return IDX_CHAR_VAL_I;
     default: return 0;
     }
+}
+
+uint32_t ttc_ble_now_ms()
+{
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+void adv_retry_backoff()
+{
+    if (adv_retry_delay_ms < ADV_RETRY_MAX_MS) {
+        adv_retry_delay_ms *= 2;
+        if (adv_retry_delay_ms > ADV_RETRY_MAX_MS) {
+            adv_retry_delay_ms = ADV_RETRY_MAX_MS;
+        }
+    }
+}
+
+void adv_schedule_retry(uint32_t delay_ms)
+{
+    if (shutting_down) {
+        return;
+    }
+    adv_start_pending = true;
+    adv_retry_at_ms = ttc_ble_now_ms() + delay_ms;
+}
+
+void adv_start_now()
+{
+    if (shutting_down) {
+        return;
+    }
+    adv_start_pending = false;
+    adv_start_inflight = true;
+    const esp_err_t err = esp_ble_gap_start_advertising(&adv_params);
+    if (err != ESP_OK) {
+        adv_start_inflight = false;
+        adv_retry_backoff();
+        ESP_LOGW(TAG, "advertising request failed: %s, retry in %lu ms",
+                 esp_err_to_name(err), (unsigned long)adv_retry_delay_ms);
+        adv_schedule_retry(adv_retry_delay_ms);
+    }
+}
+
+void adv_retry_poll()
+{
+    if (!adv_start_pending || adv_start_inflight || shutting_down) {
+        return;
+    }
+    if ((int32_t)(ttc_ble_now_ms() - adv_retry_at_ms) < 0) {
+        return;
+    }
+    adv_start_now();
 }
 
 void gatts_profile_event_handler(esp_gatts_cb_event_t event,
@@ -674,6 +733,8 @@ void gatts_profile_event_handler(esp_gatts_cb_event_t event,
         conn_id = param->connect.conn_id;
         memcpy(remote_bda, param->connect.remote_bda, sizeof(remote_bda));
         connected = true;
+        adv_start_pending = false;
+        adv_retry_delay_ms = ADV_RETRY_DELAY_MS;
         ESP_LOGI(TAG, "connected, conn_id=%u", conn_id);
         if (conn_cb) {
             conn_cb(true);
@@ -689,7 +750,8 @@ void gatts_profile_event_handler(esp_gatts_cb_event_t event,
             conn_cb(false);
         }
         if (!shutting_down) {
-            esp_ble_gap_start_advertising(&adv_params);
+            adv_retry_delay_ms = ADV_RETRY_DELAY_MS;
+            adv_schedule_retry(ADV_RETRY_DELAY_MS);
         }
         break;
     case ESP_GATTS_WRITE_EVT:
@@ -714,19 +776,26 @@ void gap_event_handler(esp_gap_ble_cb_event_t event,
     case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
         adv_config_done &= ~ADV_CONFIG_FLAG;
         if (adv_config_done == 0) {
-            esp_ble_gap_start_advertising(&adv_params);
+            adv_start_now();
         }
         break;
     case ESP_GAP_BLE_SCAN_RSP_DATA_SET_COMPLETE_EVT:
         adv_config_done &= ~SCAN_RSP_CONFIG_FLAG;
         if (adv_config_done == 0) {
-            esp_ble_gap_start_advertising(&adv_params);
+            adv_start_now();
         }
         break;
     case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
+        adv_start_inflight = false;
         if (param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
-            ESP_LOGE(TAG, "advertising start failed");
+            ESP_LOGE(TAG, "advertising start failed (status=%u)",
+                     (unsigned)param->adv_start_cmpl.status);
+            if (!connected && !shutting_down) {
+                adv_retry_backoff();
+                adv_schedule_retry(adv_retry_delay_ms);
+            }
         } else {
+            adv_retry_delay_ms = ADV_RETRY_DELAY_MS;
             esp_ble_gatt_set_local_mtu(256);
             ESP_LOGI(TAG, "advertising started");
         }
@@ -774,6 +843,9 @@ bool stack_init()
     shutting_down = false;
     state_notify_enabled = false;
     fob_notify_enabled = false;
+    adv_start_pending = false;
+    adv_start_inflight = false;
+    adv_retry_delay_ms = ADV_RETRY_DELAY_MS;
     gap_handler_id = uni_ble_core_add_gap_handler(gap_event_handler);
     uni_ble_core_set_gatts_handler(gatts_event_handler);
 
@@ -802,6 +874,8 @@ void stack_deinit()
     state_notify_enabled = false;
     fob_notify_enabled = false;
     shutting_down = true;
+    adv_start_pending = false;
+    adv_start_inflight = false;
     if (connected) {
         esp_ble_gap_disconnect(remote_bda);
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -876,7 +950,8 @@ void ble_task(void *arg)
             if (ok) {
                 stack_on = true;
                 while (!stop_requested) {
-                    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+                    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+                    adv_retry_poll();
                 }
                 stack_deinit();
             }

@@ -148,12 +148,9 @@ constexpr uint32_t FOB_WON_WINDOW_US = 400u * 1000u;
 constexpr uint32_t FOB_HINT_US = 2000000u;
 constexpr uint32_t FOB_ERROR_MSG_US = 2000000u;
 /* Низкий заряд пульта: предупреждение в нижней части экрана. */
-constexpr uint8_t FOB_LOW_THRESHOLD = 20;  // ниже 20% — предупреждение
+constexpr uint8_t FOB_LOW_THRESHOLD = 15;  // ниже 15% — предупреждение
 constexpr uint32_t FOB_LOW_SHOW_US = 8u * 1000u * 1000u;
 constexpr uint32_t FOB_LOW_REPEAT_US = 5u * 60u * 1000u * 1000u;
-/* ВРЕМЕННО ДЛЯ ТЕСТА: предупреждение показывается постоянно, пока пульт
- * подключён. После проверки вернуть false. */
-constexpr bool FOB_LOW_TEST_ALWAYS = true;
 constexpr int FOB_LOW_BANNER_X = 16;
 constexpr int FOB_LOW_BANNER_W = 378;
 constexpr int FOB_LOW_BANNER_H = 64;
@@ -1861,10 +1858,8 @@ void fob_low_apply_slot(int slot, bool low, uint8_t pct, uint8_t color,
     if (now_us == 0) {
         now_us = 1;
     }
-    if (changed || FOB_LOW_TEST_ALWAYS) {
-        if (!s.active || changed) {
-            redraw = true;
-        }
+    if (changed) {
+        redraw = true;
         s.active = true;
         s.warned_percent = pct;
         s.shown_us = now_us;
@@ -1894,30 +1889,24 @@ void ttc_hid_update_low_battery(uint32_t now_us)
     bool red0 = false;
     if (state.hid_mode == 1) {
         const uint8_t b = hid_cache_battery_any();
-        if (b != 0xFF && (b < FOB_LOW_THRESHOLD || FOB_LOW_TEST_ALWAYS)) {
+        if (b != 0xFF && b < FOB_LOW_THRESHOLD) {
             low0 = true;
             p0 = b;
-            red0 = true;
-        } else if (FOB_LOW_TEST_ALWAYS && hid_cache.link_count > 0) {
-            low0 = true;
-            p0 = 15;
             red0 = true;
         }
     } else if (state.hid_mode == 2 && state.hid_map_valid) {
         const uint8_t b1 = hid_cache_battery(state.hid_map_fob1);
-        if (hid_cache_has(state.hid_map_fob1) &&
-            (b1 == 0xFF ? FOB_LOW_TEST_ALWAYS
-                        : (b1 < FOB_LOW_THRESHOLD || FOB_LOW_TEST_ALWAYS))) {
+        if (hid_cache_has(state.hid_map_fob1) && b1 != 0xFF &&
+            b1 < FOB_LOW_THRESHOLD) {
             low0 = true;
-            p0 = b1 == 0xFF ? 15 : b1;
+            p0 = b1;
             c0 = state.hid_color1;
         }
         const uint8_t b2 = hid_cache_battery(state.hid_map_fob2);
-        if (hid_cache_has(state.hid_map_fob2) &&
-            (b2 == 0xFF ? FOB_LOW_TEST_ALWAYS
-                        : (b2 < FOB_LOW_THRESHOLD || FOB_LOW_TEST_ALWAYS))) {
+        if (hid_cache_has(state.hid_map_fob2) && b2 != 0xFF &&
+            b2 < FOB_LOW_THRESHOLD) {
             low1 = true;
-            p1 = b2 == 0xFF ? 15 : b2;
+            p1 = b2;
             c1 = state.hid_color2;
         }
     }
@@ -3318,10 +3307,8 @@ bool fob_low_dismiss_touch(int x, int y)
     }
     for (int j = 0; j < count; j++) {
         if (inside(x, y, fob_low_banner_rect(j, count))) {
-            if (!FOB_LOW_TEST_ALWAYS) {
-                fob_low[active_slots[j]].active = false;
-                game_full_redraw();
-            }
+            fob_low[active_slots[j]].active = false;
+            game_full_redraw();
             return true;
         }
     }
