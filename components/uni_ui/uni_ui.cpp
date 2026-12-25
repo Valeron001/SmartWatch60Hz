@@ -3108,6 +3108,10 @@ static void ui_state_init(void)
 
 static void ui_state_save(void)
 {
+    if (uni_wifi_is_busy() ||
+        uni_wifi_get_state() == UNI_WIFI_OTA_RUNNING) {
+        return;
+    }
     nvs_handle_t h;
     if (nvs_open("uni_ui", NVS_READWRITE, &h) != ESP_OK) {
         return;

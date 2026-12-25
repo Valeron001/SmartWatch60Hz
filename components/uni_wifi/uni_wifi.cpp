@@ -1058,6 +1058,25 @@ OtaOutcome perform_ota(const char *url, uni_wifi_ota_track_t target_track)
     err = esp_https_ota_finish(handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OTA finish failed: %s", esp_err_to_name(err));
+        if (err == ESP_ERR_OTA_VALIDATE_FAILED) {
+            /* Flash reads can fail transiently if another task was still
+             * writing NVS/otadata while esp_ota_set_boot_partition() mapped
+             * and verified the image. Retry validation after a short pause. */
+            const esp_partition_t *part =
+                esp_ota_get_next_update_partition(nullptr);
+            for (int attempt = 0; part && attempt < 3; attempt++) {
+                vTaskDelay(pdMS_TO_TICKS(300));
+                const esp_err_t boot_err =
+                    esp_ota_set_boot_partition(part);
+                if (boot_err == ESP_OK) {
+                    ESP_LOGW(TAG, "OTA validation retry %d succeeded",
+                             attempt + 1);
+                    return OtaOutcome::Success;
+                }
+                ESP_LOGE(TAG, "OTA validation retry %d failed: %s",
+                         attempt + 1, esp_err_to_name(boot_err));
+            }
+        }
         return OtaOutcome::Failed;
     }
     return OtaOutcome::Success;

@@ -10,6 +10,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "uni_wifi.h"
 
 namespace {
 
@@ -97,6 +98,10 @@ void health_clear_task(void *arg)
 {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(HEALTHY_DELAY_MS));
+    while (uni_wifi_is_busy() ||
+           uni_wifi_get_state() == UNI_WIFI_OTA_RUNNING) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
     if (read_bad_boots() != 0) {
         write_bad_boots(0);
         ESP_LOGI(TAG, "health counter cleared after stable boot");

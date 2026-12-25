@@ -78,6 +78,20 @@ constexpr const char *NVS_KEY = "tail";
 constexpr const char *NVS_KEY_BOOT = "boot_diag";
 constexpr const char *NVS_KEY_BOOT_TRIES = "boot_tries";
 
+/* True while OTA owns flash (including the short start_task window before
+ * ota_task sets UNI_WIFI_OTA_RUNNING). */
+bool wifi_ota_flash_busy()
+{
+    const uni_wifi_state_t st = uni_wifi_get_state();
+    if (st == UNI_WIFI_OTA_RUNNING) {
+        return true;
+    }
+    if (!uni_wifi_is_busy()) {
+        return false;
+    }
+    return st != UNI_WIFI_CONNECTING && st != UNI_WIFI_SCANNING;
+}
+
 struct LogLine {
     uint32_t seq;
     uint32_t t_ms;
@@ -242,6 +256,10 @@ void ensure_nvs()
 
 esp_err_t write_boot_state(bool armed, uint8_t tries)
 {
+    /* Never touch NVS while the OTA task is writing/verifying flash. */
+    if (wifi_ota_flash_busy()) {
+        return ESP_ERR_INVALID_STATE;
+    }
     nvs_handle_t h;
     esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
     if (err != ESP_OK) {
@@ -362,6 +380,13 @@ void flush_nvs_if_due(bool force)
             copy_str(dst.msg, sizeof(dst.msg), src.msg);
         }
         xSemaphoreGive(s_mutex);
+        if (uni_wifi_is_busy() ||
+            uni_wifi_get_state() == UNI_WIFI_OTA_RUNNING) {
+            xSemaphoreGive(s_mutex);
+            heap_caps_free(tail);
+            suspend_end();
+            return;
+        }
         nvs_handle_t h;
         if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
             if (nvs_set_blob(h, NVS_KEY, tail, sizeof(PersistTail)) == ESP_OK) {
@@ -646,14 +671,19 @@ void finish_boot_capture(bool success)
     s_boot_capture = false;
     s_boot_uploaded = false;
     if (success) {
-        const esp_err_t err = write_boot_state(false, 0);
-        s_boot_tries = 0;
-        if (err == ESP_OK) {
-            ESP_LOGI(TAG, "boot capture ok try=%u uploaded=%d",
-                     (unsigned)try_no, uploaded ? 1 : 0);
+        if (wifi_ota_flash_busy()) {
+            ESP_LOGI(TAG, "boot capture ok try=%u, disarm deferred during OTA",
+                     (unsigned)try_no);
         } else {
-            ESP_LOGW(TAG, "boot capture ok, disarm failed: %s",
-                     esp_err_to_name(err));
+            const esp_err_t err = write_boot_state(false, 0);
+            s_boot_tries = 0;
+            if (err == ESP_OK) {
+                ESP_LOGI(TAG, "boot capture ok try=%u uploaded=%d",
+                         (unsigned)try_no, uploaded ? 1 : 0);
+            } else {
+                ESP_LOGW(TAG, "boot capture ok, disarm failed: %s",
+                         esp_err_to_name(err));
+            }
         }
     } else {
         ESP_LOGW(TAG, "boot capture incomplete try=%u/%u uploaded=%d",

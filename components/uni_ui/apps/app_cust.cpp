@@ -143,13 +143,18 @@ void build_main(const uni_scene::Node &root)
             return true;
         }
 
-        const uni_wifi_state_t state = uni_wifi_get_state();
-        if (state == UNI_WIFI_OTA_RUNNING) {
+        const uni_wifi_state_t initial_state = uni_wifi_get_state();
+        if (initial_state == UNI_WIFI_OTA_RUNNING) {
             pending_ota = false;
             request_screen(Screen::Ota);
             uni_app_request_redraw();
             return true;
         }
+        /* Stop log sessions/HTTP and arm boot capture before OTA starts;
+         * no NVS writes are allowed once the OTA task is running. */
+        (void)uni_agent_log_suspend(1500);
+        (void)uni_agent_log_arm_boot_capture();
+        const uni_wifi_state_t state = uni_wifi_get_state();
         if (!start_custom_ota()) {
             if (state != UNI_WIFI_CONNECTING) {
                 const esp_err_t err = uni_wifi_connect();
@@ -163,7 +168,6 @@ void build_main(const uni_scene::Node &root)
             }
             pending_ota = true;
         }
-        (void)uni_agent_log_arm_boot_capture();
         request_screen(Screen::Ota);
         uni_app_request_redraw();
         return true;
