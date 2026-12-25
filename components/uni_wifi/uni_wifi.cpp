@@ -18,6 +18,7 @@
 #include "esp_sntp.h"
 #include "esp_wifi.h"
 #include "esp_app_desc.h"
+#include "esp_app_format.h"
 #include "esp_crt_bundle.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -716,9 +717,24 @@ esp_err_t wifi_scan_impl(void)
     return ESP_OK;
 }
 
+struct ConnectRequest {
+    int slot;
+    bool check_version;
+};
+
 void connect_task(void *arg)
 {
-    const int slot = (int)(intptr_t)arg;
+    ConnectRequest *req = static_cast<ConnectRequest *>(arg);
+    if (!req) {
+        lock();
+        s_busy = false;
+        unlock();
+        vTaskDelete(nullptr);
+        return;
+    }
+    const int slot = req->slot;
+    const bool check_version = req->check_version;
+    free(req);
     char ssid[33] = {};
     char password[65] = {};
     if (!load_credentials_slot(slot, ssid, sizeof(ssid), password,
@@ -734,11 +750,16 @@ void connect_task(void *arg)
     set_state(UNI_WIFI_CONNECTING);
     const esp_err_t err = wifi_connect_impl(ssid, password);
     if (err == ESP_OK) {
-        /* Сначала показываем «подключено», затем в этой же задаче (s_busy
-         * остаётся true) проверяем версию на сервере. */
-        begin_version_check();
-        set_state(UNI_WIFI_CONNECTED);
-        run_version_check();
+        if (check_version) {
+            /* Сначала показываем «подключено», затем в этой же задаче
+             * (s_busy остаётся true) проверяем версию на сервере. */
+            begin_version_check();
+            set_state(UNI_WIFI_CONNECTED);
+            run_version_check();
+        } else {
+            /* Фоновое подключение (отправка логов) не проверяет OTA-версию. */
+            set_state(UNI_WIFI_CONNECTED);
+        }
     } else {
         reset_version_info();
         set_state(UNI_WIFI_ERROR);
@@ -918,6 +939,73 @@ void update_version_info_from_remote(const char *current, const char *remote)
     unlock();
 }
 
+bool fetch_remote_app_desc(const char *url, esp_app_desc_t *out)
+{
+    if (!url || !out) {
+        return false;
+    }
+    esp_http_client_config_t http = {};
+    http.url = url;
+    http.timeout_ms = 15000;
+    http.crt_bundle_attach = esp_crt_bundle_attach;
+
+    esp_http_client_handle_t client = esp_http_client_init(&http);
+    if (!client) {
+        return false;
+    }
+    /* Only the image header + app descriptor are needed; this is NOT OTA. */
+    esp_http_client_set_header(client, "Range", "bytes=0-511");
+    esp_err_t err = esp_http_client_open(client, 0);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "version check connect failed: %s", esp_err_to_name(err));
+        esp_http_client_cleanup(client);
+        return false;
+    }
+    const int64_t content_length = esp_http_client_fetch_headers(client);
+    const int status = esp_http_client_get_status_code(client);
+    if (content_length < 0 || (status != 200 && status != 206)) {
+        ESP_LOGW(TAG, "version check HTTP failed: status=%d len=%lld", status,
+                 (long long)content_length);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return false;
+    }
+    constexpr size_t IMAGE_PREFIX_LEN =
+        sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) +
+        sizeof(esp_app_desc_t);
+    uint8_t buf[IMAGE_PREFIX_LEN] = {};
+    size_t got = 0;
+    while (got < IMAGE_PREFIX_LEN) {
+        const int n = esp_http_client_read_response(
+            client, (char *)buf + got, (int)(IMAGE_PREFIX_LEN - got));
+        if (n <= 0) {
+            break;
+        }
+        got += (size_t)n;
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    if (got < IMAGE_PREFIX_LEN) {
+        ESP_LOGW(TAG, "version check short header: %u/%u", (unsigned)got,
+                 (unsigned)IMAGE_PREFIX_LEN);
+        return false;
+    }
+    esp_image_header_t image = {};
+    esp_image_segment_header_t segment = {};
+    esp_app_desc_t desc = {};
+    memcpy(&image, buf, sizeof(image));
+    memcpy(&segment, buf + sizeof(image), sizeof(segment));
+    memcpy(&desc, buf + sizeof(image) + sizeof(segment), sizeof(desc));
+    (void)segment;
+    if (image.magic != ESP_IMAGE_HEADER_MAGIC ||
+        desc.magic_word != ESP_APP_DESC_MAGIC_WORD) {
+        ESP_LOGW(TAG, "version check invalid image descriptor");
+        return false;
+    }
+    *out = desc;
+    return true;
+}
+
 /* Читает только заголовок заводской прошивки (без скачивания тела) и
  * сравнивает версию сервера с текущей. Вызывается из задач подключения,
  * пока s_busy == true. */
@@ -927,28 +1015,10 @@ void run_version_check(void)
     const esp_app_desc_t *app = esp_app_get_description();
     const char *current = app ? app->version : "";
 
-    esp_http_client_config_t http = {};
-    http.url = DEFAULT_OTA_URL;
-    http.timeout_ms = 15000;
-    http.crt_bundle_attach = esp_crt_bundle_attach;
-    esp_https_ota_config_t cfg = {};
-    cfg.http_config = &http;
-    esp_https_ota_handle_t handle = nullptr;
-    esp_err_t err = esp_https_ota_begin(&cfg, &handle);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "version check begin failed: %s",
-                 esp_err_to_name(err));
-        lock();
-        s_version_state = UNI_WIFI_VERSION_ERROR;
-        unlock();
-        return;
-    }
     esp_app_desc_t remote = {};
-    err = esp_https_ota_get_img_desc(handle, &remote);
-    esp_https_ota_abort(handle);
-    if (err != ESP_OK || remote.version[0] == '\0') {
-        ESP_LOGW(TAG, "version check image desc failed: %s",
-                 esp_err_to_name(err));
+    if (!fetch_remote_app_desc(DEFAULT_OTA_URL, &remote) ||
+        remote.version[0] == '\0') {
+        ESP_LOGW(TAG, "version check image desc failed");
         lock();
         s_version_state = UNI_WIFI_VERSION_ERROR;
         unlock();
@@ -1286,7 +1356,7 @@ const char *uni_wifi_state_text(uni_wifi_state_t state)
     }
 }
 
-esp_err_t uni_wifi_connect(void)
+esp_err_t start_connect_slot(bool check_version)
 {
     if (s_ble_lock) {
         return ESP_ERR_INVALID_STATE;
@@ -1300,11 +1370,31 @@ esp_err_t uni_wifi_connect(void)
     if (uni_wifi_get_state() == UNI_WIFI_CONNECTED) {
         return ESP_OK;
     }
+    ConnectRequest *req =
+        (ConnectRequest *)calloc(1, sizeof(ConnectRequest));
+    if (!req) {
+        return ESP_ERR_NO_MEM;
+    }
     lock();
-    const int slot = s_selected_slot;
+    req->slot = s_selected_slot;
     unlock();
-    return start_task_arg(connect_task, "UNI_WIFI_CONN",
-                          (void *)(intptr_t)slot);
+    req->check_version = check_version;
+    const esp_err_t err =
+        start_task_arg(connect_task, "UNI_WIFI_CONN", req);
+    if (err != ESP_OK) {
+        free(req);
+    }
+    return err;
+}
+
+esp_err_t uni_wifi_connect(void)
+{
+    return start_connect_slot(true);
+}
+
+esp_err_t uni_wifi_connect_background(void)
+{
+    return start_connect_slot(false);
 }
 
 esp_err_t uni_wifi_disconnect(void)

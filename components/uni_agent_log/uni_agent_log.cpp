@@ -778,7 +778,7 @@ void agent_log_task(void *arg)
                 continue;
             }
             set_status("CONNECTING");
-            uni_wifi_connect();
+            uni_wifi_connect_background();
             for (int i = 0; i < 200 && s_diag_active && !s_diag_stop; i++) {
                 vTaskDelay(pdMS_TO_TICKS(100));
                 flush_nvs_if_due(false);

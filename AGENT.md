@@ -853,12 +853,16 @@ Wi-Fi OTA:
   заглушка (`позже`). Режим «1 БРЕЛОК» ищет в скане устройство `S01`,
   подключается, при обрыве переподключается (throttle 4 с).
 - **Общий BLE-стек:** HID-хост (central) и TTC GATT-сервер (peripheral)
-  работают одновременно на `components/uni_ble_core/`; `CONFIG_BT_CTRL_BLE_MAX_ACT=4`,
-  `CONFIG_BT_ACL_CONNECTIONS=2`, `CONFIG_BT_GATTC_ENABLE=y`,
+  работают одновременно на `components/uni_ble_core/`; `CONFIG_BT_CTRL_BLE_MAX_ACT=5`,
+  `CONFIG_BT_ACL_CONNECTIONS=3`, `CONFIG_BT_GATTC_ENABLE=y`,
   `CONFIG_BT_BLE_42_SCAN_EN=y`, `CONFIG_BT_CTRL_BLE_SCAN=y`,
   `CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST=y` (в `sdkconfig.defaults` и в
   рабочем `sdkconfig`). В режиме «Телефон» `ttc_ble` создаётся заранее
-  (`uni_ttc_ble_prepare`) до старта BT-стека.
+  (`uni_ttc_ble_prepare`) до старта BT-стека. При недостатке ACL-слотов
+  (старый `sdkconfig` 4/2) реклама TTC падает с `Memory Full`, а GATTS
+  получает события центральных линков S01; `CMakeLists.txt` блокирует сборку
+  с `sdkconfig` меньше 3/5 — удалить устаревший `sdkconfig` и пересобрать из
+  `sdkconfig.defaults`.
 - **Не блокировать UI:** TTC использует `uni_hid_host_try_acquire()` и
   `uni_hid_host_release_async()`, повтор в `ttc_hid_poll()` (layout ≤250 мс),
   при `UNI_HID_STATE_ERROR` — асинхронный стоп и повтор через 3 с.

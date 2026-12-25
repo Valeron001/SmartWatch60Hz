@@ -68,6 +68,7 @@ uni_wifi_state_t uni_wifi_get_state(void);
 const char *uni_wifi_state_text(uni_wifi_state_t state);
 
 esp_err_t uni_wifi_connect(void);
+esp_err_t uni_wifi_connect_background(void);
 esp_err_t uni_wifi_disconnect(void);
 esp_err_t uni_wifi_connect_ap(const char *ssid, const char *password);
 esp_err_t uni_wifi_scan_start(void);

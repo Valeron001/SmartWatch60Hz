@@ -730,6 +730,15 @@ void gatts_profile_event_handler(esp_gatts_cb_event_t event,
                  gatt_db_handle_table[IDX_CHAR_CFG_I_2]);
         break;
     case ESP_GATTS_CONNECT_EVT:
+        /* Bluedroid also reports outgoing GATTC (central) links to GATTS
+         * profiles with link_role=master. Those are S01 fobs, not a phone
+         * connected to the TTC GATT server; ignoring them is required both
+         * for correct conn_id and for advertising. */
+        if (param->connect.link_role != 0x01) {
+            ESP_LOGI(TAG, "ignore master link in GATTS connect, conn_id=%u",
+                     (unsigned)param->connect.conn_id);
+            break;
+        }
         conn_id = param->connect.conn_id;
         memcpy(remote_bda, param->connect.remote_bda, sizeof(remote_bda));
         connected = true;
@@ -741,6 +750,12 @@ void gatts_profile_event_handler(esp_gatts_cb_event_t event,
         }
         break;
     case ESP_GATTS_DISCONNECT_EVT:
+        if (!connected ||
+            memcmp(param->disconnect.remote_bda, remote_bda,
+                   sizeof(remote_bda)) != 0) {
+            ESP_LOGI(TAG, "ignore non-TTC GATTS disconnect");
+            break;
+        }
         connected = false;
         conn_id = 0;
         state_notify_enabled = false;
@@ -804,8 +819,13 @@ void gap_event_handler(esp_gap_ble_cb_event_t event,
         ESP_LOGI(TAG, "advertising stopped");
         break;
     case ESP_GAP_BLE_AUTH_CMPL_EVT:
-        ESP_LOGI(TAG, "pair status = %s",
-                 param->ble_security.auth_cmpl.success ? "success" : "fail");
+        if (connected &&
+            memcmp(param->ble_security.auth_cmpl.bd_addr, remote_bda,
+                   sizeof(remote_bda)) == 0) {
+            ESP_LOGI(TAG, "pair status = %s",
+                     param->ble_security.auth_cmpl.success ? "success"
+                                                           : "fail");
+        }
         break;
     default:
         break;
