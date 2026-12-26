@@ -13,6 +13,7 @@
 #include "esp_gatts_api.h"
 #include "esp_gatt_common_api.h"
 #include "esp_log.h"
+#include "uni_diag_journal.h"
 #include "uni_ble_core.h"
 #include "uni_radio.h"
 #include "nvs_flash.h"
@@ -745,6 +746,8 @@ void gatts_profile_event_handler(esp_gatts_cb_event_t event,
         adv_start_pending = false;
         adv_retry_delay_ms = ADV_RETRY_DELAY_MS;
         ESP_LOGI(TAG, "connected, conn_id=%u", conn_id);
+        uni_diag_journal_logf('I', "BOOTLOG", "ble ttc connect conn_id=%u",
+                              (unsigned)conn_id);
         if (conn_cb) {
             conn_cb(true);
         }
@@ -761,6 +764,8 @@ void gatts_profile_event_handler(esp_gatts_cb_event_t event,
         state_notify_enabled = false;
         fob_notify_enabled = false;
         ESP_LOGI(TAG, "disconnected, restart advertising");
+        uni_diag_journal_log('I', "BOOTLOG",
+                             "ble ttc disconnect restart adv");
         if (conn_cb) {
             conn_cb(false);
         }
@@ -805,6 +810,9 @@ void gap_event_handler(esp_gap_ble_cb_event_t event,
         if (param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
             ESP_LOGE(TAG, "advertising start failed (status=%u)",
                      (unsigned)param->adv_start_cmpl.status);
+            uni_diag_journal_logf('W', "BOOTLOG",
+                                  "ble adv start fail status=%u",
+                                  (unsigned)param->adv_start_cmpl.status);
             if (!connected && !shutting_down) {
                 adv_retry_backoff();
                 adv_schedule_retry(adv_retry_delay_ms);
@@ -813,6 +821,7 @@ void gap_event_handler(esp_gap_ble_cb_event_t event,
             adv_retry_delay_ms = ADV_RETRY_DELAY_MS;
             esp_ble_gatt_set_local_mtu(256);
             ESP_LOGI(TAG, "advertising started");
+            uni_diag_journal_log('I', "BOOTLOG", "ble adv started");
         }
         break;
     case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
@@ -885,6 +894,7 @@ bool stack_init()
     }
 
     ESP_LOGI(TAG, "gatts app registering on shared BLE stack");
+    uni_diag_journal_log('I', "BOOTLOG", "ble ttc server registering");
     return true;
 }
 

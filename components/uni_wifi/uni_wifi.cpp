@@ -26,6 +26,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "uni_diag_journal.h"
 
 namespace {
 
@@ -98,11 +99,75 @@ void unlock(void)
     }
 }
 
+const char *state_code_name(uni_wifi_state_t state)
+{
+    switch (state) {
+    case UNI_WIFI_IDLE: return "IDLE";
+    case UNI_WIFI_SCANNING: return "SCANNING";
+    case UNI_WIFI_SCAN_DONE: return "SCAN_DONE";
+    case UNI_WIFI_CONNECTING: return "CONNECTING";
+    case UNI_WIFI_CONNECTED: return "CONNECTED";
+    case UNI_WIFI_OTA_RUNNING: return "OTA_RUNNING";
+    case UNI_WIFI_OTA_SUCCESS: return "OTA_SUCCESS";
+    case UNI_WIFI_OTA_NO_UPDATE: return "OTA_NO_UPDATE";
+    case UNI_WIFI_ERROR: return "ERROR";
+    default: return "?";
+    }
+}
+
 void set_state(uni_wifi_state_t state)
 {
+    uni_wifi_state_t prev;
     lock();
+    prev = s_state;
     s_state = state;
     unlock();
+    if (prev != state) {
+        uni_diag_journal_logf('I', "BOOTLOG", "wifi %s->%s",
+                              state_code_name(prev), state_code_name(state));
+    }
+}
+
+/* Strip query/fragment and userinfo before logging an URL. */
+void redact_url(const char *in, char *out, size_t len)
+{
+    if (!out || len == 0) {
+        return;
+    }
+    if (!in) {
+        out[0] = '\0';
+        return;
+    }
+    const char *end = in + strlen(in);
+    const char *q = strpbrk(in, "?#");
+    if (q && q < end) {
+        end = q;
+    }
+    const char *scheme = strstr(in, "://");
+    const char *host_start = scheme ? scheme + 3 : in;
+    const char *at = nullptr;
+    for (const char *p = host_start; p < end && *p != '/'; p++) {
+        if (*p == '@') {
+            at = p;
+        }
+    }
+    size_t n = 0;
+    if (at) {
+        const size_t prefix = (size_t)(host_start - in);
+        if (prefix < len) {
+            memcpy(out, in, prefix);
+            n = prefix;
+        }
+        const char *p = at + 1;
+        while (p < end && n + 1 < len) {
+            out[n++] = *p++;
+        }
+    } else {
+        while (in < end && n + 1 < len) {
+            out[n++] = *in++;
+        }
+    }
+    out[n] = '\0';
 }
 
 void set_time_sync_stage(uni_wifi_time_sync_stage_t stage)
@@ -1019,6 +1084,8 @@ void run_version_check(void)
     if (!fetch_remote_app_desc(DEFAULT_OTA_URL, &remote) ||
         remote.version[0] == '\0') {
         ESP_LOGW(TAG, "version check image desc failed");
+        uni_diag_journal_logf('W', "BOOTLOG", "ver cur=%s check fail",
+                              current);
         lock();
         s_version_state = UNI_WIFI_VERSION_ERROR;
         unlock();
@@ -1030,6 +1097,8 @@ void run_version_check(void)
     unlock();
     ESP_LOGI(TAG, "version check: current=%s server=%s state=%d",
              current, remote.version, (int)result);
+    uni_diag_journal_logf('I', "BOOTLOG", "ver cur=%s srv=%s state=%d",
+                          current, remote.version, (int)result);
 }
 
 OtaOutcome perform_ota(const char *url, uni_wifi_ota_track_t target_track)
@@ -1046,6 +1115,8 @@ OtaOutcome perform_ota(const char *url, uni_wifi_ota_track_t target_track)
     esp_err_t err = esp_https_ota_begin(&cfg, &handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OTA begin failed: %s", esp_err_to_name(err));
+        uni_diag_journal_logf('E', "BOOTLOG", "ota begin fail: %s",
+                              esp_err_to_name(err));
         return OtaOutcome::Failed;
     }
 
@@ -1054,6 +1125,8 @@ OtaOutcome perform_ota(const char *url, uni_wifi_ota_track_t target_track)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OTA image description failed: %s",
                  esp_err_to_name(err));
+        uni_diag_journal_logf('E', "BOOTLOG", "ota image desc fail: %s",
+                              esp_err_to_name(err));
         esp_https_ota_abort(handle);
         return OtaOutcome::Failed;
     }
@@ -1072,6 +1145,10 @@ OtaOutcome perform_ota(const char *url, uni_wifi_ota_track_t target_track)
     if (remote_custom != target_custom) {
         ESP_LOGE(TAG, "OTA track mismatch: target=%s remote=%s",
                  target_custom ? "custom" : "factory", remote.version);
+        uni_diag_journal_logf('E', "BOOTLOG",
+                              "ota track mismatch target=%s remote=%s",
+                              target_custom ? "custom" : "factory",
+                              remote.version);
         esp_https_ota_abort(handle);
         return OtaOutcome::Failed;
     }
@@ -1083,8 +1160,16 @@ OtaOutcome perform_ota(const char *url, uni_wifi_ota_track_t target_track)
              current_version, current_custom ? "custom" : "factory",
              remote.version, remote_custom ? "custom" : "factory",
              version_cmp, same_track ? 1 : 0);
+    uni_diag_journal_logf('I', "BOOTLOG",
+                          "ota plan target=%s cur=%s srv=%s cmp=%d same=%d",
+                          target_custom ? "custom" : "factory",
+                          current_version, remote.version, version_cmp,
+                          same_track ? 1 : 0);
     if (same_track && version_cmp <= 0) {
         ESP_LOGI(TAG, "OTA skipped: remote version is not newer");
+        uni_diag_journal_logf('I', "BOOTLOG",
+                              "ota no update cur=%s srv=%s",
+                              current_version, remote.version);
         esp_https_ota_abort(handle);
         return OtaOutcome::NoUpdate;
     }
@@ -1121,6 +1206,8 @@ OtaOutcome perform_ota(const char *url, uni_wifi_ota_track_t target_track)
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OTA perform failed: %s", esp_err_to_name(err));
+        uni_diag_journal_logf('E', "BOOTLOG", "ota perform fail: %s",
+                              esp_err_to_name(err));
         esp_https_ota_abort(handle);
         return OtaOutcome::Failed;
     }
@@ -1128,6 +1215,8 @@ OtaOutcome perform_ota(const char *url, uni_wifi_ota_track_t target_track)
     err = esp_https_ota_finish(handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OTA finish failed: %s", esp_err_to_name(err));
+        uni_diag_journal_logf('E', "BOOTLOG", "ota finish fail: %s",
+                              esp_err_to_name(err));
         if (err == ESP_ERR_OTA_VALIDATE_FAILED) {
             /* Flash reads can fail transiently if another task was still
              * writing NVS/otadata while esp_ota_set_boot_partition() mapped
@@ -1141,14 +1230,27 @@ OtaOutcome perform_ota(const char *url, uni_wifi_ota_track_t target_track)
                 if (boot_err == ESP_OK) {
                     ESP_LOGW(TAG, "OTA validation retry %d succeeded",
                              attempt + 1);
+                    uni_diag_journal_logf('W', "BOOTLOG",
+                                          "ota validate retry %d ok next=%s@0x%lx",
+                                          attempt + 1, part->label,
+                                          (unsigned long)part->address);
                     return OtaOutcome::Success;
                 }
                 ESP_LOGE(TAG, "OTA validation retry %d failed: %s",
                          attempt + 1, esp_err_to_name(boot_err));
+                uni_diag_journal_logf('E', "BOOTLOG",
+                                      "ota validate retry %d fail: %s",
+                                      attempt + 1,
+                                      esp_err_to_name(boot_err));
             }
         }
         return OtaOutcome::Failed;
     }
+    const esp_partition_t *boot = esp_ota_get_boot_partition();
+    uni_diag_journal_logf('I', "BOOTLOG",
+                          "ota finish ok srv=%s boot=%s@0x%lx",
+                          remote.version, boot ? boot->label : "?",
+                          (unsigned long)(boot ? boot->address : 0));
     return OtaOutcome::Success;
 }
 
@@ -1168,6 +1270,9 @@ void ota_task(void *arg)
     if (!resolved) {
         ESP_LOGE(TAG, "OTA URL resolve failed for track %s",
                  track == UNI_WIFI_OTA_TRACK_FACTORY ? "factory" : "custom");
+        uni_diag_journal_logf('E', "BOOTLOG", "ota url resolve fail track=%s",
+                              track == UNI_WIFI_OTA_TRACK_FACTORY ? "factory"
+                                                                  : "custom");
         set_state(UNI_WIFI_ERROR);
         wifi_deinit_impl();
         lock();
@@ -1176,9 +1281,19 @@ void ota_task(void *arg)
         vTaskDelete(nullptr);
         return;
     }
+    char safe_url[160] = {};
+    redact_url(url, safe_url, sizeof(safe_url));
     ESP_LOGI(TAG, "OTA track=%s URL: %s",
-             track == UNI_WIFI_OTA_TRACK_FACTORY ? "factory" : "custom", url);
+             track == UNI_WIFI_OTA_TRACK_FACTORY ? "factory" : "custom",
+             safe_url);
+    uni_diag_journal_logf('I', "BOOTLOG", "ota start track=%s url=%s",
+                          track == UNI_WIFI_OTA_TRACK_FACTORY ? "factory"
+                                                              : "custom",
+                          safe_url);
+    uni_diag_journal_set_stage("main.ota");
+    uni_diag_journal_set_nvs_blocked(true);
     const OtaOutcome outcome = perform_ota(url, track);
+    uni_diag_journal_set_nvs_blocked(false);
     if (outcome == OtaOutcome::Success) {
         save_ota_success();
         set_state(UNI_WIFI_OTA_SUCCESS);
@@ -1186,6 +1301,10 @@ void ota_task(void *arg)
         s_busy = false;
         unlock();
         ESP_LOGI(TAG, "OTA success, rebooting");
+        uni_diag_journal_logf('I', "BOOTLOG", "ota success track=%s reboot",
+                              track == UNI_WIFI_OTA_TRACK_FACTORY ? "factory"
+                                                                  : "custom");
+        uni_diag_journal_log_boot("pre-reboot");
         vTaskDelay(pdMS_TO_TICKS(2500));
         esp_restart();
     }
@@ -1204,6 +1323,7 @@ void ota_task(void *arg)
     s_busy = false;
     unlock();
     ESP_LOGE(TAG, "OTA failed");
+    uni_diag_journal_log('E', "BOOTLOG", "ota failed");
     vTaskDelete(nullptr);
 }
 

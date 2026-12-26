@@ -39,6 +39,7 @@ const char *uni_agent_log_last_error(void) { return ""; }
 
 #include "cJSON.h"
 #include "esp_app_desc.h"
+#include "esp_crc.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
@@ -51,6 +52,7 @@ const char *uni_agent_log_last_error(void) { return ""; }
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "uni_diag_journal.h"
 #include "uni_wifi.h"
 
 namespace {
@@ -62,6 +64,18 @@ constexpr int TAG_MAX = 16;
 constexpr int PERSIST_CAP = 24;
 constexpr int PERSIST_MSG_MAX = 80;
 constexpr int PERSIST_TAG_MAX = 12;
+constexpr uint16_t PERSIST_V2_VERSION = 2;
+constexpr size_t PERSIST_HEADER_SIZE = 16;
+constexpr size_t PERSIST_LINE_SIZE =
+    4 + 1 + PERSIST_TAG_MAX + PERSIST_MSG_MAX; /* 97 */
+constexpr size_t PERSIST_V2_MAX_SIZE =
+    PERSIST_HEADER_SIZE + (size_t)PERSIST_CAP * PERSIST_LINE_SIZE;
+/* Legacy in-memory structs as written by older firmware (xtensa ABI):
+ * factory: 24 lines, 80-byte msg, 12-byte tag -> 100-byte stride;
+ * custom:  12 lines, 64-byte msg, 12-byte tag -> 84-byte stride. */
+constexpr size_t PERSIST_LEGACY_FACTORY_SIZE = 8 + 24 * 100;
+constexpr size_t PERSIST_LEGACY_CUSTOM_SIZE = 8 + 12 * 84;
+constexpr int JOURNAL_BATCH_MAX = 32;
 constexpr int BATCH_MAX = 60;
 constexpr uint32_t DIAG_SESSION_MS = 10 * 60 * 1000;
 constexpr uint32_t DEFERRED_SESSION_MS = 30 * 1000;
@@ -98,19 +112,6 @@ struct LogLine {
     uint8_t level;
     char tag[TAG_MAX];
     char msg[MSG_MAX];
-};
-
-struct PersistLine {
-    uint32_t t_ms;
-    uint8_t level;
-    char tag[PERSIST_TAG_MAX];
-    char msg[PERSIST_MSG_MAX];
-};
-
-struct PersistTail {
-    uint32_t magic;
-    uint16_t count;
-    PersistLine lines[PERSIST_CAP];
 };
 
 struct PrevLine {
@@ -154,6 +155,7 @@ char s_last_error[160] = "";
 bool s_keepalive_held;
 uint32_t s_batch_seq = 1;
 uint32_t s_last_send_ms;
+bool s_persist_locked; /* unknown blob format: never overwrite it */
 
 uint32_t now_ms()
 {
@@ -294,44 +296,152 @@ void read_boot_state(bool *armed, uint8_t *tries)
     nvs_close(h);
 }
 
-PersistTail *alloc_persist()
+void put_u16le(uint8_t *p, uint16_t v)
 {
-    return (PersistTail *)heap_caps_calloc(1, sizeof(PersistTail), MALLOC_CAP_SPIRAM);
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+}
+
+void put_u32le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+uint16_t get_u16le(const uint8_t *p)
+{
+    return (uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8);
+}
+
+uint32_t get_u32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+void copy_field_str(char *dst, size_t dst_size, const uint8_t *src,
+                    size_t src_len)
+{
+    if (!dst || dst_size == 0) {
+        return;
+    }
+    size_t n = 0;
+    const size_t max = dst_size - 1;
+    while (n < max && n < src_len && src[n] != '\0') {
+        dst[n] = (char)src[n];
+        n++;
+    }
+    dst[n] = '\0';
+}
+
+bool load_prev_tail_v2(const uint8_t *buf, size_t size)
+{
+    if (size < PERSIST_HEADER_SIZE || !s_prev) {
+        return false;
+    }
+    if (get_u32le(buf + 0) != 0x41474C47 ||
+        get_u16le(buf + 4) != PERSIST_V2_VERSION) {
+        return false;
+    }
+    const uint16_t count = get_u16le(buf + 6);
+    const uint32_t declared = get_u32le(buf + 8);
+    if (count > PERSIST_CAP || declared != size ||
+        size != PERSIST_HEADER_SIZE + (size_t)count * PERSIST_LINE_SIZE) {
+        return false;
+    }
+    uint32_t crc = esp_crc32_le(0, buf, 12);
+    crc = esp_crc32_le(crc, buf + PERSIST_HEADER_SIZE,
+                       (uint32_t)(size - PERSIST_HEADER_SIZE));
+    if (get_u32le(buf + 12) != crc) {
+        return false;
+    }
+    s_prev_count = count;
+    for (int i = 0; i < count; i++) {
+        const uint8_t *line =
+            buf + PERSIST_HEADER_SIZE + (size_t)i * PERSIST_LINE_SIZE;
+        s_prev[i].t_ms = get_u32le(line + 0);
+        s_prev[i].level = line[4];
+        copy_field_str(s_prev[i].tag, sizeof(s_prev[i].tag), line + 5,
+                       PERSIST_TAG_MAX);
+        copy_field_str(s_prev[i].msg, sizeof(s_prev[i].msg),
+                       line + 5 + PERSIST_TAG_MAX, PERSIST_MSG_MAX);
+    }
+    return true;
+}
+
+bool load_prev_tail_legacy(const uint8_t *buf, size_t size, int cap,
+                           size_t stride, size_t msg_len)
+{
+    if (!s_prev || get_u32le(buf + 0) != 0x41474C47) {
+        return false;
+    }
+    const uint16_t count = get_u16le(buf + 4);
+    if (count > cap || size != 8 + (size_t)cap * stride) {
+        return false;
+    }
+    s_prev_count = count;
+    for (int i = 0; i < count; i++) {
+        const uint8_t *line = buf + 8 + (size_t)i * stride;
+        s_prev[i].t_ms = get_u32le(line + 0);
+        s_prev[i].level = line[4];
+        copy_field_str(s_prev[i].tag, sizeof(s_prev[i].tag), line + 5,
+                       PERSIST_TAG_MAX);
+        copy_field_str(s_prev[i].msg, sizeof(s_prev[i].msg),
+                       line + 5 + PERSIST_TAG_MAX, msg_len);
+    }
+    return true;
 }
 
 void load_prev_tail()
 {
-    PersistTail *tail = alloc_persist();
-    if (!tail) {
-        return;
-    }
-    nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
-        size_t size = sizeof(PersistTail);
-        if (nvs_get_blob(h, NVS_KEY, tail, &size) == ESP_OK &&
-            tail->magic == 0x41474C47 && tail->count <= PERSIST_CAP) {
-            if (!s_prev) {
-                s_prev = (PrevLine *)heap_caps_calloc(sizeof(PrevLine) * (PERSIST_CAP + 1),
-                                                    1, MALLOC_CAP_SPIRAM);
-            }
-            if (s_prev) {
-                s_prev_count = tail->count;
-                for (int i = 0; i < s_prev_count; i++) {
-                    s_prev[i].t_ms = tail->lines[i].t_ms;
-                    s_prev[i].level = tail->lines[i].level;
-                    copy_str(s_prev[i].tag, sizeof(s_prev[i].tag),
-                             tail->lines[i].tag);
-                    copy_str(s_prev[i].msg, sizeof(s_prev[i].msg),
-                             tail->lines[i].msg);
-                }
-            }
-        }
-        nvs_close(h);
-    }
-    heap_caps_free(tail);
     if (!s_prev) {
-        s_prev = (PrevLine *)heap_caps_calloc(sizeof(PrevLine) * (PERSIST_CAP + 1),
-                                            1, MALLOC_CAP_SPIRAM);
+        s_prev = (PrevLine *)heap_caps_calloc(
+            sizeof(PrevLine) * (PERSIST_CAP + 1), 1, MALLOC_CAP_SPIRAM);
+    }
+    s_persist_locked = false;
+    if (s_prev) {
+        uint8_t *buf = (uint8_t *)heap_caps_malloc(
+            PERSIST_LEGACY_FACTORY_SIZE, MALLOC_CAP_SPIRAM);
+        if (buf) {
+            nvs_handle_t h;
+            if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+                size_t size = PERSIST_LEGACY_FACTORY_SIZE;
+                const esp_err_t err = nvs_get_blob(h, NVS_KEY, buf, &size);
+                if (err == ESP_OK && size > 0) {
+                    bool loaded = load_prev_tail_v2(buf, size);
+                    if (!loaded && size == PERSIST_LEGACY_FACTORY_SIZE) {
+                        loaded = load_prev_tail_legacy(buf, size, 24, 100, 80);
+                    }
+                    if (!loaded && size == PERSIST_LEGACY_CUSTOM_SIZE) {
+                        loaded = load_prev_tail_legacy(buf, size, 12, 84, 64);
+                    }
+                    if (!loaded) {
+                        /* Unknown/corrupt tail: read-only for us, never erase
+                         * or overwrite it. */
+                        s_persist_locked = true;
+                        ESP_LOGW(TAG, "unknown persist tail format size=%u, keeping untouched",
+                                 (unsigned)size);
+                    } else {
+                        ESP_LOGI(TAG, "persist tail loaded size=%u count=%d",
+                                 (unsigned)size, s_prev_count);
+                    }
+                } else if (err != ESP_ERR_NVS_NOT_FOUND &&
+                           err != ESP_ERR_NVS_INVALID_LENGTH &&
+                           err != ESP_OK) {
+                    s_persist_locked = true;
+                    ESP_LOGW(TAG, "persist tail read error: %s",
+                             esp_err_to_name(err));
+                } else if (err == ESP_ERR_NVS_INVALID_LENGTH) {
+                    s_persist_locked = true;
+                    ESP_LOGW(TAG, "persist tail too large (%u), keeping untouched",
+                             (unsigned)size);
+                }
+                nvs_close(h);
+            }
+            heap_caps_free(buf);
+        }
     }
     if (s_prev) {
         const char *reason = reset_reason_text(esp_reset_reason());
@@ -352,7 +462,7 @@ void flush_nvs_if_due(bool force)
         uni_wifi_get_state() == UNI_WIFI_OTA_RUNNING) {
         return;
     }
-    if (!s_dirty) {
+    if (!s_dirty || s_persist_locked) {
         return;
     }
     const uint32_t now = now_ms();
@@ -361,35 +471,45 @@ void flush_nvs_if_due(bool force)
     if (!force && now - s_last_flush_ms < interval) {
         return;
     }
-    PersistTail *tail = alloc_persist();
-    if (!tail) {
+    uint8_t *out = (uint8_t *)heap_caps_calloc(1, PERSIST_V2_MAX_SIZE,
+                                                MALLOC_CAP_SPIRAM);
+    if (!out) {
         return;
     }
+    size_t total = 0;
     suspend_begin();
     if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
         const int take = s_count < PERSIST_CAP ? s_count : PERSIST_CAP;
-        tail->magic = 0x41474C47;
-        tail->count = (uint16_t)take;
+        total = PERSIST_HEADER_SIZE + (size_t)take * PERSIST_LINE_SIZE;
+        put_u32le(out + 0, 0x41474C47);
+        put_u16le(out + 4, PERSIST_V2_VERSION);
+        put_u16le(out + 6, (uint16_t)take);
+        put_u32le(out + 8, (uint32_t)total);
         for (int i = 0; i < take; i++) {
             const int idx = (s_head - take + i + RING_CAP) % RING_CAP;
             const LogLine &src = s_ring[idx];
-            PersistLine &dst = tail->lines[i];
-            dst.t_ms = src.t_ms;
-            dst.level = src.level;
-            copy_str(dst.tag, sizeof(dst.tag), src.tag);
-            copy_str(dst.msg, sizeof(dst.msg), src.msg);
+            uint8_t *dst =
+                out + PERSIST_HEADER_SIZE + (size_t)i * PERSIST_LINE_SIZE;
+            put_u32le(dst + 0, src.t_ms);
+            dst[4] = src.level;
+            copy_str((char *)(dst + 5), PERSIST_TAG_MAX, src.tag);
+            copy_str((char *)(dst + 5 + PERSIST_TAG_MAX),
+                     PERSIST_MSG_MAX, src.msg);
         }
+        uint32_t crc = esp_crc32_le(0, out, 12);
+        crc = esp_crc32_le(crc, out + PERSIST_HEADER_SIZE,
+                           (uint32_t)(total - PERSIST_HEADER_SIZE));
+        put_u32le(out + 12, crc);
         xSemaphoreGive(s_mutex);
         if (uni_wifi_is_busy() ||
             uni_wifi_get_state() == UNI_WIFI_OTA_RUNNING) {
-            xSemaphoreGive(s_mutex);
-            heap_caps_free(tail);
+            heap_caps_free(out);
             suspend_end();
             return;
         }
         nvs_handle_t h;
         if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-            if (nvs_set_blob(h, NVS_KEY, tail, sizeof(PersistTail)) == ESP_OK) {
+            if (nvs_set_blob(h, NVS_KEY, out, total) == ESP_OK) {
                 nvs_commit(h);
                 s_dirty = false;
                 s_last_flush_ms = now;
@@ -398,7 +518,7 @@ void flush_nvs_if_due(bool force)
         }
     }
     suspend_end();
-    heap_caps_free(tail);
+    heap_caps_free(out);
 }
 
 void capture_line(uint8_t level, const char *tag, const char *msg)
@@ -614,6 +734,96 @@ int send_batch(const LogLine *lines, int count, bool prev, const PrevLine *prev_
     return result;
 }
 
+int send_journal_batch()
+{
+    uni_diag_entry_t *entries = (uni_diag_entry_t *)heap_caps_calloc(
+        JOURNAL_BATCH_MAX, sizeof(uni_diag_entry_t), MALLOC_CAP_SPIRAM);
+    if (!entries) {
+        return -1;
+    }
+    const int count =
+        uni_diag_journal_read_unsent(entries, JOURNAL_BATCH_MAX);
+    if (count <= 0) {
+        heap_caps_free(entries);
+        return 0;
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        heap_caps_free(entries);
+        return -1;
+    }
+    char mac[20];
+    get_mac_str(mac, sizeof(mac));
+    const esp_app_desc_t *app = esp_app_get_description();
+    cJSON_AddStringToObject(root, "mac", mac);
+    cJSON_AddStringToObject(root, "fw",
+                            app && app->version[0] ? app->version : "0.0.0");
+    cJSON_AddNumberToObject(root, "seq", s_batch_seq++);
+    cJSON_AddNumberToObject(root, "dropped", s_dropped);
+    cJSON *arr = cJSON_AddArrayToObject(root, "lines");
+    for (int i = 0; i < count; i++) {
+        cJSON *item = cJSON_CreateObject();
+        cJSON_AddNumberToObject(item, "t", entries[i].uptime_ms);
+        char lvl[2] = {(char)entries[i].level, 0};
+        cJSON_AddStringToObject(item, "lvl", lvl);
+        cJSON_AddStringToObject(item, "tag", entries[i].tag);
+        char upload_msg[UNI_DIAG_MSG_MAX + 40];
+        snprintf(upload_msg, sizeof(upload_msg), "b=%08lx up=%lu %s",
+                 (unsigned long)entries[i].boot_id,
+                 (unsigned long)entries[i].uptime_ms, entries[i].msg);
+        cJSON_AddStringToObject(item, "msg", upload_msg);
+        cJSON_AddBoolToObject(item, "prev", 0);
+        cJSON_AddItemToArray(arr, item);
+    }
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!body) {
+        heap_caps_free(entries);
+        return -1;
+    }
+    const size_t body_len = strlen(body);
+    if (body_len > 60000) {
+        free(body);
+        heap_caps_free(entries);
+        return -2;
+    }
+
+    suspend_begin();
+    int result = -1;
+    esp_http_client_handle_t client = http_client_ensure();
+    if (client) {
+        const esp_err_t set_err =
+            esp_http_client_set_post_field(client, body, (int)body_len);
+        if (set_err == ESP_OK) {
+            const esp_err_t err = esp_http_client_perform(client);
+            if (err == ESP_OK) {
+                result = esp_http_client_get_status_code(client);
+            } else {
+                http_client_reset();
+            }
+        } else {
+            http_client_reset();
+        }
+    }
+    free(body);
+    suspend_end();
+
+    if (result >= 200 && result < 300) {
+        for (int i = 0; i < count; i++) {
+            const esp_err_t err =
+                uni_diag_journal_mark_sent(entries[i].seq);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "journal mark_sent seq=%lu failed: %s",
+                         (unsigned long)entries[i].seq,
+                         esp_err_to_name(err));
+            }
+        }
+    }
+    heap_caps_free(entries);
+    return result;
+}
+
 void diag_cleanup()
 {
     if (s_keepalive_held) {
@@ -658,6 +868,9 @@ bool has_unsent_logs()
         }
         xSemaphoreGive(s_mutex);
     }
+    if (uni_diag_journal_unsent_count() > 0) {
+        unsent = true;
+    }
     return unsent;
 }
 
@@ -674,21 +887,35 @@ void finish_boot_capture(bool success)
         if (wifi_ota_flash_busy()) {
             ESP_LOGI(TAG, "boot capture ok try=%u, disarm deferred during OTA",
                      (unsigned)try_no);
+            uni_diag_journal_logf('I', "BOOTLOG",
+                                  "boot capture ok try=%u deferred during ota",
+                                  (unsigned)try_no);
         } else {
             const esp_err_t err = write_boot_state(false, 0);
             s_boot_tries = 0;
             if (err == ESP_OK) {
                 ESP_LOGI(TAG, "boot capture ok try=%u uploaded=%d",
                          (unsigned)try_no, uploaded ? 1 : 0);
+                uni_diag_journal_logf('I', "BOOTLOG",
+                                      "boot capture ok try=%u uploaded=%d",
+                                      (unsigned)try_no, uploaded ? 1 : 0);
             } else {
                 ESP_LOGW(TAG, "boot capture ok, disarm failed: %s",
                          esp_err_to_name(err));
+                uni_diag_journal_logf('W', "BOOTLOG",
+                                      "boot capture disarm failed: %s",
+                                      esp_err_to_name(err));
             }
         }
     } else {
         ESP_LOGW(TAG, "boot capture incomplete try=%u/%u uploaded=%d",
                  (unsigned)try_no, (unsigned)BOOT_CAPTURE_MAX_TRIES,
                  uploaded ? 1 : 0);
+        uni_diag_journal_logf('W', "BOOTLOG",
+                              "boot capture incomplete try=%u/%u uploaded=%d",
+                              (unsigned)try_no,
+                              (unsigned)BOOT_CAPTURE_MAX_TRIES,
+                              uploaded ? 1 : 0);
     }
 }
 
@@ -833,6 +1060,29 @@ void agent_log_task(void *arg)
             }
         }
 
+        if (uni_diag_journal_unsent_count() > 0) {
+            const int rc = send_journal_batch();
+            if (rc >= 200 && rc < 300) {
+                sent_any = true;
+                if (s_boot_capture) {
+                    s_boot_uploaded = true;
+                }
+                s_last_error[0] = '\0';
+                s_last_send_ms = now_ms();
+            } else {
+                snprintf(s_last_error, sizeof(s_last_error),
+                         "journal ingest HTTP %d", rc);
+                set_status(rc == 403 ? "MAC NOT BOUND" : "RETRY");
+                if (s_boot_capture && now_ms() >= s_boot_deadline_ms) {
+                    finish_boot_capture(false);
+                    diag_cleanup();
+                } else {
+                    vTaskDelay(pdMS_TO_TICKS(3000));
+                }
+                continue;
+            }
+        }
+
         LogLine *batch = (LogLine *)heap_caps_calloc(sizeof(LogLine) * BATCH_MAX,
                                                      1, MALLOC_CAP_SPIRAM);
         if (!batch) {
@@ -931,6 +1181,7 @@ void uni_agent_log_init(void)
         return;
     }
     s_available = true;
+    (void)uni_diag_journal_init();
     ensure_nvs();
     load_prev_tail();
     s_orig_vprintf = esp_log_set_vprintf(agent_log_vprintf);
@@ -982,6 +1233,7 @@ esp_err_t uni_agent_log_arm_boot_capture(void)
     const esp_err_t err = write_boot_state(true, 0);
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "boot capture armed");
+        uni_diag_journal_log('I', "BOOTLOG", "boot capture armed");
     } else {
         ESP_LOGW(TAG, "boot capture arm failed: %s", esp_err_to_name(err));
     }

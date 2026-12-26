@@ -22,7 +22,7 @@ if (-not $NoBuild) {
         Pop-Location
     }
 
-    Write-Host "Building main firmware 1.4.0..." -ForegroundColor Cyan
+    Write-Host "Building main firmware..." -ForegroundColor Cyan
     Push-Location $Root
     try {
         idf.py build
@@ -55,7 +55,7 @@ if ((Get-Item $MainBin).Length -gt 0x760000) {
 & python (Join-Path $Root "tools\make_ota_data.py") $OtaData
 if ($LASTEXITCODE -ne 0) { throw "failed to generate otadata" }
 
-Write-Host "Flashing recovery + main 1.4.0 to $Port..." -ForegroundColor Green
+Write-Host "Flashing recovery + main to $Port..." -ForegroundColor Green
 & python -m esptool --chip esp32s3 -p $Port -b 460800 `
     --before default_reset --after hard_reset write_flash `
     --flash_mode dio --flash_freq 80m --flash_size 16MB `

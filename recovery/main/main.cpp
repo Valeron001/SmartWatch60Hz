@@ -20,6 +20,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "uni_diag_journal.h"
 
 namespace {
 
@@ -51,6 +52,49 @@ struct Credentials {
     char ssid[33];
     char password[65];
 };
+
+/* Redact URL query/fragment and userinfo before writing it to the journal. */
+void redact_url(const char *in, char *out, size_t len)
+{
+    if (!out || len == 0) {
+        return;
+    }
+    if (!in) {
+        out[0] = '\0';
+        return;
+    }
+    const char *end = in + strlen(in);
+    const char *q = strpbrk(in, "?#");
+    if (q && q < end) {
+        end = q;
+    }
+    const char *scheme = strstr(in, "://");
+    const char *host_start = scheme ? scheme + 3 : in;
+    const char *at = nullptr;
+    for (const char *p = host_start; p < end && *p != '/'; p++) {
+        if (*p == '@') {
+            at = p;
+        }
+    }
+    size_t n = 0;
+    if (at) {
+        /* keep scheme, skip userinfo */
+        const size_t prefix = (size_t)(host_start - in);
+        if (prefix < len) {
+            memcpy(out, in, prefix);
+            n = prefix;
+        }
+        const char *p = at + 1;
+        while (p < end && n + 1 < len) {
+            out[n++] = *p++;
+        }
+    } else {
+        while (in < end && n + 1 < len) {
+            out[n++] = *in++;
+        }
+    }
+    out[n] = '\0';
+}
 
 void ensure_nvs(void)
 {
@@ -214,6 +258,8 @@ esp_err_t wifi_init(void)
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Wi-Fi init failed: %s", esp_err_to_name(err));
+        uni_diag_journal_logf('E', "RECOVERY", "wifi init failed: %s",
+                              esp_err_to_name(err));
         esp_wifi_deinit();
         s_wifi_started = false;
     }
@@ -225,6 +271,7 @@ bool wifi_connect(const Credentials &cred)
     if (wifi_init() != ESP_OK) {
         return false;
     }
+    uni_diag_journal_logf('I', "RECOVERY", "wifi try ssid=%s", cred.ssid);
 
     wifi_config_t cfg = {};
     strlcpy((char *)cfg.sta.ssid, cred.ssid, sizeof(cfg.sta.ssid));
@@ -245,6 +292,8 @@ bool wifi_connect(const Credentials &cred)
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "connect to %s failed: %s", cred.ssid,
                  esp_err_to_name(err));
+        uni_diag_journal_logf('W', "RECOVERY", "wifi connect start fail ssid=%s: %s",
+                              cred.ssid, esp_err_to_name(err));
         return false;
     }
     ESP_LOGI(TAG, "connecting to %s", cred.ssid);
@@ -252,9 +301,12 @@ bool wifi_connect(const Credentials &cred)
         s_events, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT, pdTRUE, pdFALSE,
         pdMS_TO_TICKS(CONNECT_TIMEOUT_MS));
     if (bits & WIFI_CONNECTED_BIT) {
+        uni_diag_journal_logf('I', "RECOVERY", "wifi ok ssid=%s ip=%s",
+                              cred.ssid, s_ip);
         return true;
     }
     ESP_LOGW(TAG, "connect to %s timeout/fail", cred.ssid);
+    uni_diag_journal_logf('W', "RECOVERY", "wifi fail ssid=%s", cred.ssid);
     esp_wifi_disconnect();
     return false;
 }
@@ -265,6 +317,7 @@ bool connect_any_saved(void)
     const int count = collect_credentials(list, WIFI_SLOT_COUNT + 1);
     if (count == 0) {
         ESP_LOGE(TAG, "no saved Wi-Fi credentials");
+        uni_diag_journal_log('E', "RECOVERY", "no saved wifi credentials");
         return false;
     }
     for (int i = 0; i < count; i++) {
@@ -288,7 +341,11 @@ bool download_and_apply_main(void)
 {
     char url[256] = {};
     load_ota_url(url, sizeof(url));
+    char safe_url[160] = {};
+    redact_url(url, safe_url, sizeof(safe_url));
     ESP_LOGI(TAG, "downloading main firmware: %s", url);
+    uni_diag_journal_logf('I', "RECOVERY", "ota start url=%s", safe_url);
+    uni_diag_journal_set_stage("rec.ota_begin");
     recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ЗАГРУЗКА ПРОШИВКИ",
                        "ПОДГОТОВКА", 0);
 
@@ -305,6 +362,8 @@ bool download_and_apply_main(void)
     esp_err_t err = esp_https_ota_begin(&cfg, &handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OTA begin failed: %s", esp_err_to_name(err));
+        uni_diag_journal_logf('E', "RECOVERY", "ota begin fail: %s",
+                              esp_err_to_name(err));
         recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ОШИБКА", "ПОВТОР", -1);
         return false;
     }
@@ -314,11 +373,15 @@ bool download_and_apply_main(void)
     err = esp_https_ota_get_img_desc(handle, &remote);
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "remote version: %s", remote.version);
+        uni_diag_journal_logf('I', "RECOVERY", "ota remote fw=%s",
+                              remote.version);
         snprintf(version_detail, sizeof(version_detail), "ВЕРСИЯ %s",
                  remote.version);
     } else {
         ESP_LOGW(TAG, "remote image description unavailable: %s",
                  esp_err_to_name(err));
+        uni_diag_journal_logf('W', "RECOVERY", "ota remote desc fail: %s",
+                              esp_err_to_name(err));
     }
     recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ЗАГРУЗКА ПРОШИВКИ",
                        version_detail, 0);
@@ -353,6 +416,8 @@ bool download_and_apply_main(void)
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OTA download failed: %s", esp_err_to_name(err));
+        uni_diag_journal_logf('E', "RECOVERY", "ota download fail: %s",
+                              esp_err_to_name(err));
         esp_https_ota_abort(handle);
         recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ОШИБКА ЗАГРУЗКИ",
                            "ПОВТОР", -1);
@@ -363,11 +428,17 @@ bool download_and_apply_main(void)
     err = esp_https_ota_finish(handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OTA finish failed: %s", esp_err_to_name(err));
+        uni_diag_journal_logf('E', "RECOVERY", "ota finish fail: %s",
+                              esp_err_to_name(err));
         recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ОШИБКА УСТАНОВКИ",
                            "ПОВТОР", -1);
         return false;
     }
     ESP_LOGI(TAG, "main firmware installed, rebooting");
+    uni_diag_journal_logf('I', "RECOVERY", "ota finish ok remote=%s reboot",
+                          remote.version);
+    uni_diag_journal_set_stage("rec.ota_done");
+    uni_diag_journal_log_boot("recovery");
     recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ГОТОВО", "ПЕРЕЗАГРУЗКА", 100);
     vTaskDelay(pdMS_TO_TICKS(900));
     esp_restart();
@@ -380,6 +451,9 @@ extern "C" void app_main(void)
 {
     esp_log_level_set("*", ESP_LOG_INFO);
     ensure_nvs();
+    (void)uni_diag_journal_init();
+    uni_diag_journal_set_stage("rec.boot");
+    uni_diag_journal_log_boot("recovery");
     ESP_LOGW(TAG, "recovery firmware started, fw=%s",
              esp_app_get_description()->version);
     recovery_ui_init();
@@ -389,6 +463,8 @@ extern "C" void app_main(void)
     while (true) {
         attempt++;
         ESP_LOGI(TAG, "recovery attempt %lu", (unsigned long)attempt);
+        uni_diag_journal_logf('I', "RECOVERY", "attempt %lu",
+                              (unsigned long)attempt);
         recovery_ui_render("ВОССТАНОВЛЕНИЕ", "ПОДКЛЮЧЕНИЕ WI-FI", "",
                            -1);
         if (connect_any_saved()) {
@@ -397,7 +473,9 @@ extern "C" void app_main(void)
             if (download_and_apply_main()) {
                 continue;
             }
+            uni_diag_journal_log('W', "RECOVERY", "ota failed, retry in 5s");
         } else {
+            uni_diag_journal_log('W', "RECOVERY", "no wifi, retry in 5s");
             recovery_ui_render("ВОССТАНОВЛЕНИЕ", "НЕТ WI-FI",
                                "ПОВТОР ЧЕРЕЗ 5 С", -1);
         }

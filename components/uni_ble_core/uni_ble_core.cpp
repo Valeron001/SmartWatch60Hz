@@ -9,6 +9,7 @@
 #include "esp_gatt_common_api.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "uni_diag_journal.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -204,6 +205,9 @@ bool stack_up(void)
              CONFIG_BT_CTRL_BLE_MAX_ACT, CONFIG_BT_ACL_CONNECTIONS,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    uni_diag_journal_logf('I', "BOOTLOG", "ble stack up act=%d acl=%d",
+                          CONFIG_BT_CTRL_BLE_MAX_ACT,
+                          CONFIG_BT_ACL_CONNECTIONS);
     return true;
 }
 
@@ -215,6 +219,7 @@ void stack_down(void)
     esp_bt_controller_disable();
     esp_bt_controller_deinit();
     ESP_LOGI(TAG, "BLE stack down");
+    uni_diag_journal_log('I', "BOOTLOG", "ble stack down");
 }
 
 }  // namespace

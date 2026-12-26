@@ -101,14 +101,15 @@ Get-CimInstance Win32_Process |
 - `components/uni_display_raw/` — raw QSPI backend.
 - `components/uni_ui/assets/` — шрифты, Slipstream-глифы.
 - `components/uni_proxy/` — QR-библиотека: `qrcodegen.c/.h` (Nayuki, MIT, адаптирован без LVGL), `uni_qr.c`, `include/uni_qr.h`, `CMakeLists.txt`; сюда же добавляется backend приложения Proxy.
-- `components/uni_recovery/` — `uni_recovery_available()`, `uni_recovery_reboot()`, `uni_recovery_health_init()` (health-счётчик panic/WDT сбросов в NVS `uni_health/bad`, порог 2, сброс через 60 с стабильной работы).
+- `components/uni_diag_journal/` — энергонезависимый журнал `BOOTLOG`/`HEALTH`/`RECOVERY`: сырой раздел `diag` (`data/0x40`, `0x12000`, 56 КБ, power-loss-безопасное кольцо с CRC и флагами отправки), при его отсутствии — NVS-кольцо `diag_jr`; `RTC_NOINIT` breadcrumb этапа загрузки, 5-минутные heartbeat, снимок boot/otadata/health; используется main, recovery, OTA, health, BLE/Wi-Fi. Подробности — `docs/DIAG_JOURNAL.md`.
+- `components/uni_recovery/` — `uni_recovery_available()`, `uni_recovery_reboot()`, `uni_recovery_health_init()` (health-счётчик panic/WDT сбросов в NVS `uni_health/bad`, порог 2, сброс через 60 с стабильной работы; все события пишутся в `diag`).
 - `components/uni_ble_core/` — общий владелец стека Bluedroid (refcount `uni_ble_core_acquire/release`, GAP/GATTS/GATTC диспетчеры, security, MTU 512); потребители — `uni_ttcounter_ble` и `uni_hid_host`.
 - `components/uni_hid_host/` — BLE HID-хост (central/HOGP) для внешнего брелока S01 в TTC; низкий duty скана, неблокирующие `uni_hid_host_try_acquire()` / `release_async()`.
 - `docs/TTC_HID_брелок_S01.md` — подключение и кнопки брелока S01 в TTC.
 - `components/uni_ui/apps/app_recovery.cpp` — приложение лаунчера `RECOVERY`/`REC` с подтверждением перехода в factory recovery.
-- `recovery/` — отдельный минимальный проект recovery-прошивки (Wi‑Fi STA + HTTPS OTA завода + минимальный экран статуса/прогресса; ~920 КБ при лимите раздела 1.125 МБ); `recovery/main/main.cpp`, `recovery/main/recovery_ui.cpp/.h`, `recovery/main/Kconfig.projbuild`, `recovery/sdkconfig.defaults`, `recovery/version.txt` (`1.0.0`). Использует общий `../partitions.csv`, `components/uni_display_raw` (2 DMA буфера, 16 строк), PMU AXP2101 через I2C1 (GPIO15/14), компактный 5x7 шрифт (латиница + нужная кириллица), credentials из `settings` (`wifi_ssid_1/2`, `wifi_pass_1/2`, legacy), URL завода `https://otattcounter.ru/smartWatch_60hz.bin`; тестовое переопределение — NVS `settings/recovery_url`. Экран показывает `ВОССТАНОВЛЕНИЕ`, статусы подключения/загрузки/ошибки, версию и прогресс-бар `%`.
-- `tools/flash_all.ps1`, `tools/make_ota_data.py` — сборка/прошивка recovery + main и генерация otadata с выбором `ota_0`.
-- `partitions.csv` — `nvs 24K @0x9000`, `otadata 8K @0xf000`, `phy_init 4K @0x11000`, `recovery app/factory 0x120000 @0x20000`, `ota_0 app/ota_0 0x760000 @0x140000`, `ota_1 app/ota_1 0x760000 @0x8a0000`.
+- `recovery/` — отдельный минимальный проект recovery-прошивки (Wi‑Fi STA + HTTPS OTA завода + минимальный экран статуса/прогресса; ~920 КБ при лимите раздела 1.125 МБ); `recovery/main/main.cpp`, `recovery/main/recovery_ui.cpp/.h`, `recovery/main/Kconfig.projbuild`, `recovery/sdkconfig.defaults`, `recovery/version.txt` (`1.1.0`). Использует общий `../partitions.csv`, `components/uni_display_raw` (2 DMA буфера, 16 строк), PMU AXP2101 через I2C1 (GPIO15/14), компактный 5x7 шрифт (латиница + нужная кириллица), credentials из `settings` (`wifi_ssid_1/2`, `wifi_pass_1/2`, legacy), URL завода `https://otattcounter.ru/smartWatch_60hz.bin`; тестовое переопределение — NVS `settings/recovery_url`. Экран показывает `ВОССТАНОВЛЕНИЕ`, статусы подключения/загрузки/ошибки, версию и прогресс-бар `%`.
+- `tools/flash_all.ps1`, `tools/make_ota_data.py` — сборка/прошивка recovery + main и генерация otadata с выбором `ota_0`; `tools/flash_layout.ps1` — однократное обновление только таблицы разделов (`0x8000`) и recovery (`0x20000`) с сохранением NVS/otadata/слотов.
+- `partitions.csv` — `nvs 24K @0x9000`, `otadata 8K @0xf000`, `phy_init 4K @0x11000`, `diag data/0x40 56K @0x12000`, `recovery app/factory 0x120000 @0x20000`, `ota_0 app/ota_0 0x760000 @0x140000`, `ota_1 app/ota_1 0x760000 @0x8a0000`. `docs/DIAG_JOURNAL.md` — диагностический журнал и порядок раскатки.
 - `docs/RECOVERY_PARTITION.md` — обоснование постоянного recovery-раздела.
 - `docs/PROXY_APP.md` — обязательный runbook для Proxy (полный порт `Selector_proxy_app` из Brookesia).
 - `docs/selector_proxy.md` — серверная часть Proxy: `prx_1.bin`, 3x-ui, JSON, AES-ключ (UI-часть устарела, см. `docs/PROXY_APP.md`).
@@ -753,7 +754,12 @@ Wi-Fi OTA:
   коалесцированно сбрасывает хвост в NVS (`namespace crashlog`, без изменения
   `partitions.csv`). После падения/перезагрузки прошлый хвост поднимается с
   флагом `prev=true` + строка `RESET reason=...`. Panic-backtrace ROM не
-  перехватывается.
+  перехватывается. `PersistTail` v2 хранит версию/размер/CRC, читает старые
+  factory 24/80 и custom 12/64 по размеру blob, неизвестный формат не трогает.
+  Дополнительно `uni_diag_journal` пишет boot/ota/health/recovery-цепочку в
+  раздел `diag` и отправляет её тегами `BOOTLOG`/`HEALTH`/`RECOVERY` с
+  `boot_id` (префикс `b=<hex>`) в тех же сессиях ingest; после 2xx запись
+  помечается отправленной в `diag`. Подробности — `docs/DIAG_JOURNAL.md`.
 - **Передача логов — только по кнопке в CUST.** Сессия диагностики перед
   подключением сама вызывает `uni_wifi_init()`, поэтому Wi‑Fi поднимается
   независимо от того, открывали ли `WI-FI OTA` в этой загрузке:
@@ -812,11 +818,11 @@ Wi-Fi OTA:
   (`BOOT_CAPTURE_MAX_TRIES`), после чего флаг снимается, а логи остаются в
   NVS для ручной диагностики. Ручная «ДИАГНОСТИКА ЛОГОВ» работает как
   раньше (10 минут).
-- **Постоянный recovery (заводская 1.4.0):**
-  - Таблица разделов: `recovery` (`app/factory`, `0x20000`, `0x120000` = 1.125 МБ),
-    `ota_0` (`0x140000`, `0x760000`), `ota_1` (`0x8a0000`, `0x760000`).
-    `nvs/otadata/phy_init` остались на прежних адресах, поэтому NVS можно
-    сохранить при первичной прошивке через USB.
+- **Постоянный recovery (заводская 1.9.0 / recovery 1.1.0):**
+  - Таблица разделов: `diag` (`data/0x40`, `0x12000`, 56 КБ), `recovery`
+    (`app/factory`, `0x20000`, `0x120000` = 1.125 МБ), `ota_0` (`0x140000`,
+    `0x760000`), `ota_1` (`0x8a0000`, `0x760000`). `nvs/otadata/phy_init`
+    остались на прежних адресах; одноразовое обновление — `flash_layout.ps1`.
   - Recovery-проект `recovery/` собирает образ (`1.0.0`) с Wi‑Fi, HTTPS OTA и
     минимальным экраном статуса/прогресса (дисплей `uni_display_raw` 2×16 строк,
     PMU AXP2101, компактный 5x7 шрифт): читает сохранённые credentials из NVS
@@ -829,9 +835,11 @@ Wi-Fi OTA:
     `uni_recovery_health_init()`: при 2 сбросах `PANIC`/`INT_WDT`/`TASK_WDT`/
     `WDT` (в пределах 60 с стабильной работы) очищает `otadata` и уходит в
     factory recovery.
-  - `ota_validate_task` основной прошивки подтверждает образ через 10 с;
-    health-счётчик закрывает падения после подтверждения (bootloop/watchdog),
-    кнопка RECOVERY — сломанные Wi‑Fi/OTA при живом UI.
+  - `ota_validate_task` основной прошивки подтверждает образ через 10 с с
+    повторами `esp_ota_mark_app_valid_cancel_rollback()` и проверкой состояния
+    `VALID` (все попытки и ошибки пишутся в `diag`); health-счётчик закрывает
+    падения после подтверждения (bootloop/watchdog), кнопка RECOVERY — сломанные
+    Wi‑Fi/OTA при живом UI.
   - В `uni_wifi` проверка версии действует только внутри одного трека
     (`same_track && version_cmp <= 0` → `NO_UPDATE`): origin → custom можно
     ставить **любую** версию custom (включая старую), custom → origin ставит

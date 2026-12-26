@@ -69,6 +69,7 @@ extern "C" const uint8_t settings_icon_bin_start[] asm("_binary_settings_icon_bi
 #include <unistd.h>
 
 #include "uni_display_raw.h"
+#include "uni_diag_journal.h"
 
 static const char *UNI_UI_TAG = "UNI_UI";
 
@@ -3219,6 +3220,10 @@ static void ui_power_off(void)
     if (ui_rtc_sample_read(&rtc_state)) {
         ui_rtc_sample_log("power-off", &rtc_state);
     }
+    uni_diag_journal_logf('W', "BOOTLOG",
+                          "pmu shutdown screen=%d app=%d batt=%d%% %dmV",
+                          ui_screen, ui_app_index, ui_battery_pct,
+                          ui_battery_mv);
     ui_boot_off = true;
     ui_state_save();
     uni_display_raw_set_brightness(0);
