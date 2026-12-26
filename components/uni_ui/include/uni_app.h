@@ -175,5 +175,6 @@ int ui_slider_value_at(int x, int x0, int w, int min_value, int max_value,
                        int step);
 bool uni_ui_snapshot_scene(uni_scene::Scene *scene, uint16_t *dst, int stride);
 bool uni_ui_copy_current_frame(uint16_t *dst, int stride);
+bool uni_ui_swap_forward_start(uint32_t duration_ms);
 
 void ui_scroll_app_enter(ui_app_ctx_t *ctx);

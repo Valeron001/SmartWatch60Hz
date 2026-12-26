@@ -2124,6 +2124,9 @@ static bool ui_live_valid;
 static bool ui_back_active;
 static bool ui_back_vertical;
 static int ui_back_dx;
+static bool ui_fwd_active;
+static uint32_t ui_fwd_start_us;
+static uint32_t ui_fwd_duration_us;
 
 static bool ui_face_active;
 static bool ui_face_dragging;
@@ -2449,6 +2452,7 @@ static void ui_set_screen(int screen, int app)
     ui_screen = screen;
     ui_app_index = app;
     ui_live_valid = false;
+    ui_fwd_active = false;
     ui_app_touch_capture = false;
     ui_clear_damage();
     ui_aod = false;
@@ -3750,6 +3754,13 @@ static void ui_touch_system_screen(const uni_touch_sample_t &s,
 static void ui_touch_poll(void)
 {
     uni_touch_sample_t s;
+    if (ui_fwd_active) {
+        while (ui_touch_take(&s)) {
+        }
+        ui_app_touch_capture = false;
+        ui_touch_prev = false;
+        return;
+    }
     while (ui_touch_take(&s)) {
         ui_layout_pending = true;
         if (ui_screen == UI_SCREEN_LOCK) {
@@ -6865,6 +6876,65 @@ static void ui_frame_task(void *arg)
             }
         }
 
+        if (ui_fwd_active && ui_back_snap && ui_back_prev) {
+            if (te_ok && !uni_display_raw_wait_te(plan_te, 60)) {
+                te_ok = false;
+            }
+            const uint32_t now_us = ui_now_us();
+            const uint32_t elapsed = now_us - ui_fwd_start_us;
+            float t = ui_fwd_duration_us
+                          ? (float)elapsed / (float)ui_fwd_duration_us
+                          : 1.0f;
+            if (t > 1.0f) t = 1.0f;
+            const float ease = t * t * (3.0f - 2.0f * t);
+            const int shift = (int)((float)UI_W * ease + 0.5f);
+            const int split = UI_W - shift;
+            const uint32_t period = uni_display_raw_te_period()
+                                        ? uni_display_raw_te_period()
+                                        : 16650;
+            const uint32_t blank = uni_display_raw_te_blank();
+            const uint32_t te_rise = uni_display_raw_te_rise();
+            const float row_us =
+                (float)(period - blank) / (float)UI_H;
+            const uint32_t scan_start = te_rise + blank;
+            for (int b = 0; b < UI_NBANDS; b++) {
+                const int y = b * UI_BAND;
+                const int rows =
+                    (UI_H - y) < UI_BAND ? (UI_H - y) : UI_BAND;
+                uint16_t *dst = uni_display_raw_buffer();
+                for (int r = 0; r < rows; r++) {
+                    const int gy = y + r;
+                    const uint16_t *from =
+                        ui_back_snap + (size_t)gy * UI_W;
+                    const uint16_t *to =
+                        ui_back_prev + (size_t)gy * UI_W;
+                    uint16_t *d = dst + (size_t)r * UI_W;
+                    if (split > 0) {
+                        memcpy(d, from + shift, (size_t)split * 2);
+                    }
+                    if (shift > 0) {
+                        memcpy(d + split, to, (size_t)shift * 2);
+                    }
+                }
+                if (te_ok) {
+                    const uint32_t wait_t =
+                        scan_start +
+                        (uint32_t)((float)(y + rows) * row_us) + 40u;
+                    ui_wait_until(wait_t);
+                }
+                uni_display_raw_send(y, rows);
+            }
+            uni_display_raw_wait_idle();
+            plan_te = uni_display_raw_te_count() + 1;
+            if (elapsed >= ui_fwd_duration_us) {
+                ui_fwd_active = false;
+                ui_live_valid = false;
+                ui_mark_all();
+                uni_app_request_redraw();
+            }
+            continue;
+        }
+
         if (ui_back_active && ui_back_snap) {
             if (te_ok && !uni_display_raw_wait_te(plan_te, 60)) {
                 te_ok = false;
@@ -7166,6 +7236,30 @@ bool uni_ui_copy_current_frame(uint16_t *dst, int stride)
     }
     memset(dst, 0, (size_t)stride * UI_H * 2);
     ui_draw_snapshot_split(dst, 0, 0, UI_W - 1, 0, UI_H - 1, stride);
+    return true;
+}
+
+bool uni_ui_swap_forward_start(uint32_t duration_ms)
+{
+    if (ui_screen != UI_SCREEN_APP || !ui_back_snap || !ui_back_prev ||
+        !ui_live_frame || !ui_live_valid || ui_back_active ||
+        ui_face_active || ui_fwd_active) {
+        return false;
+    }
+    const size_t bytes = (size_t)UI_W * UI_H * 2;
+    /* from = current (parent) screen; to = new state rendered as snapshot. */
+    memcpy(ui_back_snap, ui_live_frame, bytes);
+    memset(ui_back_prev, 0, bytes);
+    ui_draw_snapshot_split(ui_back_prev, 0, 0, UI_W - 1, 0, UI_H - 1,
+                           UI_W);
+    if (duration_ms == 0) {
+        duration_ms = 260;
+    }
+    ui_fwd_active = true;
+    ui_fwd_start_us = ui_now_us();
+    ui_fwd_duration_us = duration_ms * 1000u;
+    ui_live_valid = false;
+    ui_full_redraw = false;
     return true;
 }
 

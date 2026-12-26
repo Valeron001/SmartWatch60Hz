@@ -143,6 +143,8 @@ constexpr int TWO_CONFIRM_X = 35;
 constexpr int TWO_CONFIRM_Y = 130;
 constexpr int TWO_CONFIRM_W = 340;
 constexpr int TWO_CONFIRM_H = 172;
+constexpr int TWO_SWIPE_MIN_PX = 60;
+constexpr uint32_t TWO_SWAP_ANIM_MS = 260;
 constexpr uint32_t FOB_PAUSE_US = 5u * 1000u * 1000u;
 constexpr uint32_t FOB_WON_WINDOW_US = 400u * 1000u;
 constexpr uint32_t FOB_HINT_US = 2000000u;
@@ -343,6 +345,8 @@ bool adv_anim_active;
 int adv_dots_state;
 uint16_t *game_back_underlay;
 uint16_t *two_back_underlay;
+bool game_parent_two_screen;
+bool two_reset_down;
 
 uint32_t phone_last_us;
 bool ble_was_connected;
@@ -1529,6 +1533,7 @@ void game_update_timers(uint32_t now_us)
 
 bool game_start()
 {
+    const bool from_two_screen = state.two_screen;
     if (!ttc_hid_two_ready()) {
         /* В режиме «2 пульта» игра доступна только с сохранённой привязкой
          * и двумя подключёнными пультами. */
@@ -1537,6 +1542,8 @@ bool game_start()
         state.two_screen = true;
         state.two_reset_confirm = false;
         state.press = Press::None;
+        game_parent_two_screen = false;
+        two_reset_down = false;
         ESP_LOGW(TTC_TAG, "game start blocked: two fobs are not ready");
         uni_app_request_redraw();
         return false;
@@ -1548,6 +1555,10 @@ bool game_start()
     if (game_back_underlay) {
         (void)uni_ui_copy_current_frame(game_back_underlay, SCREEN_W);
     }
+    state.two_screen = false;
+    state.two_reset_confirm = false;
+    two_reset_down = false;
+    game_parent_two_screen = from_two_screen;
     vibro_init();
     game_reset();
     adv_anim_reset();
@@ -1582,6 +1593,48 @@ bool game_start()
     return true;
 }
 
+/* Свайп справа налево на экране «Два пульта»: запуск игры с анимацией
+ * swap справа налево (новый игровой экран входит с правой стороны). */
+bool game_start_from_two_swap()
+{
+    if (!state.two_screen || !ttc_hid_two_ready()) {
+        return false;
+    }
+    if (!game_start()) {
+        return false;
+    }
+    if (!uni_ui_swap_forward_start(TWO_SWAP_ANIM_MS)) {
+        game_full_redraw();
+    }
+    return true;
+}
+
+/* Возврат из игры (back-свайп), если игра была запущена с экрана 2 пульта:
+ * остаёмся в режиме 2 пульта и показываем родительский экран настройки. */
+void game_return_to_two_screen()
+{
+    tt_counter_imu_stop();
+    adv_anim_reset();
+    uni_ttc_ble_set_conn_cb(nullptr);
+    uni_ttc_ble_set_mpu_auto_cb(nullptr);
+    uni_ttc_ble_set_config_cb(nullptr);
+    uni_ttc_ble_release();
+    ble_was_connected = false;
+    undo_msg_us = 0;
+    fob_error_until_us = 0;
+    cfg_pending = false;
+    vibro_off();
+    two_pending_won = false;
+    fob_pause_us = 0;
+    state.game = false;
+    state.press = Press::None;
+    state.two_reset_confirm = false;
+    state.two_screen = true;
+    game_parent_two_screen = false;
+    two_reset_down = false;
+    game_full_redraw();
+}
+
 void game_exit_to_menu()
 {
     tt_counter_imu_stop();
@@ -1601,6 +1654,8 @@ void game_exit_to_menu()
     state.press = Press::None;
     state.two_reset_confirm = false;
     state.two_screen = false;
+    game_parent_two_screen = false;
+    two_reset_down = false;
     /* При выходе из игрового экрана режим «2 пульта» снимается на ВЫКЛ.
      * Сохранённая привязка MAC при этом остаётся. */
     if (state.hid_mode == 2) {
@@ -3606,8 +3661,36 @@ bool modal_touch(int phase, int x, int y, int dx, int dy)
     return true;
 }
 
-bool two_fobs_touch(int phase, int x, int y)
+bool two_swipe_to_game(int dx, int dy)
 {
+    return dx <= -TWO_SWIPE_MIN_PX && abs(dx) > abs(dy);
+}
+
+bool two_fobs_touch(int phase, int x, int y, int dx, int dy)
+{
+    if (phase == UI_TOUCH_CANCEL) {
+        two_reset_down = false;
+        return true;
+    }
+    if (phase == UI_TOUCH_UP) {
+        if (two_reset_down) {
+            two_reset_down = false;
+            if (two_swipe_to_game(dx, dy)) {
+                (void)game_start_from_two_swap();
+            } else if (abs(dx) <= 24 && abs(dy) <= 24 &&
+                       inside(x, y, two_reset_rect()) &&
+                       (state.hid_map_valid ||
+                        !mac_is_zero(state.hid_pair_mac1))) {
+                state.two_reset_confirm = true;
+                game_full_redraw();
+            }
+            return true;
+        }
+        if (!state.two_reset_confirm && two_swipe_to_game(dx, dy)) {
+            (void)game_start_from_two_swap();
+        }
+        return true;
+    }
     if (phase != UI_TOUCH_DOWN) {
         return true;
     }
@@ -3668,8 +3751,7 @@ bool two_fobs_touch(int phase, int x, int y)
     }
     if (inside(x, y, two_reset_rect())) {
         if (state.hid_map_valid || !mac_is_zero(state.hid_pair_mac1)) {
-            state.two_reset_confirm = true;
-            game_full_redraw();
+            two_reset_down = true;
         }
         return true;
     }
@@ -3786,6 +3868,8 @@ void ui_ttcounter_app_enter(ui_app_ctx_t *ctx)
     settings_load();
     state.two_screen = false;
     state.two_reset_confirm = false;
+    game_parent_two_screen = false;
+    two_reset_down = false;
     hid_pair_reset();
     memset(fob_low, 0, sizeof(fob_low));
     fob_pub_valid = false;
@@ -3830,6 +3914,8 @@ void ui_ttcounter_app_exit(ui_app_ctx_t *ctx)
     uni_ttc_ble_shutdown();
     state.two_screen = false;
     state.two_reset_confirm = false;
+    game_parent_two_screen = false;
+    two_reset_down = false;
     state.modal = false;
     state.game = false;
     state.press = Press::None;
@@ -4017,7 +4103,7 @@ bool ui_ttcounter_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
         return game_touch(phase, x, y, dx, dy);
     }
     if (state.two_screen) {
-        return two_fobs_touch(phase, x, y);
+        return two_fobs_touch(phase, x, y, dx, dy);
     }
     if (state.modal) {
         return modal_touch(phase, x, y, dx, dy);
@@ -4029,7 +4115,11 @@ bool ui_ttcounter_app_back(ui_app_ctx_t *ctx)
 {
     (void)ctx;
     if (state.game) {
-        game_exit_to_menu();
+        if (game_parent_two_screen) {
+            game_return_to_two_screen();
+        } else {
+            game_exit_to_menu();
+        }
         return true;
     }
     if (state.two_screen) {
