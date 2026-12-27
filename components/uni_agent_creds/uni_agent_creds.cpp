@@ -95,41 +95,39 @@ bool ota_flash_busy()
     return st != UNI_WIFI_CONNECTING && st != UNI_WIFI_SCANNING;
 }
 
-bool nvs_save_field(nvs_handle_t h, const char *key, const char *value)
-{
-    return nvs_set_str(h, key, value ? value : "") == ESP_OK;
-}
-
 bool save_to_nvs(const uni_agent_creds_t *creds)
 {
     if (ota_flash_busy()) {
+        ESP_LOGW(TAG, "NVS save skipped: OTA owns flash");
         return false;
     }
     nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "NVS open failed: %s", esp_err_to_name(err));
         return false;
     }
-    bool ok = nvs_save_field(h, KEY_AGENT_ID, creds->agent_id);
-    if (ok) {
-        ok = nvs_save_field(h, KEY_AGENT_TOKEN, creds->token);
-    }
-    if (ok) {
-        ok = nvs_save_field(h, KEY_AGENT_URL, creds->agent_url);
-    }
-    if (ok) {
-        ok = nvs_save_field(h, KEY_DASH_USER, creds->dash_user);
-    }
-    if (ok) {
-        ok = nvs_save_field(h, KEY_DASH_PASS, creds->dash_pass);
-    }
-    if (ok) {
-        ok = nvs_save_field(h, KEY_PANEL_URL, creds->panel_url);
-    }
-    if (ok) {
-        ok = nvs_commit(h) == ESP_OK;
+    auto set_field = [&h, &err](const char *key, const char *value) {
+        if (err != ESP_OK) {
+            return;
+        }
+        err = nvs_set_str(h, key, value ? value : "");
+    };
+    set_field(KEY_AGENT_ID, creds->agent_id);
+    set_field(KEY_AGENT_TOKEN, creds->token);
+    set_field(KEY_AGENT_URL, creds->agent_url);
+    set_field(KEY_DASH_USER, creds->dash_user);
+    set_field(KEY_DASH_PASS, creds->dash_pass);
+    set_field(KEY_PANEL_URL, creds->panel_url);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
     }
     nvs_close(h);
-    return ok;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "NVS save failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    return true;
 }
 
 struct DownloadBuf {
@@ -431,6 +429,8 @@ extern "C" esp_err_t uni_agent_creds_download(const char *base_url,
     if (!decrypted || plain_len == 0) {
         memset(plain, 0, enc_len + 1);
         heap_caps_free(plain);
+        ESP_LOGW(TAG, "cr_agent decrypt failed (enc_len=%u)",
+                 (unsigned)enc_len);
         set_error(err_buf, err_len, "Ошибка расшифровки");
         return ESP_ERR_INVALID_STATE;
     }
@@ -439,6 +439,8 @@ extern "C" esp_err_t uni_agent_creds_download(const char *base_url,
     memset(plain, 0, enc_len + 1);
     heap_caps_free(plain);
     if (!root) {
+        ESP_LOGW(TAG, "cr_agent JSON parse failed (plain_len=%u)",
+                 (unsigned)plain_len);
         set_error(err_buf, err_len, "Ошибка формата данных");
         return ESP_ERR_INVALID_STATE;
     }
@@ -452,6 +454,7 @@ extern "C" esp_err_t uni_agent_creds_download(const char *base_url,
         device = find_device_entry(agents, mac);
     }
     if (!cJSON_IsObject(device)) {
+        ESP_LOGW(TAG, "cr_agent entry not found for MAC %s", mac);
         set_error(err_buf, err_len, "Нет данных для MAC часов");
         cJSON_Delete(root);
         return ESP_ERR_NOT_FOUND;
@@ -462,6 +465,7 @@ extern "C" esp_err_t uni_agent_creds_download(const char *base_url,
     const cJSON *j_panel = cJSON_GetObjectItemCaseSensitive(device, "panel");
     if (!cJSON_IsString(j_agent_id) || !j_agent_id->valuestring ||
         !cJSON_IsObject(j_dashboard) || !cJSON_IsObject(j_panel)) {
+        ESP_LOGW(TAG, "cr_agent entry structure invalid for MAC %s", mac);
         set_error(err_buf, err_len, "Неполные данные агента");
         cJSON_Delete(root);
         return ESP_ERR_INVALID_STATE;
@@ -473,6 +477,7 @@ extern "C" esp_err_t uni_agent_creds_download(const char *base_url,
     if (!cJSON_IsString(j_dash_url) || !j_dash_url->valuestring ||
         !cJSON_IsString(j_dash_user) || !j_dash_user->valuestring ||
         !cJSON_IsString(j_panel_url) || !j_panel_url->valuestring) {
+        ESP_LOGW(TAG, "cr_agent dashboard/panel fields invalid");
         set_error(err_buf, err_len, "Неполные данные агента");
         cJSON_Delete(root);
         return ESP_ERR_INVALID_STATE;
@@ -489,6 +494,7 @@ extern "C" esp_err_t uni_agent_creds_download(const char *base_url,
     copy_str(creds.panel_url, sizeof(creds.panel_url), j_panel_url->valuestring);
     if (!extract_query_param(j_dash_url->valuestring, "token",
                              creds.token, sizeof(creds.token))) {
+        ESP_LOGW(TAG, "cr_agent token missing or too long");
         set_error(err_buf, err_len, "В данных нет токена агента");
         uni_agent_creds_clear_struct(&creds);
         cJSON_Delete(root);

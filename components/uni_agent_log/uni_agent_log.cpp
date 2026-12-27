@@ -62,6 +62,7 @@ constexpr int RING_CAP = 192;
 constexpr int MSG_MAX = 160;
 constexpr int TAG_MAX = 16;
 constexpr int PERSIST_CAP = 24;
+constexpr int PERSIST_WRITE_CAP = 8;
 constexpr int PERSIST_MSG_MAX = 80;
 constexpr int PERSIST_TAG_MAX = 12;
 constexpr uint16_t PERSIST_V2_VERSION = 2;
@@ -70,6 +71,8 @@ constexpr size_t PERSIST_LINE_SIZE =
     4 + 1 + PERSIST_TAG_MAX + PERSIST_MSG_MAX; /* 97 */
 constexpr size_t PERSIST_V2_MAX_SIZE =
     PERSIST_HEADER_SIZE + (size_t)PERSIST_CAP * PERSIST_LINE_SIZE;
+constexpr size_t PERSIST_V2_WRITE_SIZE =
+    PERSIST_HEADER_SIZE + (size_t)PERSIST_WRITE_CAP * PERSIST_LINE_SIZE;
 /* Legacy in-memory structs as written by older firmware (xtensa ABI):
  * factory: 24 lines, 80-byte msg, 12-byte tag -> 100-byte stride;
  * custom:  12 lines, 64-byte msg, 12-byte tag -> 84-byte stride. */
@@ -156,6 +159,7 @@ bool s_keepalive_held;
 uint32_t s_batch_seq = 1;
 uint32_t s_last_send_ms;
 bool s_persist_locked; /* unknown blob format: never overwrite it */
+bool s_persist_compact; /* old larger tail loaded; rewrite compact v2 */
 
 uint32_t now_ms()
 {
@@ -426,6 +430,9 @@ void load_prev_tail()
                     } else {
                         ESP_LOGI(TAG, "persist tail loaded size=%u count=%d",
                                  (unsigned)size, s_prev_count);
+                        if (size > PERSIST_V2_WRITE_SIZE) {
+                            s_persist_compact = true;
+                        }
                     }
                 } else if (err != ESP_ERR_NVS_NOT_FOUND &&
                            err != ESP_ERR_NVS_INVALID_LENGTH &&
@@ -462,16 +469,17 @@ void flush_nvs_if_due(bool force)
         uni_wifi_get_state() == UNI_WIFI_OTA_RUNNING) {
         return;
     }
-    if (!s_dirty || s_persist_locked) {
+    if ((!s_dirty && !s_persist_compact) || s_persist_locked) {
         return;
     }
     const uint32_t now = now_ms();
     const uint32_t interval = s_boot_capture ? BOOT_NVS_FLUSH_INTERVAL_MS
                                              : NVS_FLUSH_INTERVAL_MS;
-    if (!force && now - s_last_flush_ms < interval) {
+    if (!force && !s_persist_compact &&
+        now - s_last_flush_ms < interval) {
         return;
     }
-    uint8_t *out = (uint8_t *)heap_caps_calloc(1, PERSIST_V2_MAX_SIZE,
+    uint8_t *out = (uint8_t *)heap_caps_calloc(1, PERSIST_V2_WRITE_SIZE,
                                                 MALLOC_CAP_SPIRAM);
     if (!out) {
         return;
@@ -479,7 +487,18 @@ void flush_nvs_if_due(bool force)
     size_t total = 0;
     suspend_begin();
     if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-        const int take = s_count < PERSIST_CAP ? s_count : PERSIST_CAP;
+        /* Keep the NVS blob small: it must fit in one page, otherwise the
+         * 24 KB NVS partition fills up and Wi-Fi/agent settings can no longer
+         * be stored. Legacy tails (up to 24 lines) remain readable on load. */
+        const int take =
+            s_count < PERSIST_WRITE_CAP ? s_count : PERSIST_WRITE_CAP;
+        if (take == 0) {
+            /* Do not overwrite a loaded previous tail with an empty blob. */
+            xSemaphoreGive(s_mutex);
+            heap_caps_free(out);
+            suspend_end();
+            return;
+        }
         total = PERSIST_HEADER_SIZE + (size_t)take * PERSIST_LINE_SIZE;
         put_u32le(out + 0, 0x41474C47);
         put_u16le(out + 4, PERSIST_V2_VERSION);
@@ -509,10 +528,23 @@ void flush_nvs_if_due(bool force)
         }
         nvs_handle_t h;
         if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-            if (nvs_set_blob(h, NVS_KEY, out, total) == ESP_OK) {
-                nvs_commit(h);
-                s_dirty = false;
-                s_last_flush_ms = now;
+            esp_err_t err = nvs_set_blob(h, NVS_KEY, out, total);
+            if (err == ESP_ERR_NVS_NOT_ENOUGH_SPACE) {
+                /* Free the old large blob first, then write the compact one. */
+                (void)nvs_erase_key(h, NVS_KEY);
+                (void)nvs_commit(h);
+                err = nvs_set_blob(h, NVS_KEY, out, total);
+            }
+            if (err == ESP_OK) {
+                err = nvs_commit(h);
+                if (err == ESP_OK) {
+                    s_dirty = false;
+                    s_persist_compact = false;
+                    s_last_flush_ms = now;
+                }
+            } else {
+                ESP_LOGW(TAG, "persist tail write failed: %s (size=%u)",
+                         esp_err_to_name(err), (unsigned)total);
             }
             nvs_close(h);
         }
