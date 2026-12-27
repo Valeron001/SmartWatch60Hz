@@ -13,6 +13,16 @@ uint32_t ui_ttcounter_app_idle_timeout(ui_app_ctx_t *ctx);
 bool ui_ttcounter_app_idle(ui_app_ctx_t *ctx);
 void ui_generic_app_layout(ui_app_ctx_t *ctx);
 
+void ui_agent_app_enter(ui_app_ctx_t *ctx);
+void ui_agent_app_exit(ui_app_ctx_t *ctx);
+void ui_agent_app_layout(ui_app_ctx_t *ctx);
+bool ui_agent_app_tap(ui_app_ctx_t *ctx, uint16_t id, int x, int y);
+bool ui_agent_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
+                        int x, int y, int dx, int dy);
+bool ui_agent_app_back(ui_app_ctx_t *ctx);
+uint32_t ui_agent_app_idle_timeout(ui_app_ctx_t *ctx);
+bool ui_agent_app_idle(ui_app_ctx_t *ctx);
+
 void ui_wifi_app_enter(ui_app_ctx_t *ctx);
 void ui_wifi_app_exit(ui_app_ctx_t *ctx);
 void ui_wifi_app_layout(ui_app_ctx_t *ctx);
@@ -71,8 +81,11 @@ const ui_app_t UI_APPS[] = {
      ui_settings_app_back_priority},
     {"selector", "PRX", "SELECTOR", UI_COLOR_PURPLE, UI_APP_FLAG_CACHE,
      nullptr, nullptr, ui_generic_app_layout, nullptr, nullptr, nullptr, nullptr},
-    {"agent", "AI", "AGENT AI", UI_COLOR_CYAN, UI_APP_FLAG_CACHE,
-     nullptr, nullptr, ui_generic_app_layout, nullptr, nullptr, nullptr, nullptr},
+    {"agent", "AI", "AGENT AI", UI_COLOR_CYAN, 0,
+     ui_agent_app_enter, ui_agent_app_exit, ui_agent_app_layout,
+     ui_agent_app_tap, nullptr, nullptr, ui_agent_app_touch,
+     ui_agent_app_back, nullptr, nullptr, ui_agent_app_idle_timeout,
+     ui_agent_app_idle},
     {"wifi", "WIFI", "WI-FI OTA", UI_COLOR_YELLOW, UI_APP_FLAG_BACK_ANIM,
      ui_wifi_app_enter, ui_wifi_app_exit, ui_wifi_app_layout, nullptr,
      nullptr, nullptr, ui_wifi_app_touch, ui_wifi_app_back,
