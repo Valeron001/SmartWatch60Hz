@@ -58,6 +58,7 @@ char stub_text[96];
 char qr_data[UNI_AGENT_URL_MAX + 64];
 bool qr_dashboard = false;
 uint16_t *qr_pixels = nullptr;
+uint16_t *back_underlay = nullptr;
 uni_scene::Node busy_label = 0;
 char busy_label_text[96];
 
@@ -89,6 +90,28 @@ void free_qr_pixels()
     if (qr_pixels) {
         heap_caps_free(qr_pixels);
         qr_pixels = nullptr;
+    }
+}
+
+void free_back_underlay()
+{
+    if (back_underlay) {
+        heap_caps_free(back_underlay);
+        back_underlay = nullptr;
+    }
+}
+
+void capture_back_underlay()
+{
+    if (!scene) {
+        return;
+    }
+    if (!back_underlay) {
+        back_underlay = (uint16_t *)heap_caps_malloc(
+            (size_t)SCREEN_W * SCREEN_H * 2, MALLOC_CAP_SPIRAM);
+    }
+    if (back_underlay) {
+        (void)uni_ui_snapshot_scene(scene, back_underlay, SCREEN_W);
     }
 }
 
@@ -708,6 +731,17 @@ void apply_pending_screen()
     }
     pending_screen_set = false;
     const Screen target = pending_screen;
+    const bool menu_parent_target =
+        target == Screen::Qr || target == Screen::Confirm ||
+        target == Screen::Stub || target == Screen::Contactor;
+    if (menu_parent_target && screen == Screen::Menu) {
+        /* Remember the menu frame so the back-swipe animation reveals it
+         * instead of the launcher. */
+        capture_back_underlay();
+    } else if (target == Screen::Main || target == Screen::Busy ||
+               target == Screen::Menu) {
+        free_back_underlay();
+    }
     destroy_scene_only();
 
     if (target == Screen::Qr) {
@@ -745,6 +779,7 @@ void ui_agent_app_enter(ui_app_ctx_t *ctx)
 {
     (void)ctx;
     free_qr_pixels();
+    free_back_underlay();
     destroy_scene_only();
     uni_agent_creds_clear_struct(&creds);
     uni_agent_creds_clear_struct(&s_task_creds);
@@ -783,6 +818,7 @@ void ui_agent_app_exit(ui_app_ctx_t *ctx)
         s_task_running = false;
     }
     free_qr_pixels();
+    free_back_underlay();
     destroy_scene_only();
     uni_qr_deinit();
     uni_wifi_stop();
@@ -851,6 +887,19 @@ bool ui_agent_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
         uni_app_request_redraw();
     }
     return handled;
+}
+
+bool ui_agent_app_back_priority(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    return screen == Screen::Contactor || screen == Screen::Confirm ||
+           screen == Screen::Stub;
+}
+
+const uint16_t *ui_agent_app_back_underlay(ui_app_ctx_t *ctx)
+{
+    (void)ctx;
+    return back_underlay;
 }
 
 bool ui_agent_app_back(ui_app_ctx_t *ctx)
