@@ -23,8 +23,6 @@ constexpr int SCREEN_H = 502;
 constexpr int HEADER_H = 36;
 constexpr uint32_t MAIN_IDLE_MS = 25 * 1000;
 constexpr uint32_t QR_IDLE_MS = 45 * 1000;
-constexpr const char *CONTACTOR_NOTIFY_APK_URL =
-    "https://otattcounter.ru/contactorNotify-release.apk";
 
 constexpr uint16_t COLOR_BG = ui_color_be(10, 31, 68);
 constexpr uint16_t COLOR_BUTTON = ui_color_be(32, 150, 186);
@@ -50,6 +48,7 @@ Screen screen = Screen::Main;
 Screen pending_screen = Screen::Main;
 bool pending_screen_set = false;
 Screen error_back_screen = Screen::Main;
+Screen stub_back_screen = Screen::Menu;
 
 uni_agent_creds_t creds;
 bool wifi_creds_present = false;
@@ -59,6 +58,7 @@ char qr_data[UNI_AGENT_URL_MAX + 64];
 bool qr_dashboard = false;
 uint16_t *qr_pixels = nullptr;
 uint16_t *back_underlay = nullptr;
+uint16_t *stub_underlay = nullptr;
 uni_scene::Node busy_label = 0;
 char busy_label_text[96];
 
@@ -93,25 +93,25 @@ void free_qr_pixels()
     }
 }
 
-void free_back_underlay()
+void free_underlay(uint16_t **underlay)
 {
-    if (back_underlay) {
-        heap_caps_free(back_underlay);
-        back_underlay = nullptr;
+    if (underlay && *underlay) {
+        heap_caps_free(*underlay);
+        *underlay = nullptr;
     }
 }
 
-void capture_back_underlay()
+void capture_underlay(uint16_t **underlay)
 {
-    if (!scene) {
+    if (!scene || !underlay) {
         return;
     }
-    if (!back_underlay) {
-        back_underlay = (uint16_t *)heap_caps_malloc(
+    if (!*underlay) {
+        *underlay = (uint16_t *)heap_caps_malloc(
             (size_t)SCREEN_W * SCREEN_H * 2, MALLOC_CAP_SPIRAM);
     }
-    if (back_underlay) {
-        (void)uni_ui_snapshot_scene(scene, back_underlay, SCREEN_W);
+    if (*underlay) {
+        (void)uni_ui_snapshot_scene(scene, *underlay, SCREEN_W);
     }
 }
 
@@ -253,44 +253,6 @@ void on_menu_refresh_action()
     uni_app_request_redraw();
 }
 
-bool build_contactor_token_qr()
-{
-    if (!creds.panel_url[0] || !creds.agent_id[0]) {
-        return false;
-    }
-    char base_url[UNI_AGENT_URL_MAX] = {};
-    snprintf(base_url, sizeof(base_url), "%s", creds.panel_url);
-    char *ui = strstr(base_url, "/ui/");
-    if (ui) {
-        *ui = '\0';
-    }
-    char token[UNI_AGENT_TOKEN_MAX] = {};
-    const char *q = strchr(creds.panel_url, '?');
-    bool found = false;
-    while (q) {
-        q++;
-        if (strncmp(q, "token=", 6) == 0) {
-            q += 6;
-            const char *end = strchr(q, '&');
-            const size_t n = end ? (size_t)(end - q) : strlen(q);
-            if (n > 0 && n < sizeof(token)) {
-                memcpy(token, q, n);
-                token[n] = '\0';
-                found = true;
-            }
-            break;
-        }
-        q = strchr(q, '&');
-    }
-    if (!found || !base_url[0]) {
-        return false;
-    }
-    snprintf(qr_data, sizeof(qr_data),
-             "{\"base_url\":\"%s\",\"agent_id\":\"%s\",\"agent_id_token\":\"%s\"}",
-             base_url, creds.agent_id, token);
-    return true;
-}
-
 void build_menu_screen(uni_scene::Node root)
 {
     add_header(root, "Hermes Agent");
@@ -354,6 +316,14 @@ void build_menu_screen(uni_scene::Node root)
     }
 }
 
+void show_contactor_stub()
+{
+    snprintf(stub_text, sizeof(stub_text), "Заглушка");
+    stub_back_screen = Screen::Contactor;
+    request_screen(Screen::Stub);
+    uni_app_request_redraw();
+}
+
 void build_contactor_screen(uni_scene::Node root)
 {
     add_header(root, "App Contactor Android");
@@ -362,11 +332,7 @@ void build_contactor_screen(uni_scene::Node root)
                [](void *, uni_scene::Node, uni_scene::EventCode code,
                   int, int, int) {
                    if (code == uni_scene::EventCode::Clicked) {
-                       snprintf(qr_data, sizeof(qr_data), "%s",
-                                CONTACTOR_NOTIFY_APK_URL);
-                       qr_dashboard = false;
-                       request_screen(Screen::Qr);
-                       uni_app_request_redraw();
+                       show_contactor_stub();
                    }
                    return true;
                },
@@ -376,15 +342,7 @@ void build_contactor_screen(uni_scene::Node root)
                [](void *, uni_scene::Node, uni_scene::EventCode code,
                   int, int, int) {
                    if (code == uni_scene::EventCode::Clicked) {
-                       if (!build_contactor_token_qr()) {
-                           show_error(Screen::Contactor,
-                                      "Contactor credentials не найдены");
-                           uni_app_request_redraw();
-                           return true;
-                       }
-                       qr_dashboard = false;
-                       request_screen(Screen::Qr);
-                       uni_app_request_redraw();
+                       show_contactor_stub();
                    }
                    return true;
                },
@@ -509,13 +467,13 @@ void build_confirm_screen(uni_scene::Node root)
 
 void build_stub_screen(uni_scene::Node root)
 {
-    add_header(root, "Hermes Agent");
+    add_header(root, "App Contactor Android");
     add_label(root, {16, 120, SCREEN_W - 32, 190}, stub_text, COLOR_TEXT, true);
     add_button(root, {20, 360, SCREEN_W - 40, 72}, "Назад", COLOR_BUTTON,
                [](void *, uni_scene::Node, uni_scene::EventCode code,
                   int, int, int) {
                    if (code == uni_scene::EventCode::Clicked) {
-                       request_screen(Screen::Menu);
+                       request_screen(stub_back_screen);
                        uni_app_request_redraw();
                    }
                    return true;
@@ -731,16 +689,21 @@ void apply_pending_screen()
     }
     pending_screen_set = false;
     const Screen target = pending_screen;
-    const bool menu_parent_target =
-        target == Screen::Qr || target == Screen::Confirm ||
-        target == Screen::Stub || target == Screen::Contactor;
-    if (menu_parent_target && screen == Screen::Menu) {
+    if (screen == Screen::Menu &&
+        (target == Screen::Qr || target == Screen::Confirm ||
+         target == Screen::Contactor)) {
         /* Remember the menu frame so the back-swipe animation reveals it
          * instead of the launcher. */
-        capture_back_underlay();
+        capture_underlay(&back_underlay);
+    } else if (screen == Screen::Contactor && target == Screen::Stub) {
+        /* Stub returns to the Contactor submenu. */
+        capture_underlay(&stub_underlay);
     } else if (target == Screen::Main || target == Screen::Busy ||
                target == Screen::Menu) {
-        free_back_underlay();
+        free_underlay(&back_underlay);
+        free_underlay(&stub_underlay);
+    } else if (target == Screen::Contactor && screen == Screen::Stub) {
+        free_underlay(&stub_underlay);
     }
     destroy_scene_only();
 
@@ -779,7 +742,8 @@ void ui_agent_app_enter(ui_app_ctx_t *ctx)
 {
     (void)ctx;
     free_qr_pixels();
-    free_back_underlay();
+    free_underlay(&back_underlay);
+    free_underlay(&stub_underlay);
     destroy_scene_only();
     uni_agent_creds_clear_struct(&creds);
     uni_agent_creds_clear_struct(&s_task_creds);
@@ -793,6 +757,7 @@ void ui_agent_app_enter(ui_app_ctx_t *ctx)
     qr_data[0] = '\0';
     qr_dashboard = false;
     error_back_screen = Screen::Main;
+    stub_back_screen = Screen::Menu;
 
     (void)uni_wifi_init();
     wifi_creds_present = uni_wifi_has_credentials();
@@ -818,7 +783,8 @@ void ui_agent_app_exit(ui_app_ctx_t *ctx)
         s_task_running = false;
     }
     free_qr_pixels();
-    free_back_underlay();
+    free_underlay(&back_underlay);
+    free_underlay(&stub_underlay);
     destroy_scene_only();
     uni_qr_deinit();
     uni_wifi_stop();
@@ -852,8 +818,12 @@ bool ui_agent_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
             uni_app_request_launcher();
             return true;
         }
-        if (screen == Screen::Contactor || screen == Screen::Stub ||
-            screen == Screen::Confirm) {
+        if (screen == Screen::Stub) {
+            request_screen(stub_back_screen);
+            apply_pending_screen();
+            return true;
+        }
+        if (screen == Screen::Contactor || screen == Screen::Confirm) {
             request_screen(Screen::Menu);
             apply_pending_screen();
             return true;
@@ -899,7 +869,7 @@ bool ui_agent_app_back_priority(ui_app_ctx_t *ctx)
 const uint16_t *ui_agent_app_back_underlay(ui_app_ctx_t *ctx)
 {
     (void)ctx;
-    return back_underlay;
+    return screen == Screen::Stub ? stub_underlay : back_underlay;
 }
 
 bool ui_agent_app_back(ui_app_ctx_t *ctx)
@@ -910,9 +880,12 @@ bool ui_agent_app_back(ui_app_ctx_t *ctx)
         return true;
     case Screen::Qr:
     case Screen::Confirm:
-    case Screen::Stub:
     case Screen::Contactor:
         request_screen(Screen::Menu);
+        apply_pending_screen();
+        return true;
+    case Screen::Stub:
+        request_screen(stub_back_screen);
         apply_pending_screen();
         return true;
     case Screen::Error:
