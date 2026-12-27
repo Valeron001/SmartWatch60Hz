@@ -60,6 +60,7 @@ bool qr_dashboard = false;
 uint16_t *qr_pixels = nullptr;
 uni_scene::Node busy_label = 0;
 char busy_label_text[96];
+bool gesture_swipe_handled = false;
 
 volatile bool s_app_active = false;
 volatile bool s_task_running = false;
@@ -757,6 +758,7 @@ void ui_agent_app_enter(ui_app_ctx_t *ctx)
     stub_text[0] = '\0';
     qr_data[0] = '\0';
     qr_dashboard = false;
+    gesture_swipe_handled = false;
     error_back_screen = Screen::Main;
 
     (void)uni_wifi_init();
@@ -810,19 +812,31 @@ bool ui_agent_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
     if (screen == Screen::Qr) {
         return false;
     }
+    if (phase == UI_TOUCH_DOWN) {
+        gesture_swipe_handled = false;
+    }
+    if (gesture_swipe_handled) {
+        /* Consume the rest of the current gesture after a screen change, so a
+         * swipe from an intermediate screen cannot immediately trigger a
+         * second back action (Menu -> Launcher). */
+        return true;
+    }
     /* Allow right-swipe back even when the gesture starts on a button. */
     if (phase == UI_TOUCH_MOVE && dx > 60 && abs(dx) > abs(dy)) {
         if (screen == Screen::Menu) {
+            gesture_swipe_handled = true;
             uni_app_request_launcher();
             return true;
         }
         if (screen == Screen::Contactor || screen == Screen::Stub ||
             screen == Screen::Confirm) {
+            gesture_swipe_handled = true;
             request_screen(Screen::Menu);
             apply_pending_screen();
             return true;
         }
         if (screen == Screen::Error) {
+            gesture_swipe_handled = true;
             request_screen(error_back_screen);
             apply_pending_screen();
             return true;
