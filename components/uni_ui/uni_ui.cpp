@@ -2128,6 +2128,7 @@ static int ui_back_dx;
 static bool ui_fwd_active;
 static uint32_t ui_fwd_start_us;
 static uint32_t ui_fwd_duration_us;
+static volatile bool ui_launcher_requested;
 
 static bool ui_face_active;
 static bool ui_face_dragging;
@@ -2304,6 +2305,11 @@ void uni_app_request_redraw(void)
 {
     ui_layout_pending = true;
     ui_relayout_requested = true;
+}
+
+void uni_app_request_launcher(void)
+{
+    ui_launcher_requested = true;
 }
 
 void uni_app_request_damage(int x0, int y0, int x1, int y1)
@@ -6839,6 +6845,12 @@ static void ui_frame_task(void *arg)
         ui_rtc_monitor_tick();
         ui_lock_poll_request();
         ui_touch_poll();
+        if (ui_launcher_requested) {
+            ui_launcher_requested = false;
+            if (ui_screen == UI_SCREEN_APP) {
+                ui_set_screen(UI_SCREEN_LAUNCHER, 0);
+            }
+        }
         if (ui_screen == UI_SCREEN_LOCK) {
             (void)uni_ui_pwr_event();
             if (ui_payticket_tick()) {

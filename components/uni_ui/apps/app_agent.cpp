@@ -23,6 +23,8 @@ constexpr int SCREEN_H = 502;
 constexpr int HEADER_H = 36;
 constexpr uint32_t MAIN_IDLE_MS = 25 * 1000;
 constexpr uint32_t QR_IDLE_MS = 45 * 1000;
+constexpr const char *CONTACTOR_NOTIFY_APK_URL =
+    "https://otattcounter.ru/contactorNotify-release.apk";
 
 constexpr uint16_t COLOR_BG = ui_color_be(10, 31, 68);
 constexpr uint16_t COLOR_BUTTON = ui_color_be(32, 150, 186);
@@ -40,6 +42,7 @@ enum class Screen : uint8_t {
     Qr,
     Confirm,
     Stub,
+    Contactor,
 };
 
 uni_scene::Scene *scene = nullptr;
@@ -192,7 +195,7 @@ void build_main_screen(uni_scene::Node root)
                COLOR_BUTTON,
                [](void *, uni_scene::Node, uni_scene::EventCode code,
                   int, int, int) {
-                   if (code == uni_scene::EventCode::Pressed) {
+                   if (code == uni_scene::EventCode::Clicked) {
                        request_screen(Screen::Busy);
                        uni_app_request_redraw();
                    }
@@ -212,7 +215,7 @@ void build_error_screen(uni_scene::Node root)
     add_button(root, {20, 400, SCREEN_W - 40, 72}, "Назад", COLOR_BUTTON,
                [](void *, uni_scene::Node, uni_scene::EventCode code,
                   int, int, int) {
-                   if (code == uni_scene::EventCode::Pressed) {
+                   if (code == uni_scene::EventCode::Clicked) {
                        request_screen(error_back_screen);
                        uni_app_request_redraw();
                    }
@@ -221,29 +224,72 @@ void build_error_screen(uni_scene::Node root)
                nullptr);
 }
 
+void on_menu_refresh_action()
+{
+    request_screen(Screen::Confirm);
+    uni_app_request_redraw();
+}
+
+bool build_contactor_token_qr()
+{
+    if (!creds.panel_url[0] || !creds.agent_id[0]) {
+        return false;
+    }
+    char base_url[UNI_AGENT_URL_MAX] = {};
+    snprintf(base_url, sizeof(base_url), "%s", creds.panel_url);
+    char *ui = strstr(base_url, "/ui/");
+    if (ui) {
+        *ui = '\0';
+    }
+    char token[UNI_AGENT_TOKEN_MAX] = {};
+    const char *q = strchr(creds.panel_url, '?');
+    bool found = false;
+    while (q) {
+        q++;
+        if (strncmp(q, "token=", 6) == 0) {
+            q += 6;
+            const char *end = strchr(q, '&');
+            const size_t n = end ? (size_t)(end - q) : strlen(q);
+            if (n > 0 && n < sizeof(token)) {
+                memcpy(token, q, n);
+                token[n] = '\0';
+                found = true;
+            }
+            break;
+        }
+        q = strchr(q, '&');
+    }
+    if (!found || !base_url[0]) {
+        return false;
+    }
+    snprintf(qr_data, sizeof(qr_data),
+             "{\"base_url\":\"%s\",\"agent_id\":\"%s\",\"agent_id_token\":\"%s\"}",
+             base_url, creds.agent_id, token);
+    return true;
+}
+
 void build_menu_screen(uni_scene::Node root)
 {
     add_header(root, "Hermes Agent");
     static const char *const labels[5] = {
-        "Скачать Contactor_Notify",
+        "App Contactor Android",
         "Панель Управления",
         "Дашборд",
-        "Contactor Token",
-        "Обновить данные сервера",
+        "Обновить",
+        "Назад",
     };
     for (int i = 0; i < 5; ++i) {
         const int y = 44 + i * 84;
-        add_button(root, {20, y, SCREEN_W - 40, 74}, labels[i], COLOR_BUTTON,
+        add_button(root, {20, y, SCREEN_W - 40, 74}, labels[i],
+                   i == 4 ? COLOR_DANGER : COLOR_BUTTON,
                    [](void *user, uni_scene::Node, uni_scene::EventCode code,
                       int, int, int) {
-                       if (code != uni_scene::EventCode::Pressed) {
+                       if (code != uni_scene::EventCode::Clicked) {
                            return true;
                        }
                        const int idx = (int)(intptr_t)user;
                        if (idx == 0) {
-                           snprintf(stub_text, sizeof(stub_text),
-                                    "Contactor_Notify\n\nЗаглушка");
-                           request_screen(Screen::Stub);
+                           request_screen(Screen::Contactor);
                            uni_app_request_redraw();
                        } else if (idx == 1) {
                            if (!creds.panel_url[0]) {
@@ -275,18 +321,61 @@ void build_menu_screen(uni_scene::Node root)
                            request_screen(Screen::Qr);
                            uni_app_request_redraw();
                        } else if (idx == 3) {
-                           snprintf(stub_text, sizeof(stub_text),
-                                    "Contactor Token\n\nЗаглушка");
-                           request_screen(Screen::Stub);
-                           uni_app_request_redraw();
+                           on_menu_refresh_action();
                        } else if (idx == 4) {
-                           request_screen(Screen::Confirm);
-                           uni_app_request_redraw();
+                           uni_app_request_launcher();
                        }
                        return true;
                    },
                    (void *)(intptr_t)i);
     }
+}
+
+void build_contactor_screen(uni_scene::Node root)
+{
+    add_header(root, "App Contactor Android");
+    add_button(root, {20, 78, SCREEN_W - 40, 78},
+               "Скачать Contactor_Notify", COLOR_BUTTON,
+               [](void *, uni_scene::Node, uni_scene::EventCode code,
+                  int, int, int) {
+                   if (code == uni_scene::EventCode::Clicked) {
+                       snprintf(qr_data, sizeof(qr_data), "%s",
+                                CONTACTOR_NOTIFY_APK_URL);
+                       qr_dashboard = false;
+                       request_screen(Screen::Qr);
+                       uni_app_request_redraw();
+                   }
+                   return true;
+               },
+               nullptr);
+    add_button(root, {20, 174, SCREEN_W - 40, 78}, "Contactor Token",
+               COLOR_BUTTON,
+               [](void *, uni_scene::Node, uni_scene::EventCode code,
+                  int, int, int) {
+                   if (code == uni_scene::EventCode::Clicked) {
+                       if (!build_contactor_token_qr()) {
+                           show_error(Screen::Contactor,
+                                      "Contactor credentials не найдены");
+                           uni_app_request_redraw();
+                           return true;
+                       }
+                       qr_dashboard = false;
+                       request_screen(Screen::Qr);
+                       uni_app_request_redraw();
+                   }
+                   return true;
+               },
+               nullptr);
+    add_button(root, {20, 390, SCREEN_W - 40, 72}, "Назад", COLOR_DANGER,
+               [](void *, uni_scene::Node, uni_scene::EventCode code,
+                  int, int, int) {
+                   if (code == uni_scene::EventCode::Clicked) {
+                       request_screen(Screen::Menu);
+                       uni_app_request_redraw();
+                   }
+                   return true;
+               },
+               nullptr);
 }
 
 bool prepare_qr_image(const char *text, bool dashboard)
@@ -357,7 +446,7 @@ void build_confirm_screen(uni_scene::Node root)
     add_button(root, {24, 342, 170, 70}, "Да", COLOR_DANGER,
                [](void *user, uni_scene::Node, uni_scene::EventCode code,
                   int, int, int) {
-                   if (code != uni_scene::EventCode::Pressed) {
+                   if (code != uni_scene::EventCode::Clicked) {
                        return true;
                    }
                    const int choice = (int)(intptr_t)user;
@@ -382,7 +471,7 @@ void build_confirm_screen(uni_scene::Node root)
     add_button(root, {SCREEN_W - 24 - 170, 342, 170, 70}, "Нет", COLOR_BUTTON,
                [](void *user, uni_scene::Node, uni_scene::EventCode code,
                   int, int, int) {
-                   if (code != uni_scene::EventCode::Pressed) {
+                   if (code != uni_scene::EventCode::Clicked) {
                        return true;
                    }
                    const int choice = (int)(intptr_t)user;
@@ -402,7 +491,7 @@ void build_stub_screen(uni_scene::Node root)
     add_button(root, {20, 360, SCREEN_W - 40, 72}, "Назад", COLOR_BUTTON,
                [](void *, uni_scene::Node, uni_scene::EventCode code,
                   int, int, int) {
-                   if (code == uni_scene::EventCode::Pressed) {
+                   if (code == uni_scene::EventCode::Clicked) {
                        request_screen(Screen::Menu);
                        uni_app_request_redraw();
                    }
@@ -427,6 +516,7 @@ void build_screen()
     case Screen::Qr: build_qr_screen(root); break;
     case Screen::Confirm: build_confirm_screen(root); break;
     case Screen::Stub: build_stub_screen(root); break;
+    case Screen::Contactor: build_contactor_screen(root); break;
     }
 }
 
@@ -717,7 +807,28 @@ bool ui_agent_app_touch(ui_app_ctx_t *ctx, int phase, uint16_t id,
                         int x, int y, int dx, int dy)
 {
     (void)ctx;
-    if (screen == Screen::Qr || !scene) {
+    if (screen == Screen::Qr) {
+        return false;
+    }
+    /* Allow right-swipe back even when the gesture starts on a button. */
+    if (phase == UI_TOUCH_MOVE && dx > 60 && abs(dx) > abs(dy)) {
+        if (screen == Screen::Menu) {
+            uni_app_request_launcher();
+            return true;
+        }
+        if (screen == Screen::Contactor || screen == Screen::Stub ||
+            screen == Screen::Confirm) {
+            request_screen(Screen::Menu);
+            apply_pending_screen();
+            return true;
+        }
+        if (screen == Screen::Error) {
+            request_screen(error_back_screen);
+            apply_pending_screen();
+            return true;
+        }
+    }
+    if (!scene) {
         return false;
     }
     uni_scene::TouchPhase p;
@@ -751,6 +862,7 @@ bool ui_agent_app_back(ui_app_ctx_t *ctx)
     case Screen::Qr:
     case Screen::Confirm:
     case Screen::Stub:
+    case Screen::Contactor:
         request_screen(Screen::Menu);
         apply_pending_screen();
         return true;

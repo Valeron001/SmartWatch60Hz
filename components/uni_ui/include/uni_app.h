@@ -171,6 +171,8 @@ extern const int UI_APP_COUNT;
 
 void uni_app_request_redraw(void);
 void uni_app_request_damage(int x0, int y0, int x1, int y1);
+/* Deferred request to return from the current app to the launcher. */
+void uni_app_request_launcher(void);
 int ui_slider_value_at(int x, int x0, int w, int min_value, int max_value,
                        int step);
 bool uni_ui_snapshot_scene(uni_scene::Scene *scene, uint16_t *dst, int stride);
